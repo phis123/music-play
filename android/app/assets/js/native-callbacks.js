@@ -23,10 +23,9 @@ window.onTick = function (sec) {
     }
     syncLyric(sec);
   } else if (S.lyrics.length && A && A.overlayShown && A.overlayShown()) {
-    // 播放页收起但开启了桌面悬浮词时，只做轻量级二分/线性定位，不触碰 #npLyrics DOM
+    // 播放页收起但开启了桌面悬浮词时，用二分/游标定位，不触碰 #npLyrics DOM
     const t = sec - S.offset / 1000;
-    let idx = -1;
-    for (let i = 0; i < S.lyrics.length; i++) if (S.lyrics[i].t <= t + 0.05) idx = i;
+    const idx = typeof findLyricIndex === 'function' ? findLyricIndex(S.lyrics, t, S.lyricIdx) : -1;
     if (idx !== S.lyricIdx) {
       S.lyricIdx = idx;
       pushOverlay();
@@ -75,6 +74,21 @@ window.onPlayerError = function (what, extra) {
 
 window.onDownload = function (pct, name, got, total) {
   const label = pct >= 0 ? pct + '%' : (got > 0 ? mbStr(got, total) : '下载中');
+  const slot = typeof _activeDownload !== 'undefined' ? _activeDownload : null;
+  const isBatch = slot ? !!slot.isBatch : !!(imp.busy && window.__impCurrent);
+  if (isBatch) {
+    const it = (slot && slot.item) || window.__impCurrent;
+    if (it) {
+      it.prog = label;
+      imp.curPct = pct;
+      const rowIdx = it._idx != null ? it._idx : imp.items.indexOf(it);
+      const el = document.getElementById('impprog-' + rowIdx);
+      if (el) el.textContent = label;
+      updImpBar();
+      stepTask(imp.doneCount, `正在下载 (${imp.doneCount + 1}/${imp.totalCount})：${it.song.name} · ${label}`);
+    }
+    return;
+  }
   if (S.sheet && S.sheet.kind === 'source' && S.srcSwitch.busyId) {
     const p = pct >= 0 ? pct : 50;
     S.srcSwitch.dlPct = p;
@@ -83,17 +97,6 @@ window.onDownload = function (pct, name, got, total) {
     const tEl = document.getElementById('srcDlText');
     if (bEl) bEl.style.width = p + '%';
     if (tEl) tEl.textContent = S.srcSwitch.dlText;
-  }
-  const it = window.__impCurrent;
-  if (imp.busy && it) {
-    it.prog = label;
-    imp.curPct = pct;
-    const rowIdx = it._idx != null ? it._idx : imp.items.indexOf(it);
-    const el = document.getElementById('impprog-' + rowIdx);
-    if (el) el.textContent = label;
-    updImpBar();
-    stepTask(imp.doneCount, `正在下载 (${imp.doneCount + 1}/${imp.totalCount})：${it.song.name} · ${label}`);
-    return;
   }
   const k = S.voices.activeKey;
   if (!k) return;
@@ -108,43 +111,58 @@ window.onMediaNext = function () { queueNext(1); };
 window.onMediaPrev = function () { queueNext(-1); };
 
 window.onDownloadDone = function (ok, pathOrMsg) {
+  const slot = typeof _activeDownload !== 'undefined' ? _activeDownload : null;
+  if (slot && typeof _activeDownload !== 'undefined') _activeDownload = null;
   const k = S.voices.activeKey;
-  const ctx = window.__dlCtx || null;
-  const batch = !!(imp.busy && window.__impCurrent);
+  const ctx = (slot && slot.ctx) || window.__dlCtx || null;
+  const batch = slot ? !!slot.isBatch : !!(imp.busy && window.__impCurrent);
   let finishedIt = null;
   if (batch) {
-    const it = window.__impCurrent;
+    const it = (slot && slot.item) || window.__impCurrent;
     finishedIt = it;
-    it.running = false;
-    it.done = !!ok;
-    it.prog = '';
-    if (!ok) {
-      it.skip = true;
-      it.err = String(pathOrMsg || '下载失败');
-      recordTaskError(it.song.name, it.err);
+    if (it) {
+      it.running = false;
+      it.done = !!ok;
+      it.prog = '';
+      if (!ok) {
+        it.skip = true;
+        it.err = String(pathOrMsg || '下载失败');
+        recordTaskError(it.song.name, it.err);
+      }
     }
     imp.doneCount = (imp.doneCount || 0) + 1;
-    window.__impCurrent = null;
+    if (window.__impCurrent === it) window.__impCurrent = null;
   } else if (k) {
     S.voices.busy[k] = ok ? '完成' : '失败';
   }
 
   if (ok && ctx && pathOrMsg && pathOrMsg.indexOf('/') >= 0) {
     const path = pathOrMsg;
+    S._libDirty = true;
     if (ctx.lrc && A.saveLyric) {
-      try { A.saveLyric(path, ctx.lrc) } catch (e) { }
+      try { A.saveLyric(path, ctx.lrc); } catch (e) { }
     }
+    const songObj = ctx.song || {};
+    const voiceObj = ctx.voice || {};
+    const metaObj = {
+      title: songObj.name || '',
+      artist: songObj.artist || '',
+      album: songObj.album || '',
+      cover: songObj.cover || '',
+      hasLrc: !!(ctx.lrc && ctx.lrc.length > 30),
+      alias: Array.isArray(songObj.alias) ? songObj.alias.join('|') : String(songObj.alias || ''),
+      songId: songObj.id || 0,
+      duration: songObj.duration || 0,
+      voiceId: voiceObj.voiceId || voiceObj.mainTrackId || 0,
+      mainTrackId: voiceObj.mainTrackId || 0,
+      voiceTitle: voiceObj.title || '',
+      source: 'import',
+      v: 3,
+    };
     try {
-      localStorage.setItem('meta:' + path, JSON.stringify({
-        artist: ctx.song.artist || '',
-        album: ctx.song.album || '',
-        cover: ctx.song.cover || '',
-        hasLrc: !!(ctx.lrc && ctx.lrc.length > 30),
-        title: ctx.song.name || '',
-        alias: (ctx.song.alias || []).join('|'),
-        v: 2,
-      }));
+      localStorage.setItem('meta:' + path, JSON.stringify(metaObj));
     } catch (e) { }
+    if (typeof writeMetaSidecar === 'function') writeMetaSidecar(path, metaObj);
     if (!batch) toast(/Android\/data\//.test(String(pathOrMsg)) ? '已保存到应用私有目录（公共目录不可写）' : '已保存到 Music/');
   } else if (!batch) {
     toast(ok ? (/Android\/data\//.test(String(pathOrMsg)) ? '已保存到应用私有目录' : '已保存到 Music/') : ('下载失败：' + pathOrMsg));
@@ -153,6 +171,9 @@ window.onDownloadDone = function (ok, pathOrMsg) {
   }
   if (ok && !batch) { refreshLibrary([0, 800, 2000, 4000, 7000]); }
   window.__dlCtx = null;
+  if (slot && typeof slot.finish === 'function') {
+    slot.finish(ok, pathOrMsg);
+  }
   if (batch) {
     if (finishedIt) updateSingleImpRow(finishedIt._idx);
     updImpBar();
@@ -173,11 +194,13 @@ window.onDownloadDone = function (ok, pathOrMsg) {
 };
 
 window.onAppResume = function () {
-  // 回前台：权限可能刚批、媒体库可能刚扫完，或后台批量匹配/下载刚更新了多行 → 重新读库并刷新当前视图
+  // 回前台：若曲库文件数与脏标记均未变化，跳过同步扫描避免切回卡顿
   try {
     grabBridge();
     if (S.page.name === 'import') {
       render();
+    } else if (typeof maybeRefreshLibraryOnResume === 'function') {
+      maybeRefreshLibraryOnResume();
     } else {
       refreshLibrary([0, 700, 1800]);
     }

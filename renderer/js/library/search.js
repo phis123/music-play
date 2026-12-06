@@ -2,11 +2,10 @@
  * library/search.js — 首页搜索（本地过滤 + 网易云在线歌曲/声音）与试听下载入口
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
-import { $, $$, esc, fmtDur, fmtPlays } from '../core/dom.js'
-import { state } from '../core/state.js'
+import { $, $$, esc, fmtDur, fmtPlays, safeCssUrl } from '../core/dom.js'
+import { getTrackIndex, setTracks, state } from '../core/state.js'
 import { getSearchHist, pushSearchHist } from '../core/store.js'
-import { loadCover, setCover } from './cover.js'
-import { play } from '../player/queue.js'
+import { observeCovers } from './cover.js'
 import { trackRowHtml } from '../views/lists.js'
 import { normKey } from '../views/sheet.js'
 import { render } from '../views/router.js'
@@ -28,8 +27,10 @@ export const search = {
 export function matchLocalTrack(t, kw) {
   const k = normKey(kw)
   if (!k) return true
-  const hay = normKey([t.title, t.artist, t.album, String(t.path || '').split(/[\\/]/).pop()].join(' '))
-  return hay.includes(k)
+  if (t._searchHay == null) {
+    t._searchHay = normKey([t.title, t.artist, t.album, String(t.path || '').split(/[\\/]/).pop()].join(' '))
+  }
+  return t._searchHay.includes(k)
 }
 
 
@@ -41,7 +42,7 @@ export function viewSearchBody() {
          <span class="result-title">本地曲库匹配 (${localHits.length})</span>
        </div>
        ${localHits.length
-         ? `<div class="tracklist" style="margin-bottom:16px">${localHits.slice(0, 12).map((t, i) => trackRowHtml(t, state.tracks.indexOf(t), i + 1)).join('')}</div>`
+         ? `<div class="tracklist" style="margin-bottom:16px">${localHits.slice(0, 12).map((t, i) => trackRowHtml(t, getTrackIndex(t.path), i + 1)).join('')}</div>`
          : `<div class="search-hint" style="padding:12px 0">本地曲库无匹配</div>`}`
     : ''
 
@@ -66,16 +67,19 @@ export function viewSearchBody() {
 
   if (!search.songs.length) return localSec + `<div class="search-hint">输入关键词实时过滤本地曲库，按回车搜网易云在线歌曲</div>`
 
-  const rows = search.songs.map((s, i) => `
+  const rows = search.songs.map((s, i) => {
+    const safeCov = safeCssUrl(s.cover)
+    return `
     <div class="song-row" data-song="${i}">
-      <div class="cov"${s.cover ? ` style="background-image:url(&quot;${esc(s.cover)}&quot;)"` : ''}></div>
+      <div class="cov"${safeCov ? ` style="background-image:url(&quot;${esc(safeCov)}&quot;)"` : ''}></div>
       <div class="s-main">
         <div class="s-name">${esc(s.name)}${s.fee === 1 ? '<span class="vip">VIP</span>' : ''}</div>
         <div class="s-sub">${esc(s.artist || '未知艺人')}${s.album ? ' · ' + esc(s.album) : ''}</div>
       </div>
       <div class="s-dur">${fmtDur(s.duration)}</div>
       <button class="btn-sm" data-pick="${i}">找声音</button>
-    </div>`).join('')
+    </div>`
+  }).join('')
   return localSec + `<div class="result-head"><span class="result-title">在线搜索结果 (${search.songs.length})</span></div><div class="songlist">${rows}</div>`
 }
 
@@ -84,9 +88,10 @@ export function voiceListHtml() {
   const rows = search.voices.map((v, i) => {
     const dl = search.downloading[v.voiceId]
     const playing = search.playingVoiceId === v.voiceId
+    const safeCov = safeCssUrl(v.cover)
     return `
       <div class="voice-row">
-        <div class="v-cov"${v.cover ? ` style="background-image:url(&quot;${esc(v.cover)}&quot;)"` : ''}></div>
+        <div class="v-cov"${safeCov ? ` style="background-image:url(&quot;${esc(safeCov)}&quot;)"` : ''}></div>
         <div class="v-main">
           <div class="v-title">${esc(v.title || '(无标题)')}</div>
           <div class="v-sub">${esc(v.radio || '未知电台')} · ${fmtDur(v.duration)} · ${fmtPlays(v.plays)}播放</div>
@@ -135,10 +140,7 @@ export function updateHomeSearchBody() {
   if (!box) { render(); return }
   box.innerHTML = viewSearchBody()
   bindHomeBodyEvents()
-  $$('#homeSearchBody [data-rowcov]').forEach((el) => {
-    const t = state.tracks[+el.dataset.rowcov]
-    if (t) loadCover(t.path, (url) => setCover(el, url))
-  })
+  observeCovers(box)
 }
 
 
@@ -150,7 +152,6 @@ export function bindHomeBodyEvents() {
   $$('#homeSearchBody .song-row').forEach((el) => el.addEventListener('click', () => pickSong(+el.dataset.song)))
   $$('#homeSearchBody [data-preview]').forEach((el) => el.addEventListener('click', () => togglePreview(+el.dataset.preview)))
   $$('#homeSearchBody [data-download]').forEach((el) => el.addEventListener('click', () => doDownload(+el.dataset.download)))
-  $$('#homeSearchBody .track-row').forEach((el) => el.addEventListener('click', () => play(+el.dataset.i)))
   $('#btnBackSongs')?.addEventListener('click', () => { search.song = null; search.voices = []; updateHomeSearchBody() })
 }
 
@@ -238,7 +239,7 @@ export async function doDownload(idx) {
     search.downloading[v.voiceId] = kb ? `已保存 ${kb}k` : '已保存'
     try {
       const lib = await window.api.scan(state.root)
-      state.tracks = lib.tracks
+      setTracks(lib.tracks)
       state.root = lib.root
     } catch { }
   } catch (e) {

@@ -16,63 +16,128 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 本地曲库：MediaStore 优先，磁盘兜底（保证「下完就能看到」）。
  *
- * 关键点：磁盘兜底与 MediaStore 返回 empty/&lt;unknown&gt; 时，都会用 MediaMetadataRetriever
- * 直接读文件内嵌标签（标题/歌手/专辑/时长），避免整库变成「未知艺人」。
- * 标签读取结果按 path|size|mtime 缓存在 files/tag-cache.json，扫描不重复解标签。
+ * 关键点：
+ *  - 磁盘兜底与 MediaStore 返回 empty/&lt;unknown&gt; 时，用 MediaMetadataRetriever 读取内嵌标签。
+ *  - 同步扫描目录时用每目录 HashSet 收集 .lrc / .meta.json，免去逐文件 exists() 与嵌套目录重复扫盘。
+ *  - 若存在 &lt;base&gt;.meta.json，读入并补齐缺失的 artist/title/album/alias/cover/metaSource，重装/拷机不丢元信息。
+ *  - 标签缓存按 path|size|mtime 缓存在 files/tag-cache.json，所有读写经 TAG_CACHE_LOCK 同步并原子 rename。
  */
 public class AudioStore {
 
     private static final String[] EXT = {
             ".mp3", ".flac", ".m4a", ".wav", ".ogg", ".aac", ".opus", ".wma", ".ape"
     };
+    private static final long MAX_META_JSON_BYTES = 256L * 1024;
 
-    private static String customRootPath = null;
+    private static volatile String customRootPath = null;
+    private static volatile File cachedPrivateMusicDir = null;
 
     /** 上一次 listJson 时 MediaStore 是否可用（权限缺失/异常时为 false，前端据此提示） */
-    private static boolean lastMediaStoreOk = true;
+    private static volatile boolean lastMediaStoreOk = true;
 
     /** 标签缓存：key = path|size|mtime，value = {t,a,al,d} */
+    private static final Object TAG_CACHE_LOCK = new Object();
     private static JSONObject tagCache = null;
     private static boolean tagCacheDirty = false;
     private static int tagCacheHit = 0;
     private static int tagCacheMiss = 0;
 
-    /** 默认曲库根目录：/sdcard/Music/music-play（支持用户在设置中切换子目录或自定义路径） */
-    public static File rootDir() {
-        if (customRootPath != null && !customRootPath.trim().isEmpty()) {
-            File custom = new File(customRootPath.trim());
-            if (!custom.exists()) custom.mkdirs();
-            if (custom.exists() && custom.isDirectory()) return custom;
-        }
-        File base = android.os.Environment.getExternalStoragePublicDirectory(
+    private static File publicMusicDir() {
+        return android.os.Environment.getExternalStoragePublicDirectory(
                 android.os.Environment.DIRECTORY_MUSIC);
+    }
+
+    private static boolean isSameOrChild(File candidateCanon, File rootCanon) {
+        if (candidateCanon == null || rootCanon == null) return false;
+        if (candidateCanon.equals(rootCanon)) return true;
+        String rp = rootCanon.getAbsolutePath();
+        if (!rp.endsWith(File.separator)) rp += File.separator;
+        return candidateCanon.getAbsolutePath().startsWith(rp);
+    }
+
+    private static boolean hasParentTraversal(String raw) {
+        if (raw == null) return false;
+        if (raw.indexOf('\0') >= 0) return true;
+        String normalized = raw.replace('\\', '/');
+        String[] parts = normalized.split("/");
+        for (String p : parts) {
+            if ("..".equals(p)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isAllowedCustomRoot(Context ctx, File target) {
+        try {
+            if (target == null) return false;
+            File canon = target.getCanonicalFile();
+            File pub = publicMusicDir();
+            if (pub != null && isSameOrChild(canon, pub.getCanonicalFile())) return true;
+            File priv = ctx != null ? privateDir(ctx) : cachedPrivateMusicDir;
+            if (priv != null && isSameOrChild(canon, priv.getCanonicalFile())) return true;
+        } catch (Exception ignored) { }
+        return false;
+    }
+
+    /** 默认曲库根目录：/sdcard/Music/music-play（支持用户在设置中切换子目录或白名单内路径） */
+    public static File rootDir() {
+        String customPath = customRootPath;
+        if (customPath != null && !customPath.trim().isEmpty()) {
+            File custom = new File(customPath.trim());
+            if (isAllowedCustomRoot(null, custom)) {
+                if (!custom.exists()) custom.mkdirs();
+                if (custom.exists() && custom.isDirectory() && isAllowedCustomRoot(null, custom)) {
+                    return custom;
+                }
+            } else {
+                customRootPath = null;
+            }
+        }
+        File base = publicMusicDir();
         File d = new File(base, "music-play");
         if (!d.exists()) d.mkdirs();
         return d;
     }
 
     public static boolean setCustomRootDir(String pathOrSub) {
+        return setCustomRootDir(null, pathOrSub);
+    }
+
+    /**
+     * 设定自定义曲库目录（P0-2 严格限制在公共 Music/ 或 App 私有 music/ 目录内，拒绝 .. 逃逸与任意绝对路径）。
+     */
+    public static boolean setCustomRootDir(Context ctx, String pathOrSub) {
+        if (ctx != null) privateDir(ctx);
         if (pathOrSub == null || pathOrSub.trim().isEmpty()) {
             customRootPath = null;
             return true;
         }
         String s = pathOrSub.trim();
-        File base = android.os.Environment.getExternalStoragePublicDirectory(
-                android.os.Environment.DIRECTORY_MUSIC);
-        File target = s.startsWith("/") ? new File(s) : new File(base, s);
-        if (!target.exists()) target.mkdirs();
-        if (target.exists() && target.isDirectory()) {
-            customRootPath = target.getAbsolutePath();
+        if (hasParentTraversal(s)) return false;
+        try {
+            File base = publicMusicDir();
+            File target = s.startsWith("/") ? new File(s) : new File(base, s);
+            if (!isAllowedCustomRoot(ctx, target)) return false;
+            if (!target.exists() && !target.mkdirs()) return false;
+            File canon = target.getCanonicalFile();
+            if (!isAllowedCustomRoot(ctx, canon) || !canon.isDirectory()) return false;
+            customRootPath = canon.getAbsolutePath();
             return true;
+        } catch (Exception e) {
+            return false;
         }
-        return false;
     }
 
     public static boolean mediaStoreOk() { return lastMediaStoreOk; }
@@ -97,6 +162,7 @@ public class AudioStore {
                 r.put("dur", o.optDouble("duration", 0));
                 r.put("hasArtist", !o.optString("artist", "").isEmpty());
                 r.put("hasLrc", o.optBoolean("hasLrc", false));
+                r.put("hasMeta", o.optBoolean("hasMeta", false));
                 out.put(r);
                 if (o.optString("artist", "").isEmpty()) noArtist++;
                 if (!o.optBoolean("hasLrc", false)) noLrc++;
@@ -111,13 +177,13 @@ public class AudioStore {
             head.put("缺时长", noDur);
             return new JSONObject().put("summary", head).put("tracks", out).toString(2);
         } catch (Throwable t) {
-            return "{\"error\":\"" + t + "\"}";
+            return "{\"error\":" + JSONObject.quote(String.valueOf(t)) + "}";
         }
     }
 
     private static boolean isAudio(String name) {
         if (name == null) return false;
-        String low = name.toLowerCase();
+        String low = name.toLowerCase(Locale.ROOT);
         for (String e : EXT) if (low.endsWith(e)) return true;
         return false;
     }
@@ -126,6 +192,7 @@ public class AudioStore {
     public static File privateDir(Context ctx) {
         File d = new File(ctx.getExternalFilesDir(null), "music");
         if (!d.exists()) d.mkdirs();
+        cachedPrivateMusicDir = d;
         return d;
     }
 
@@ -134,9 +201,12 @@ public class AudioStore {
         File pub = rootDir();
         try {
             File probe = new File(pub, ".wtest");
-            java.io.FileOutputStream fos = new java.io.FileOutputStream(probe);
-            fos.write(1);
-            fos.close();
+            FileOutputStream fos = new FileOutputStream(probe);
+            try {
+                fos.write(1);
+            } finally {
+                try { fos.close(); } catch (Exception ignored) { }
+            }
             probe.delete();
             return pub;
         } catch (Exception e) {
@@ -144,15 +214,134 @@ public class AudioStore {
         }
     }
 
-    /** 直接扫盘（深度 2 层），不依赖 MediaStore */
-    private static void collect(File d, List<File> out, int depth) {
-        if (d == null || depth > 2) return;
+    /** 简单扫盘（供 rescan 使用，带规范目录去重） */
+    private static void collect(File d, List<File> out, Set<String> visitedDirs, int depth) {
+        if (d == null || depth > 3) return;
+        try {
+            String canon = d.getCanonicalPath();
+            if (!visitedDirs.add(canon)) return;
+        } catch (Exception e) {
+            if (!visitedDirs.add(d.getAbsolutePath())) return;
+        }
         File[] fs = d.listFiles();
         if (fs == null) return;
         for (File f : fs) {
-            if (f.isDirectory()) collect(f, out, depth + 1);
+            if (f.isDirectory()) collect(f, out, visitedDirs, depth + 1);
             else if (isAudio(f.getName()) && f.length() > 0) out.add(f);
         }
+    }
+
+    private static final class DiskIndex {
+        final List<File> audioFiles = new ArrayList<File>();
+        final Set<String> audioPaths = new HashSet<String>();
+        final Set<String> scannedDirs = new HashSet<String>();
+        final Map<String, Set<String>> lrcByDir = new HashMap<String, Set<String>>();
+        final Map<String, Set<String>> metaByDir = new HashMap<String, Set<String>>();
+        final Set<String> visitedCanonDirs = new HashSet<String>();
+
+        boolean hasLrc(String audioPath) {
+            String dir = parentPathOf(audioPath);
+            String base = baseName(audioPath);
+            if (dir != null && scannedDirs.contains(dir)) {
+                Set<String> s = lrcByDir.get(dir);
+                return s != null && s.contains(base + ".lrc");
+            }
+            return AudioStore.hasLrcFile(audioPath);
+        }
+
+        File metaFile(String audioPath) {
+            String dir = parentPathOf(audioPath);
+            String base = baseName(audioPath);
+            String metaName = base + ".meta.json";
+            if (dir != null && scannedDirs.contains(dir)) {
+                Set<String> s = metaByDir.get(dir);
+                if (s == null || !s.contains(metaName)) return null;
+                return new File(dir, metaName);
+            }
+            File f = new File(stripExt(audioPath) + ".meta.json");
+            return f.isFile() ? f : null;
+        }
+
+        boolean audioExists(String audioPath) {
+            String dir = parentPathOf(audioPath);
+            if (dir != null && scannedDirs.contains(dir)) {
+                return audioPaths.contains(audioPath);
+            }
+            return new File(audioPath).exists();
+        }
+    }
+
+    private static void collectDiskIndex(File d, DiskIndex idx, int depth) {
+        if (d == null || depth > 3) return;
+        String canon;
+        try {
+            canon = d.getCanonicalPath();
+        } catch (Exception e) {
+            canon = d.getAbsolutePath();
+        }
+        if (!idx.visitedCanonDirs.add(canon)) return;
+        File[] fs = d.listFiles();
+        if (fs == null) return;
+        String dirPath = d.getAbsolutePath();
+        idx.scannedDirs.add(dirPath);
+        Set<String> lrcNames = null;
+        Set<String> metaNames = null;
+        List<File> subDirs = null;
+        for (File f : fs) {
+            if (f.isDirectory()) {
+                if (subDirs == null) subDirs = new ArrayList<File>();
+                subDirs.add(f);
+                continue;
+            }
+            String name = f.getName();
+            String low = name.toLowerCase(Locale.ROOT);
+            if (low.endsWith(".lrc")) {
+                if (lrcNames == null) lrcNames = new HashSet<String>();
+                lrcNames.add(name);
+            } else if (low.endsWith(".meta.json")) {
+                if (metaNames == null) metaNames = new HashSet<String>();
+                metaNames.add(name);
+            } else if (isAudio(name) && f.length() > 0) {
+                idx.audioFiles.add(f);
+                idx.audioPaths.add(f.getAbsolutePath());
+            }
+        }
+        if (lrcNames != null) idx.lrcByDir.put(dirPath, lrcNames);
+        if (metaNames != null) idx.metaByDir.put(dirPath, metaNames);
+        if (subDirs != null) {
+            for (File sub : subDirs) collectDiskIndex(sub, idx, depth + 1);
+        }
+    }
+
+    /** 去掉被祖先目录覆盖的嵌套扫描根，避免 MediaStore 与磁盘重复扫描 */
+    private static List<File> deduplicateRoots(File... candidates) {
+        List<File> valid = new ArrayList<File>();
+        for (File f : candidates) {
+            if (f == null) continue;
+            try {
+                valid.add(f.getCanonicalFile());
+            } catch (Exception e) {
+                valid.add(f.getAbsoluteFile());
+            }
+        }
+        Collections.sort(valid, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                return Integer.compare(a.getAbsolutePath().length(), b.getAbsolutePath().length());
+            }
+        });
+        List<File> out = new ArrayList<File>();
+        for (File c : valid) {
+            boolean covered = false;
+            for (File kept : out) {
+                if (isSameOrChild(c, kept)) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (!covered) out.add(c);
+        }
+        return out;
     }
 
     // ---------------- 标签缓存 ----------------
@@ -161,67 +350,89 @@ public class AudioStore {
         return new File(ctx.getFilesDir(), "tag-cache.json");
     }
 
-    private static synchronized void loadTagCache(Context ctx) {
-        if (tagCache != null) return;
-        tagCache = new JSONObject();
-        try {
-            File f = cacheFile(ctx);
-            if (!f.exists()) return;
-            StringBuilder sb = new StringBuilder();
-            BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
-            String line;
-            while ((line = r.readLine()) != null) sb.append(line);
-            r.close();
-            JSONObject o = new JSONObject(sb.toString());
-            tagCache = o;
-        } catch (Exception ignored) {
+    private static void loadTagCache(Context ctx) {
+        synchronized (TAG_CACHE_LOCK) {
+            if (tagCache != null) return;
             tagCache = new JSONObject();
+            BufferedReader r = null;
+            try {
+                File f = cacheFile(ctx);
+                if (!f.exists()) return;
+                StringBuilder sb = new StringBuilder();
+                r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+                String line;
+                while ((line = r.readLine()) != null) sb.append(line);
+                tagCache = new JSONObject(sb.toString());
+            } catch (Exception ignored) {
+                tagCache = new JSONObject();
+            } finally {
+                if (r != null) try { r.close(); } catch (Exception ignored) { }
+            }
         }
     }
 
-    private static synchronized void saveTagCache(Context ctx) {
-        if (tagCache == null || !tagCacheDirty) return;
+    private static void saveTagCache(Context ctx) {
+        String payload;
+        synchronized (TAG_CACHE_LOCK) {
+            if (tagCache == null || !tagCacheDirty) return;
+            payload = tagCache.toString();
+            tagCacheDirty = false;
+        }
         File tmp = null;
+        FileOutputStream fos = null;
         try {
-            // 原子写：先写临时文件再 rename，避免中断后留下半个 JSON 导致整库重扫
+            // 原子写：先写临时文件再直接 renameTo 覆盖目标，不提前 delete(target)
             File target = cacheFile(ctx);
             tmp = new File(target.getParentFile(), target.getName() + ".tmp");
-            FileOutputStream fos = new FileOutputStream(tmp);
-            fos.write(tagCache.toString().getBytes("UTF-8"));
+            fos = new FileOutputStream(tmp);
+            fos.write(payload.getBytes("UTF-8"));
             fos.flush();
             fos.close();
-            if (target.exists()) target.delete();
-            if (!tmp.renameTo(target)) throw new java.io.IOException("rename 失败");
-            tagCacheDirty = false;
+            fos = null;
+            if (!tmp.renameTo(target)) {
+                throw new java.io.IOException("rename 失败");
+            }
         } catch (Exception ignored) {
+            synchronized (TAG_CACHE_LOCK) {
+                tagCacheDirty = true;
+            }
+            if (fos != null) try { fos.close(); } catch (Throwable ignored2) { }
             if (tmp != null) try { tmp.delete(); } catch (Throwable ignored2) { }
         }
     }
 
     private static String cacheKey(File f) {
-        // 用纳秒级 mtime（秒级会在「同尺寸文件同一秒内被覆盖」时命中旧标签）
+        // 单次 Files.readAttributes() 同时取 size 与纳秒级 mtime（API 24-25 降级到 length/lastModified）
+        long size = 0;
         long ns = 0;
-        try { ns = f.toPath().toFile().lastModified(); } catch (Throwable ignored) { }
+        boolean ok = false;
         try {
             java.nio.file.attribute.BasicFileAttributes at =
                     java.nio.file.Files.readAttributes(f.toPath(), java.nio.file.attribute.BasicFileAttributes.class);
+            size = at.size();
             ns = at.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS);
+            ok = true;
         } catch (Throwable ignored) { }
-        return f.getAbsolutePath() + "|" + f.length() + "|" + ns;
+        if (!ok) {
+            try { size = f.length(); } catch (Throwable ignored) { }
+            try { ns = f.lastModified(); } catch (Throwable ignored) { }
+        }
+        return f.getAbsolutePath() + "|" + size + "|" + ns;
     }
 
     /** 读文件内嵌标签：{title, artist, album, duration}；失败返回 null */
     private static JSONObject tagsOf(Context ctx, File f) {
         loadTagCache(ctx);
         String key = cacheKey(f);
-        try {
-            if (tagCache.has(key)) {
-                tagCacheHit++;
-                return tagCache.getJSONObject(key);
-            }
-        } catch (Exception ignored) {
+        synchronized (TAG_CACHE_LOCK) {
+            try {
+                if (tagCache != null && tagCache.has(key)) {
+                    tagCacheHit++;
+                    return tagCache.getJSONObject(key);
+                }
+            } catch (Exception ignored) { }
+            tagCacheMiss++;
         }
-        tagCacheMiss++;
         MediaMetadataRetriever r = new MediaMetadataRetriever();
         JSONObject o = null;
         try {
@@ -242,10 +453,12 @@ public class AudioStore {
         }
         // 读取失败不写缓存：否则一次偶发失败会永久把该曲目标签钉成空
         if (o != null) {
-            try {
-                tagCache.put(key, o);
-                tagCacheDirty = true;
-            } catch (Exception ignored) {
+            synchronized (TAG_CACHE_LOCK) {
+                try {
+                    if (tagCache == null) tagCache = new JSONObject();
+                    tagCache.put(key, o);
+                    tagCacheDirty = true;
+                } catch (Exception ignored) { }
             }
         }
         return o;
@@ -254,59 +467,69 @@ public class AudioStore {
     public static String listJson(Context ctx) {
         JSONArray arr = new JSONArray();
         Map<String, JSONObject> map = new LinkedHashMap<String, JSONObject>();
-        String pubMusic = android.os.Environment.getExternalStoragePublicDirectory(
-                android.os.Environment.DIRECTORY_MUSIC).getAbsolutePath();
-        String[] roots = new String[]{rootDir().getAbsolutePath(), pubMusic, privateDir(ctx).getAbsolutePath()};
+        File pubMusic = publicMusicDir();
+        File priv = privateDir(ctx);
+        List<File> roots = deduplicateRoots(rootDir(), pubMusic, priv);
 
-        lastMediaStoreOk = true;
-        int msCount = 0;
-        for (String root : roots) msCount += collectFromMediaStore(ctx, root, map, ctx);
-        if (msCount == 0) lastMediaStoreOk = false;
-
-        // ② 磁盘兜底：刚下载还没被索引、或索引失败的文件也列出来
-        for (String root : roots) {
+        // ① 一次性扫盘索引：建立已存在音频集合、每目录 .lrc / .meta.json HashSet
+        DiskIndex disk = new DiskIndex();
+        for (File root : roots) {
             try {
-                List<File> files = new ArrayList<File>();
-                collect(new File(root), files, 0);
-                for (File f : files) {
-                    String path = f.getAbsolutePath();
-                    if (map.containsKey(path)) continue;
-                    map.put(path, buildFromFile(ctx, f));
-                }
-            } catch (Exception ignored) {
-            }
+                collectDiskIndex(root, disk, 0);
+            } catch (Exception ignored) { }
         }
 
-        // ③ 补救：MediaStore 已收录但标签是 <unknown>/空 的，用文件内嵌标签补齐
+        // ② MediaStore 查询（仅查去重后的根，避免重复遍历）
+        lastMediaStoreOk = true;
+        int msCount = 0;
+        for (File root : roots) {
+            msCount += collectFromMediaStore(ctx, root.getAbsolutePath(), map, disk);
+        }
+        if (msCount == 0) lastMediaStoreOk = false;
+
+        // ③ 磁盘兜底：刚下载还没被索引、或索引失败的文件也列出来
+        for (File f : disk.audioFiles) {
+            try {
+                String path = f.getAbsolutePath();
+                if (map.containsKey(path)) continue;
+                map.put(path, buildFromFile(ctx, f, disk));
+            } catch (Exception ignored) { }
+        }
+
+        // ④ 补救：MediaStore 已收录但标签是 <unknown>/空 的，用文件内嵌标签补齐；再读 .meta.json 兜底
         for (Map.Entry<String, JSONObject> e : map.entrySet()) {
+            String path = e.getKey();
             JSONObject o = e.getValue();
             if (o == null) continue;
             String artist = o.optString("artist", "");
             String title = o.optString("title", "");
-            if (!artist.isEmpty() && !title.isEmpty()) continue;
-            File f = new File(e.getKey());
-            if (!f.exists()) continue;
-            JSONObject tags = tagsOf(ctx, f);
-            if (tags == null) continue;
-            try {
-                if (artist.isEmpty()) {
-                    String a = tags.optString("a", "");
-                    if (!a.isEmpty()) o.put("artist", a);
+            if (artist.isEmpty() || title.isEmpty()) {
+                File f = new File(path);
+                if (f.exists()) {
+                    JSONObject tags = tagsOf(ctx, f);
+                    if (tags != null) {
+                        try {
+                            if (artist.isEmpty()) {
+                                String a = tags.optString("a", "");
+                                if (!a.isEmpty()) o.put("artist", a);
+                            }
+                            if (title.isEmpty()) {
+                                String t = tags.optString("t", "");
+                                if (!t.isEmpty()) o.put("title", t);
+                            }
+                            if (o.optString("album", "").isEmpty()) {
+                                String al = tags.optString("al", "");
+                                if (!al.isEmpty()) o.put("album", al);
+                            }
+                            if (o.optDouble("duration", 0) <= 0) {
+                                long d = tags.optLong("d", 0);
+                                if (d > 0) o.put("duration", d / 1000.0);
+                            }
+                        } catch (Exception ignored) { }
+                    }
                 }
-                if (title.isEmpty()) {
-                    String t = tags.optString("t", "");
-                    if (!t.isEmpty()) o.put("title", t);
-                }
-                if (o.optString("album", "").isEmpty()) {
-                    String al = tags.optString("al", "");
-                    if (!al.isEmpty()) o.put("album", al);
-                }
-                if (o.optDouble("duration", 0) <= 0) {
-                    long d = tags.optLong("d", 0);
-                    if (d > 0) o.put("duration", d / 1000.0);
-                }
-            } catch (Exception ignored) {
             }
+            applySidecarMeta(o, path, disk);
         }
 
         saveTagCache(ctx);
@@ -316,8 +539,97 @@ public class AudioStore {
         return arr.toString();
     }
 
+    /** 读取同目录 &lt;base&gt;.meta.json，补齐缺失的 artist/title/album/alias/cover/metaSource 并标记 hasMeta=true */
+    private static void applySidecarMeta(JSONObject o, String audioPath, DiskIndex disk) {
+        try {
+            File mf = disk.metaFile(audioPath);
+            if (mf == null || !mf.isFile() || mf.length() <= 0 || mf.length() > MAX_META_JSON_BYTES) return;
+            String text = readSmallUtf8(mf);
+            if (text == null || text.isEmpty()) return;
+            JSONObject meta = new JSONObject(text);
+            o.put("hasMeta", true);
+            String metaSource = meta.optString("source", "");
+            if (!metaSource.isEmpty()) o.put("metaSource", metaSource);
+
+            String curArtist = o.optString("artist", "");
+            String mArtist = meta.optString("artist", "");
+            if (curArtist.isEmpty() && !mArtist.isEmpty()) {
+                o.put("artist", mArtist);
+            }
+
+            String base = baseName(audioPath);
+            String curTitle = o.optString("title", "");
+            String mTitle = meta.optString("title", "");
+            if ((curTitle.isEmpty() || curTitle.equals(base)) && !mTitle.isEmpty()) {
+                o.put("title", mTitle);
+            }
+
+            String curAlbum = o.optString("album", "");
+            String parentName = parentNameOf(audioPath);
+            String mAlbum = meta.optString("album", "");
+            if ((curAlbum.isEmpty() || (!parentName.isEmpty() && curAlbum.equals(parentName))) && !mAlbum.isEmpty()) {
+                o.put("album", mAlbum);
+            }
+
+            String curCover = o.optString("cover", "");
+            String mCover = meta.optString("cover", "");
+            if (curCover.isEmpty() && !mCover.isEmpty()) {
+                o.put("cover", mCover);
+            }
+
+            if (!o.has("alias") && meta.has("alias")) {
+                Object rawAlias = meta.opt("alias");
+                if (rawAlias instanceof JSONArray) {
+                    JSONArray ja = (JSONArray) rawAlias;
+                    if (ja.length() > 0) o.put("alias", ja);
+                } else if (rawAlias instanceof String) {
+                    String s = ((String) rawAlias).trim();
+                    if (!s.isEmpty()) {
+                        JSONArray ja = new JSONArray();
+                        for (String part : s.split("\\|")) {
+                            String trimmed = part.trim();
+                            if (!trimmed.isEmpty()) ja.put(trimmed);
+                        }
+                        if (ja.length() > 0) o.put("alias", ja);
+                    }
+                }
+            }
+
+            if (!o.has("songId") && meta.has("songId")) {
+                Object sid = meta.opt("songId");
+                if (sid != null && sid != JSONObject.NULL) o.put("songId", sid);
+            }
+            if (o.optDouble("duration", 0) <= 0) {
+                double md = meta.optDouble("duration", 0);
+                if (md > 0) o.put("duration", md);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private static String readSmallUtf8(File f) {
+        BufferedReader r = null;
+        try {
+            r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            boolean first = true;
+            while ((line = r.readLine()) != null) {
+                if (first) {
+                    first = false;
+                    if (line.startsWith("\uFEFF")) line = line.substring(1);
+                }
+                sb.append(line).append('\n');
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (r != null) try { r.close(); } catch (Exception ignored) { }
+        }
+    }
+
     /** 用磁盘文件 + 内嵌标签构造一条曲目 */
-    private static JSONObject buildFromFile(Context ctx, File f) {
+    private static JSONObject buildFromFile(Context ctx, File f, DiskIndex disk) {
         String path = f.getAbsolutePath();
         JSONObject o = new JSONObject();
         try {
@@ -333,7 +645,7 @@ public class AudioStore {
             o.put("duration", durMs > 0 ? durMs / 1000.0 : durationOf(path));
             o.put("path", path);
             o.put("size", f.length());
-            o.put("hasLrc", hasLrc(path));
+            o.put("hasLrc", disk.hasLrc(path));
         } catch (Exception e) {
             try {
                 o.put("id", Math.abs(path.hashCode()));
@@ -343,14 +655,14 @@ public class AudioStore {
                 o.put("duration", 0);
                 o.put("path", path);
                 o.put("size", f.length());
-                o.put("hasLrc", hasLrc(path));
+                o.put("hasLrc", disk.hasLrc(path));
             } catch (Exception ignored) { }
         }
         return o;
     }
 
     /** MediaStore：有完整元数据（标题/作者/时长）；返回本次收录条数 */
-    private static int collectFromMediaStore(Context ctx, String root, Map<String, JSONObject> map, Context c2) {
+    private static int collectFromMediaStore(Context ctx, String root, Map<String, JSONObject> map, DiskIndex disk) {
         ContentResolver cr = ctx.getContentResolver();
         int added = 0;
         String[] proj = {
@@ -379,8 +691,8 @@ public class AudioStore {
                 while (c.moveToNext()) {
                     String path = c.getString(iData);
                     if (path == null || path.isEmpty() || !isAudio(path)) continue;
-                    // 索引里残留但磁盘已删除的文件不列出（否则会出现「点了播不了」的幽灵条目）
-                    if (!new File(path).exists()) continue;
+                    // 索引里残留但磁盘已删除的文件不列出（优先命中已扫描目录集合，免逐文件 stat）
+                    if (!disk.audioExists(path)) continue;
                     if (map.containsKey(path)) continue;
                     long durMs = c.getLong(iDur);
                     if (durMs > 0 && durMs < 15000) continue;   // 只在时长已知时跳过铃声
@@ -392,7 +704,7 @@ public class AudioStore {
                     o.put("duration", durMs / 1000.0);
                     o.put("path", path);
                     o.put("size", c.getLong(iSize));
-                    o.put("hasLrc", hasLrc(path));
+                    o.put("hasLrc", disk.hasLrc(path));
                     map.put(path, o);
                     added++;
                 }
@@ -409,7 +721,7 @@ public class AudioStore {
     public static int rescan(Context ctx) {
         try {
             List<File> files = new ArrayList<File>();
-            collect(rootDir(), files, 0);
+            collect(rootDir(), files, new HashSet<String>(), 0);
             if (files.isEmpty()) return 0;
             String[] paths = new String[files.size()];
             for (int i = 0; i < files.size(); i++) paths[i] = files.get(i).getAbsolutePath();
@@ -422,13 +734,14 @@ public class AudioStore {
 
     /** 清空标签缓存，下一次扫描强制重新读 ID3 */
     public static void clearTagCache(Context ctx) {
-        try {
-            File f = cacheFile(ctx);
-            if (f.exists()) f.delete();
-        } catch (Exception ignored) {
+        synchronized (TAG_CACHE_LOCK) {
+            try {
+                File f = cacheFile(ctx);
+                if (f.exists()) f.delete();
+            } catch (Exception ignored) { }
+            tagCache = new JSONObject();
+            tagCacheDirty = false;
         }
-        tagCache = new JSONObject();
-        tagCacheDirty = false;
     }
 
     private static double durationOf(String path) {
@@ -444,6 +757,25 @@ public class AudioStore {
         return 0;
     }
 
+    private static String stripExt(String path) {
+        int dot = path.lastIndexOf('.');
+        int slash = path.lastIndexOf('/');
+        return dot > slash ? path.substring(0, dot) : path;
+    }
+
+    private static String parentPathOf(String path) {
+        if (path == null) return null;
+        int slash = path.lastIndexOf('/');
+        return slash > 0 ? path.substring(0, slash) : null;
+    }
+
+    private static String parentNameOf(String path) {
+        String parent = parentPathOf(path);
+        if (parent == null) return "";
+        int slash = parent.lastIndexOf('/');
+        return slash >= 0 ? parent.substring(slash + 1) : parent;
+    }
+
     private static String baseName(String path) {
         try {
             String name = path.substring(path.lastIndexOf('/') + 1);
@@ -453,10 +785,9 @@ public class AudioStore {
         }
     }
 
-    private static boolean hasLrc(String path) {
+    private static boolean hasLrcFile(String path) {
         try {
-            String base = path.substring(0, path.lastIndexOf('.'));
-            return new File(base + ".lrc").exists();
+            return new File(stripExt(path) + ".lrc").exists();
         } catch (Exception e) {
             return false;
         }

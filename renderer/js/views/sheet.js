@@ -2,7 +2,7 @@
  * views/sheet.js — 播放队列抽屉与换声源弹窗
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
-import { $, audio, cleanTitle, esc, fmt, fmtPlays } from '../core/dom.js'
+import { $, audio, cleanTitle, esc, fmt, fmtPlays, safeCssUrl } from '../core/dom.js'
 import { state } from '../core/state.js'
 import { toast } from '../core/ui.js'
 import { coverCache } from '../library/cover.js'
@@ -144,8 +144,9 @@ export function sheetDialogHtml() {
                 : gapAbs <= 3
                   ? '<span class="src-tag">时长一致 · 推荐</span>'
                   : `<span class="src-tag">差 ${fmt(gapAbs)}</span>`
+              const safeCov = safeCssUrl(v.cover)
               return `<div class="src-item${i === 0 && !c.bad ? ' best' : ''}">
-                <div class="src-cover" style="background-image:url('${esc(v.cover || '')}')"></div>
+                <div class="src-cover"${safeCov ? ` style="background-image:url('${esc(safeCov)}')"` : ''}></div>
                 <div class="src-main">
                   <div class="src-title">${esc(String(v.title || '未命名声源').replace(/^声音[:：]?\s*/, ''))}</div>
                   <div class="src-sub">

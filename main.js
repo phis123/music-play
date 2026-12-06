@@ -43,7 +43,6 @@ if (process.env.DSH_SESSION_ID || process.env.ELECTRON_NO_SANDBOX === '1') {
 const diag = require('./main/diag')
 const windows = require('./main/windows')
 const library = require('./main/library')   // 加载即执行 authorizeDir(默认曲库根)
-const net = require('./main/net')
 const ipcRegistry = require('./main/ipc-registry')
 
 // ---------- 单实例锁：重复双击只聚焦已有窗口，不再起第二个 ----------
@@ -58,7 +57,6 @@ ipcRegistry.registerAll()
 app.whenReady().then(() => {
   windows.createMainWindow()
   windows.registerUnlockShortcut()
-  net.startServer()
 }).catch((e) => {
   diag.error('[app] 初始化失败:', e && (e.stack || e.message || e))
   try { dialog.showErrorBox('music-play 启动失败', String((e && e.message) || e)) } catch { }

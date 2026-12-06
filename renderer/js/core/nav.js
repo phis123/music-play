@@ -8,6 +8,7 @@
 export let _navYieldUntil = 0
 
 let _impChunkRaf = 0
+let _songChunkToken = 0
 
 /** 取消「批量导入分片渲染」占用的 rAF（切页时调用，避免旧列表继续往新视图里追加） */
 export function cancelImpChunks() {
@@ -16,8 +17,13 @@ export function cancelImpChunks() {
 /** 记录/清空分片渲染的 rAF 句柄（跨模块只能通过访问器读，不能直接写 import 绑定） */
 export function setImpChunkRaf(id) { _impChunkRaf = id }
 
+/** 列表分片渲染代际号：切页/重新筛选时递增以取消旧的分片循环 */
+export function nextSongChunkToken() { return ++_songChunkToken }
+export function getSongChunkToken() { return _songChunkToken }
+
 export function markNavTransition() {
   _navYieldUntil = Date.now() + 240
+  _songChunkToken++
   cancelImpChunks()
 }
 

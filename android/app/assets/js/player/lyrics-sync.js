@@ -80,10 +80,36 @@ function parseLrc(txt) {
   }));
 }
 
+let _lyricElsByLine = [];
+let _lastPaintedLyricIdx = -1;
+
+/** 二分 + 顺序游标快路径查找当前歌词行索引（O(1) 顺序推进 / O(log N) 拖动跳转） */
+function findLyricIndex(lines, t, curIdx) {
+  const n = lines ? lines.length : 0;
+  if (!n) return -1;
+  const target = t + 0.05;
+  if (curIdx >= 0 && curIdx < n) {
+    if (lines[curIdx].t <= target) {
+      if (curIdx + 1 >= n || lines[curIdx + 1].t > target) return curIdx;
+      if (curIdx + 2 >= n || lines[curIdx + 2].t > target) return curIdx + 1;
+    }
+  }
+  if (lines[0].t > target) return -1;
+  let lo = 0, hi = n - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lines[mid].t <= target) { ans = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return ans;
+}
+
 function renderLyrics() {
   const box = $('#npLyrics');
   const pm = document.getElementById('npPeekMain');
   const ps = document.getElementById('npPeekSub');
+  _lyricElsByLine = [];
+  _lastPaintedLyricIdx = -1;
   if (!S.lyrics.length) {
     box.innerHTML = '<div class="np-empty">暂无歌词 · 可点下方「换声源」或等待自动补全</div>';
     if (pm) pm.textContent = '暂无歌词';
@@ -93,12 +119,16 @@ function renderLyrics() {
   if (pm) pm.textContent = S.lyrics[0].text || '轻点唱片查看双语歌词';
   if (ps) ps.textContent = S.lyrics[0].tr || (S.lyrics[1] ? S.lyrics[1].text : '');
   box.innerHTML = S.lyrics.map((l, i) =>
-    `<div class="np-line" data-line="${i}">${esc(l.text)}</div>` +
-    (l.tr ? `<div class="np-line tr" data-line="${i}">${esc(l.tr)}</div>` : '')
+    `<div class="np-line far" data-line="${i}">${esc(l.text)}</div>` +
+    (l.tr ? `<div class="np-line tr far" data-line="${i}">${esc(l.tr)}</div>` : '')
   ).join('');
+  _lyricElsByLine = new Array(S.lyrics.length);
   box.querySelectorAll('[data-line]').forEach((el) => {
+    const li = +el.dataset.line;
+    if (!_lyricElsByLine[li]) _lyricElsByLine[li] = [];
+    _lyricElsByLine[li].push(el);
     el.addEventListener('click', () => {
-      const l = S.lyrics[+el.dataset.line];
+      const l = S.lyrics[li];
       if (l && A) {
         S.lastUserScrollAt = 0;
         document.getElementById('npResume')?.classList.add('hidden');
@@ -116,7 +146,8 @@ function pushOverlay() {
 }
 
 function scrollToCurrentLyric() {
-  const first = document.querySelector(`[data-line="${S.lyricIdx}"]`);
+  const group = _lyricElsByLine[S.lyricIdx];
+  const first = (group && group[0]) || document.querySelector(`[data-line="${S.lyricIdx}"]`);
   if (!first) return;
   const box = $('#npLyrics');
   if (!box) return;
@@ -124,22 +155,42 @@ function scrollToCurrentLyric() {
   box.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
 }
 
+function _paintLyricLineClass(li, activeIdx) {
+  const group = _lyricElsByLine[li];
+  if (!group) return;
+  const dist = activeIdx < 0 ? 99 : Math.abs(li - activeIdx);
+  const isCur = li === activeIdx;
+  const isNear = dist === 1;
+  const isFar = dist >= 3;
+  for (let k = 0; k < group.length; k++) {
+    const e = group[k];
+    e.classList.toggle('cur', isCur);
+    e.classList.toggle('near', isNear);
+    e.classList.toggle('far', isFar);
+  }
+}
+
 function syncLyric(sec) {
   if (!S.lyrics.length) return;
   const t = sec - S.offset / 1000;
-  let idx = -1;
-  for (let i = 0; i < S.lyrics.length; i++) if (S.lyrics[i].t <= t + 0.05) idx = i;
+  const prevIdx = S.lyricIdx;
+  const idx = findLyricIndex(S.lyrics, t, prevIdx);
   const userScrolling = (Date.now() - (S.lastUserScrollAt || 0)) < 3800;
   document.getElementById('npResume')?.classList.toggle('hidden', !userScrolling);
-  if (idx === S.lyricIdx) return;
+  if (idx === prevIdx) return;
   S.lyricIdx = idx;
-  document.querySelectorAll('#npLyrics .np-line').forEach((e) => {
-    const li = +e.dataset.line;
-    const dist = Math.abs(li - idx);
-    e.classList.toggle('cur', li === idx);
-    e.classList.toggle('near', dist === 1);
-    e.classList.toggle('far', dist >= 3);
-  });
+  // 只更新旧索引（含强制重绘前最后一次着色行）与新索引周边 ±3 行，避免全表遍历 DOM
+  const n = S.lyrics.length;
+  const dirty = new Set();
+  const clearAround = (center) => {
+    if (center < 0) return;
+    for (let j = Math.max(0, center - 3); j <= Math.min(n - 1, center + 3); j++) dirty.add(j);
+  };
+  clearAround(prevIdx);
+  clearAround(_lastPaintedLyricIdx);
+  clearAround(idx);
+  dirty.forEach((li) => _paintLyricLineClass(li, idx));
+  _lastPaintedLyricIdx = idx;
   if (idx < 0) return;
   const curL = S.lyrics[idx];
   const pm = document.getElementById('npPeekMain');

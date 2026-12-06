@@ -32,6 +32,17 @@ export const cleanTitle = (t) => String(t || '').replace(/^\d{1,3}\s*[-_.、)\]]
 
 export const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 
+/**
+ * 校验并转义用于 CSS `url(...)` 的封面地址，防止引号/括号/换行注入伪造 CSS 规则（P1-8）。
+ * 仅允许 http(s)://、file:// 与 data:image/；其余返回空串。
+ */
+export function safeCssUrl(raw) {
+  const s = String(raw == null ? '' : raw).trim()
+  if (!s || /[\r\n\u0000-\u001f]/.test(s)) return ''
+  if (!/^(?:https?:\/\/|file:\/\/\/?|data:image\/[a-z0-9.+-]+;base64,[a-z0-9+/=]+$)/i.test(s)) return ''
+  return s.replace(/['"()\\\s]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0'))
+}
+
 export const toFileUrl = (p) => 'file:///' + String(p).replace(/\\/g, '/').split('/')
   .map((seg, i) => (i === 0 ? seg : encodeURIComponent(seg))).join('/')
 

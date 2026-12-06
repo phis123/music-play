@@ -140,18 +140,20 @@ async function applySourceCand(idx) {
     const fileName = String(oldPath).split('/').pop() || (String(t.title || '未知歌曲').replace(/[\\/:*?"<>|]/g, '_') + '.mp3');
     let oldMeta = {};
     try { oldMeta = JSON.parse(localStorage.getItem('meta:' + oldPath) || '{}') || {}; } catch (e) { oldMeta = {}; }
-    window.__dlCtx = {
+    const dlCtx = {
       song: {
+        id: oldMeta.songId || 0,
         name: t.title || oldMeta.title || '',
         artist: t.artist || oldMeta.artist || '',
         album: t.album || oldMeta.album || '',
         cover: t.cover || oldMeta.cover || v.cover || '',
+        duration: v.duration || t.duration || oldMeta.duration || 0,
         alias: t.alias || (oldMeta.alias ? String(oldMeta.alias).split('|') : []),
       },
       voice: v,
       lrc: '',
     };
-    const res = await downloadOnce(u.url, fileName, '');
+    const res = await downloadOnce(u.url, fileName, '', dlCtx);
     if (!res || !res.ok) throw new Error((res && res.p) || '下载替换失败');
     const newPath = (res.p && res.p.indexOf('/') >= 0) ? res.p : oldPath;
     const updatedMeta = {
@@ -161,15 +163,20 @@ async function applySourceCand(idx) {
       hasLrc: !!(t.hasLrc || oldMeta.hasLrc),
       title: t.title || oldMeta.title || '',
       alias: Array.isArray(t.alias) ? t.alias.join('|') : (oldMeta.alias || ''),
+      songId: oldMeta.songId || 0,
+      duration: v.duration || t.duration || oldMeta.duration || 0,
       voiceId: v.voiceId || v.mainTrackId,
       mainTrackId: v.mainTrackId,
       voiceTitle: v.title || '',
-      v: 2,
+      source: oldMeta.source || 'import',
+      v: 3,
     };
     try {
       localStorage.setItem('meta:' + newPath, JSON.stringify(updatedMeta));
       if (newPath !== oldPath) localStorage.setItem('meta:' + oldPath, JSON.stringify(updatedMeta));
     } catch (e) { }
+    if (typeof writeMetaSidecar === 'function') writeMetaSidecar(newPath, updatedMeta);
+    S._libDirty = true;
     t.duration = v.duration || t.duration;
     if (newPath !== oldPath) {
       S.queuePaths = S.queuePaths.map((p) => p === oldPath ? newPath : p);

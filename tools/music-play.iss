@@ -2,7 +2,7 @@
 ; 用 E:\android-toolchain\inno\ISCC.exe 编译
 
 #define AppName "music-play"
-#define AppVersion "1.0.0"
+#define AppVersion "1.0.13"
 #define AppPublisher "phis123"
 #define AppExe "music-play.exe"
 ; 打包前把 SourceDir 指到「应用目录副本」（务必排除用户曲库，否则安装包会超过 4GB 无法编译）

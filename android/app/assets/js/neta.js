@@ -111,14 +111,50 @@
     }
   }
 
-  /** 发送请求：优先用原生 HTTP 桥（无 CORS 问题） */
+  /** 异步原生 HTTP 回调分发表（由 BridgeNet.httpPostAsync 回推） */
+  const _httpPending = new Map();
+  let _httpSeq = 0;
+  root.__onHttpResp = function (reqId, ok, textOrErr) {
+    const rec = _httpPending.get(String(reqId));
+    if (!rec) return;
+    _httpPending.delete(String(reqId));
+    clearTimeout(rec.timer);
+    if (ok) rec.resolve(textOrErr);
+    else rec.reject(new Error(String(textOrErr || '网络请求失败')));
+  };
+
+  function postAsyncBridge(url, body) {
+    return new Promise(function (resolve, reject) {
+      const reqId = 'h' + (++_httpSeq) + '_' + Date.now();
+      const timer = setTimeout(function () {
+        if (_httpPending.delete(reqId)) reject(new Error('网络请求超时'));
+      }, 45000);
+      _httpPending.set(reqId, { resolve: resolve, reject: reject, timer: timer });
+      try {
+        root.Android.httpPostAsync(reqId, url, body);
+      } catch (e) {
+        if (_httpPending.delete(reqId)) {
+          clearTimeout(timer);
+          reject(e);
+        }
+      }
+    });
+  }
+
+  /** 发送请求：优先用异步原生 HTTP 桥（不阻塞 WebView JS 线程），回退同步桥 / fetch */
   async function post(path, data) {
     const body = await weapiBody(data);
     const url = 'https://music.163.com/weapi' + path;
-    if ((!root.Android || !root.Android.httpPost) && typeof fetch !== 'function') {
+    const hasAsync = !!(root.Android && typeof root.Android.httpPostAsync === 'function');
+    const hasSync = !!(root.Android && typeof root.Android.httpPost === 'function');
+    if (!hasAsync && !hasSync && typeof fetch !== 'function') {
       throw new Error('当前是旧版 App（缺少联网桥），请安装最新 APK');
     }
-    if (root.Android && root.Android.httpPost) {
+    if (hasAsync) {
+      const txt = await postAsyncBridge(url, body);
+      return parseLoose(txt);
+    }
+    if (hasSync) {
       const txt = root.Android.httpPost(url, body);
       return parseLoose(txt);
     }
@@ -180,25 +216,6 @@
       };
     }).filter(function (v) { return v.mainTrackId; });
   }
-  async function songDetail(ids) {
-    const d = await post('/v3/song/detail', { c: JSON.stringify([{ id: ids }]) });
-    const list = (d.songs || []).map(function (s) {
-      const ar = (s.ar || [])[0];
-      const al = s.al || {};
-      return {
-        id: s.id,
-        name: s.name,
-        artist: ar ? ar.name : '',
-        album: al.name || '',
-        duration: Math.round((s.dt || 0) / 1000),
-        cover: (al.picUrl || '').replace(/^http:/, 'https:'),
-        alias: [].concat(s.alia || [], s.tns || [], s.alias || []).filter(function (v, i, a) { return v && a.indexOf(v) === i; }),
-      };
-    });
-    return list;
-  }
-
-
   /** 解析分享链接里的 ID */
   function parseShareLink(text) {
     const t = String(text || '');
@@ -323,7 +340,6 @@
     weapiBody: weapiBody,
     post: post,
     searchSongs: searchSongs,
-    songDetail: songDetail,
     lyric: lyric,
     songUrl: songUrl,
     songUrlV1: songUrlV1,

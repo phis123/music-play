@@ -3,20 +3,20 @@
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $, $$, audio } from '../core/dom.js'
-import { state } from '../core/state.js'
-import { clearAllUserTrackGains, clearSearchHist, getPlaylists, savePlaylists } from '../core/store.js'
+import { getTrackIndex, state } from '../core/state.js'
+import { clearAllUserTrackGains, clearPlayCounts, clearSearchHist, getPlaylists, savePlaylists } from '../core/store.js'
 import { askText, toast } from '../core/ui.js'
 import { dismissTask } from '../core/task.js'
 import { applyTheme } from '../core/theme.js'
-import { loadCover, setCover } from '../library/cover.js'
+import { observeCovers } from '../library/cover.js'
 import { deleteTrack, fixCovers, pickRoot, rescan } from '../library/scan.js'
 import { bindHomeBodyEvents, doSearch, search, stopPreview, updateHomeSearchBody, viewHome } from '../library/search.js'
 import { doImportParse, firstArtistClean, imp, importAll, importInlineSearch, importRekw, importSwap, matchAllImport, mountImportRowsChunked, refreshOpenImpPanel, scheduleSaveImpState, updateSingleImpRow, viewImport } from '../library/import.js'
 import { healthFixAll, viewHealth } from '../library/health.js'
 import { applyCurrentTrackGain } from '../player/audio.js'
-import { paintPlayMode, play, playNextInsert, playTrack, setPlayMode } from '../player/queue.js'
+import { paintPlayMode, play, playNextInsert, playPath, playTrack, setPlayMode } from '../player/queue.js'
 import { applyLyricsStyle } from '../player/lyrics.js'
-import { bindListBodyEvents, currentListBaseTracks, deletePlaylist, filterAndSortTracks, openAddMenu, renderSidebar, toggleFav, updateListBody, viewLiked, viewLocal, viewPlaylist, viewRecent } from './lists.js'
+import { bindListBodyEvents, currentListBaseTracks, deletePlaylist, filterAndSortTracks, mountListRowsChunked, openAddMenu, renderSidebar, toggleFav, updateListBody, viewLiked, viewLocal, viewPlaylist, viewRecent } from './lists.js'
 import { viewSettings } from './settings.js'
 
 
@@ -66,6 +66,20 @@ export function bindRowActions() {
       if (t) openAddMenu(t, add)
       return
     }
+    const plRm = e.target.closest('[data-plrm-path]')
+    if (plRm) {
+      e.stopPropagation()
+      const id = location.hash.split('/').pop()
+      const v = getPlaylists()
+      const p2 = v.find((x) => x.id === id)
+      if (p2) {
+        p2.tracks = p2.tracks.filter((x) => x.path !== plRm.dataset.plrmPath)
+        savePlaylists(v)
+        renderSidebar()
+        render()
+      }
+      return
+    }
     const sortBtn = e.target.closest('[data-sort]')
     if (sortBtn) {
       e.stopPropagation()
@@ -80,7 +94,7 @@ export function bindRowActions() {
       state.queuePaths = list.map((x) => x.path)
       state.qPos = 0
       const first = list[0]
-      playTrack(first, state.tracks.indexOf(first), { keepQueue: true })
+      playTrack(first, getTrackIndex(first.path), { keepQueue: true })
       return
     }
     if (e.target.closest('[data-list-shuffle]')) {
@@ -92,7 +106,7 @@ export function bindRowActions() {
       state.queuePaths = list.map((x) => x.path)
       state.qPos = rIdx
       const chosen = list[rIdx]
-      playTrack(chosen, state.tracks.indexOf(chosen), { keepQueue: true })
+      playTrack(chosen, getTrackIndex(chosen.path), { keepQueue: true })
       toast('随机播放 ' + list.length + ' 首')
       return
     }
@@ -197,19 +211,30 @@ export function bindRowActions() {
     }
     if (e.target.closest('#setClearStatsBtn')) {
       clearSearchHist()
-      try { localStorage.removeItem('desk:playCounts') } catch { }
+      clearPlayCounts()
       render()
       toast('已清空搜索历史与播放次数统计')
       return
     }
+    // 列表/体检/首页本地匹配行统一委托点击（取代 N 个逐行监听）
+    const trackRow = e.target.closest('.track-row')
+    if (trackRow) {
+      if (trackRow.dataset.i != null && trackRow.dataset.i !== '') play(+trackRow.dataset.i)
+      else if (trackRow.dataset.path) playPath(trackRow.dataset.path)
+      return
+    }
   })
+  let _listFilterTimer = null
+  let _homeSearchTimer = null
   view.addEventListener('input', (e) => {
     if (e.target.id === 'listFilterInput') {
       state.listFilter = e.target.value
-      updateListBody()
+      clearTimeout(_listFilterTimer)
+      _listFilterTimer = setTimeout(() => updateListBody(), 90)
     } else if (e.target.id === 'searchInput') {
       search.kw = e.target.value
-      updateHomeSearchBody()
+      clearTimeout(_homeSearchTimer)
+      _homeSearchTimer = setTimeout(() => updateHomeSearchBody(), 90)
     } else if (e.target.id === 'setLrcSizeRange') {
       state.lrcSize = +e.target.value || 18
       applyLyricsStyle()
@@ -236,9 +261,13 @@ export function render() {
   let fn = routes[hash]
   if (!fn && hash.startsWith('#/playlist/')) fn = () => viewPlaylist(hash.split('/').pop())
   if (!fn) fn = viewHome
+  state.shownTracks = []
   $('#view').innerHTML = fn()
   $('#view').scrollTop = 0
   if (hash === '#/import') mountImportRowsChunked()
+  if (hash.startsWith('#/playlist/') || hash === '#/recent' || hash === '#/liked' || hash === '#/local') {
+    mountListRowsChunked()
+  }
   bindRowActions()
   renderSidebar()
   $$('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.route === hash))
@@ -404,18 +433,12 @@ export function render() {
       })
     }
   }
-  $$('[data-rowcov]').forEach((el) => {
-    const t = state.tracks[+el.dataset.rowcov]
-    if (t) loadCover(t.path, (url) => setCover(el, url))
-  })
+  observeCovers($('#view'))
   if (hash === '#/local') {
     $('#btnRescan')?.addEventListener('click', async () => { await rescan(true); render() })
     $('#btnPickRoot')?.addEventListener('click', pickRoot)
     $('#btnFixCover')?.addEventListener('click', fixCovers)
     $('#btnImport')?.addEventListener('click', () => { location.hash = '#/import' })
     $('#btnGoSettings')?.addEventListener('click', () => { location.hash = '#/settings' })
-  }
-  if (hash === '#/health') {
-    $$('#view .track-row').forEach((el) => el.addEventListener('click', () => play(+el.dataset.i)))
   }
 }

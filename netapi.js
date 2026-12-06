@@ -277,32 +277,113 @@ function hiResCover(url, size = 600) {
   return `${base}?param=${size}y${size}`
 }
 
-/** 取歌曲封面图片（尽量高清）；没有 cover 时按歌名再搜一次 */
+const MAX_COVER_BYTES = 15 * 1024 * 1024
+
+/**
+ * 封面 URL 白名单校验（防 SSRF）：
+ * - 仅允许 http/https，禁止携带 userinfo；
+ * - 拒绝 IP 字面量（回环/私网/链路本地）与 localhost/.local；
+ * - 仅允许网易云图片/音乐域名（*.music.126.net / *.126.net / *.163.com / *.127.net）。
+ */
+function isAllowedCoverUrl(urlStr) {
+  if (typeof urlStr !== 'string' || !urlStr) return false
+  let u
+  try { u = new URL(urlStr) } catch { return false }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
+  if (u.username || u.password) return false
+  const host = u.hostname.toLowerCase().replace(/\.$/, '')
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return false
+  const bare = host.replace(/^\[|\]$/g, '')
+  if (net.isIP(bare) !== 0) return false
+  return (
+    host === '163.com' ||
+    host.endsWith('.163.com') ||
+    host === '126.net' ||
+    host.endsWith('.126.net') ||
+    host === '127.net' ||
+    host.endsWith('.127.net') ||
+    host === '163yun.com' ||
+    host.endsWith('.163yun.com') ||
+    host === 'netease.com' ||
+    host.endsWith('.netease.com')
+  )
+}
+
+/** 取歌曲封面图片（尽量高清）；没有 cover 或 cover 不在白名单时按歌名再搜一次 */
 async function coverBuffer(song) {
-  let url = song && song.cover ? hiResCover(song.cover) : ''
+  let url = (song && song.cover && isAllowedCoverUrl(song.cover)) ? hiResCover(song.cover) : ''
   if (!url && song && song.name) {
     try {
       const list = await searchSongs([song.name, song.artist].filter(Boolean).join(' '), 3)
-      const hit = list.find((x) => x.cover) || list[0]
-      if (hit && hit.cover) url = hiResCover(hit.cover)
+      const hit = list.find((x) => x.cover && isAllowedCoverUrl(x.cover)) || list[0]
+      if (hit && hit.cover && isAllowedCoverUrl(hit.cover)) url = hiResCover(hit.cover)
     } catch { }
   }
   if (!url) return null
   try { return await fetchBuffer(url) } catch { return null }
 }
 
-async function fetchBuffer(url) {
+async function fetchBuffer(url, opts = {}) {
+  const maxBytes = (Number.isFinite(opts.maxBytes) && opts.maxBytes > 0) ? opts.maxBytes : MAX_COVER_BYTES
+  if (!opts._allowLoopbackForTest && !isAllowedCoverUrl(url)) {
+    throw Object.assign(new Error('COVER_URL_BLOCKED：不允许的封面地址'), { code: 'COVER_URL_BLOCKED' })
+  }
   return new Promise((resolve, reject) => {
-    const mod = url.startsWith('https') ? https : http
+    let settled = false
+    const fail = (err) => {
+      if (settled) return
+      settled = true
+      try { req.destroy() } catch { }
+      reject(err)
+    }
+    let u
+    try { u = new URL(url) } catch (e) { return reject(e) }
+    const mod = u.protocol === 'https:' ? https : http
     const req = mod.get(url, { timeout: 30000 }, (res) => {
-      if (res.statusCode !== 200) return reject(new Error('HTTP ' + res.statusCode))
+      if (res.statusCode !== 200) {
+        res.resume()
+        return fail(new Error('HTTP ' + res.statusCode))
+      }
+      const ct = String(res.headers['content-type'] || '').toLowerCase().split(';')[0].trim()
+      if (!ct || !ct.startsWith('image/')) {
+        res.resume()
+        return fail(Object.assign(new Error('COVER_INVALID_TYPE：响应不是图片 (' + (ct || 'unknown') + ')'), { code: 'COVER_INVALID_TYPE' }))
+      }
+      const cl = Number(res.headers['content-length'] || 0)
+      if (cl > maxBytes) {
+        res.resume()
+        return fail(Object.assign(new Error('COVER_TOO_LARGE：封面体积超过上限'), { code: 'COVER_TOO_LARGE' }))
+      }
       const chunks = []
-      res.on('data', (c) => chunks.push(c))
-      res.on('end', () => resolve(Buffer.concat(chunks)))
+      let got = 0
+      res.on('data', (c) => {
+        got += c.length
+        if (got > maxBytes) {
+          return fail(Object.assign(new Error('COVER_TOO_LARGE：封面体积超过上限'), { code: 'COVER_TOO_LARGE' }))
+        }
+        chunks.push(c)
+      })
+      res.on('error', fail)
+      res.on('aborted', () => fail(new Error('封面下载中断')))
+      res.on('end', () => {
+        if (settled) return
+        settled = true
+        resolve(Buffer.concat(chunks))
+      })
     })
     req.on('timeout', () => req.destroy(new Error('超时')))
-    req.on('error', reject)
+    req.on('error', fail)
   })
+}
+
+/** 计算与音频同名的旁挂 .lrc 路径；严格禁止与原音频路径重合（防覆盖非 .mp3 音频文件） */
+function sidecarLrcPath(audioFile) {
+  const abs = path.resolve(String(audioFile || ''))
+  const lrc = abs.replace(/\.[^.]+$/, '') + '.lrc'
+  if (lrc.toLowerCase() === abs.toLowerCase()) {
+    throw Object.assign(new Error('LRC_PATH_COLLISION：歌词路径与音频路径重合'), { code: 'LRC_PATH_COLLISION' })
+  }
+  return lrc
 }
 
 // 单曲音频下载上限：200MB。选值理由：单曲即使是无损 FLAC（约 5MB/分钟，
@@ -509,7 +590,8 @@ async function downloadVoiceOnce({ voice, song, target, file }) {
   try {
     const text = song && song.id ? await lyric(song.id) : ''
     if (text && text.trim()) {
-      lrcFile = assertSafeWriteTarget(file.replace(/\.mp3$/i, '.lrc'), target)
+      const candidateLrc = sidecarLrcPath(file)
+      lrcFile = assertSafeWriteTarget(candidateLrc, target)
       await fsp.writeFile(lrcFile, text, 'utf8')
     }
   } catch { /* 歌词失败不影响下载 */ }
@@ -770,5 +852,9 @@ module.exports = {
   parseTime,
   sanitize,
   findFreePort,
+  isAllowedCoverUrl,
+  fetchBuffer,
+  sidecarLrcPath,
+  MAX_COVER_BYTES,
   getPort: () => ncmPort,
 }

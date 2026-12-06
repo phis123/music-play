@@ -26,7 +26,7 @@ public class PlayerEngine {
         void onPaused();
         void onCompletion();
         void onError(int what, int extra);
-        /** 每 ~200ms 一次的位置心跳（player 线程） */
+        /** 播放期间每 ~200ms 一次的位置心跳（player 线程）；暂停/空闲时停止 */
         void onPosition(int posMs, boolean playing);
     }
 
@@ -42,8 +42,8 @@ public class PlayerEngine {
     private volatile String lastUrl = "";
 
     private android.media.audiofx.LoudnessEnhancer enhancer;
-    private float gainDb = 0f;
-    private float duckFactor = 1f;
+    private volatile float gainDb = 0f;
+    private volatile float duckFactor = 1f;
 
     public PlayerEngine() {
         thread = new HandlerThread("mp-player");
@@ -58,17 +58,10 @@ public class PlayerEngine {
             mp.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());
-            mp.setOnPreparedListener(p -> {
-                // 同步 prepare() 也会触发这个回调：只在还没进入播放态时才 start，
-                // 避免对同一数据源连续调用两次 mp.start()。
-                durationSec = safeDur();
-                preparing = false;
-                if (!playing) playInternal();
-                android.util.Log.i("MusicPlay", "engine prepared dur=" + durationSec);
-                if (cb != null) cb.onPrepared(durationSec);
-            });
+            // playUrl 全程走同步 prepare()，不再注册异步 OnPreparedListener，避免与 pause() 竞争导致误拉起播放
             mp.setOnCompletionListener(p -> {
                 playing = false;
+                stopPositionTick();
                 posMs = 0;
                 applyVolumeInternal();
                 android.util.Log.i("MusicPlay", "engine completion");
@@ -77,11 +70,11 @@ public class PlayerEngine {
             mp.setOnErrorListener((p, w, e) -> {
                 playing = false;
                 preparing = false;
+                stopPositionTick();
                 android.util.Log.w("MusicPlay", "engine error what=" + w + " extra=" + e);
                 if (cb != null) cb.onError(w, e);
                 return true;
             });
-            h.postDelayed(positionTick, 200);
         } catch (Throwable t) {
             android.util.Log.w("MusicPlay", "engine init 失败", t);
         }
@@ -89,18 +82,24 @@ public class PlayerEngine {
 
     private final Runnable positionTick = new Runnable() {
         @Override public void run() {
+            if (!playing || mp == null) return;
             try {
-                if (mp != null) {
-                    if (playing) {
-                        int p = mp.getCurrentPosition();
-                        if (p >= 0) posMs = p;
-                    }
-                    if (cb != null) cb.onPosition(posMs, playing);
-                }
+                int p = mp.getCurrentPosition();
+                if (p >= 0) posMs = p;
+                if (cb != null) cb.onPosition(posMs, true);
             } catch (Throwable ignored) { }
-            h.postDelayed(this, 200);
+            if (playing) h.postDelayed(this, 200);
         }
     };
+
+    private void startPositionTick() {
+        h.removeCallbacks(positionTick);
+        h.postDelayed(positionTick, 200);
+    }
+
+    private void stopPositionTick() {
+        h.removeCallbacks(positionTick);
+    }
 
     public void setCallback(Callback c) { cb = c; }
 
@@ -112,31 +111,49 @@ public class PlayerEngine {
 
     /** 打开并播放新的数据源；prepare 在 player 线程阻塞，不阻塞 UI/JS */
     public boolean playUrl(final String url) {
+        return playUrl(url, 0);
+    }
+
+    /** 打开并播放新的数据源，支持在 prepare 完成后原子定位到 initialSeekMs */
+    public boolean playUrl(final String url, final int initialSeekMs) {
         if (url == null || url.isEmpty()) return false;
         preparing = true;
         lastUrl = url;
         return post(() -> {
             try {
+                stopPositionTick();
+                playing = false;
                 if (mp == null) initOnThread();
                 mp.reset();
                 mp.setDataSource(url);
                 mp.prepare();      // 阻塞在 player 线程
                 durationSec = safeDur();
+                if (initialSeekMs > 0) {
+                    try {
+                        mp.seekTo(initialSeekMs);
+                        posMs = initialSeekMs;
+                    } catch (Throwable ignored) {
+                        posMs = 0;
+                    }
+                } else {
+                    posMs = 0;
+                }
                 desidePrepared();
             } catch (Throwable t) {
                 preparing = false;
                 playing = false;
+                stopPositionTick();
                 android.util.Log.w("MusicPlay", "engine playUrl 失败", t);
                 if (cb != null) cb.onError(-1, 0);
             }
         });
     }
 
-    /** prepare 已在 playUrl 内完成，这里统一切换到播放态（也供 onPrepared 回调路径复用） */
+    /** prepare 已在 playUrl 内完成，这里统一切换到播放态 */
     private void desidePrepared() {
         preparing = false;
-        playInternal();
         if (cb != null) cb.onPrepared(durationSec);
+        playInternal();
     }
 
     private void playInternal() {
@@ -145,11 +162,13 @@ public class PlayerEngine {
                 applyVolumeInternal();
                 mp.start();
                 playing = true;
+                startPositionTick();
                 android.util.Log.i("MusicPlay", "engine started");
                 if (cb != null) cb.onStarted();
             }
         } catch (Throwable t) {
             playing = false;
+            stopPositionTick();
             android.util.Log.w("MusicPlay", "engine start 失败", t);
             if (cb != null) cb.onError(-1, 0);
         }
@@ -158,6 +177,7 @@ public class PlayerEngine {
     public boolean pause() {
         return post(() -> {
             try {
+                stopPositionTick();
                 if (mp != null && mp.isPlaying()) mp.pause();
                 posMs = mp != null ? Math.max(0, mp.getCurrentPosition()) : posMs;
                 playing = false;
@@ -169,18 +189,21 @@ public class PlayerEngine {
         });
     }
 
-    /** 恢复：若是数据源失效导致的暂停，调用方应先 playUrl(lastUrl) */
+    /** 恢复：若是数据源失效导致的暂停，调用方应先 playUrl(lastUrl, pos) */
     public boolean resume() {
         return post(() -> {
             try {
                 if (mp != null && !mp.isPlaying()) {
+                    applyVolumeInternal();
                     mp.start();
                     playing = true;
+                    startPositionTick();
                     android.util.Log.i("MusicPlay", "engine resumed");
                     if (cb != null) cb.onStarted();
                 }
             } catch (Throwable t) {
                 playing = false;
+                stopPositionTick();
                 android.util.Log.w("MusicPlay", "engine resume 失败", t);
                 if (cb != null) cb.onError(-1, 0);
             }
@@ -209,17 +232,18 @@ public class PlayerEngine {
         try {
             if (mp == null) return;
             float db = gainDb;
+            float duck = duckFactor;
             if (db <= 0f) {
                 float linear = (float) Math.pow(10.0, db / 20.0);
                 if (linear < 0.05f) linear = 0.05f;
                 if (linear > 1f) linear = 1f;
-                linear *= duckFactor;
+                linear *= duck;
                 mp.setVolume(linear, linear);
                 if (enhancer != null) {
                     try { enhancer.setTargetGain(0); enhancer.setEnabled(false); } catch (Throwable ignored) { }
                 }
             } else {
-                mp.setVolume(duckFactor, duckFactor);
+                mp.setVolume(duck, duck);
                 if (enhancer == null) {
                     enhancer = new android.media.audiofx.LoudnessEnhancer(mp.getAudioSessionId());
                 }
@@ -241,7 +265,7 @@ public class PlayerEngine {
 
     public void release() {
         post(() -> {
-            h.removeCallbacks(positionTick);
+            stopPositionTick();
             try { if (enhancer != null) { enhancer.release(); enhancer = null; } } catch (Throwable ignored) { }
             try { if (mp != null) { mp.release(); mp = null; } } catch (Throwable ignored) { }
             playing = false;

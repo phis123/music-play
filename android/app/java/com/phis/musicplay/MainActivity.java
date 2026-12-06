@@ -19,6 +19,9 @@ public class MainActivity extends Activity {
     private WebView web;
     public WebView webView;
     public static MainActivity current;
+    private Bridge bridge;
+    private boolean isDebuggable = false;
+    private volatile boolean destroyed = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -32,7 +35,7 @@ public class MainActivity extends Activity {
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
         applySystemBars(sysDark);
 
-        boolean isDebuggable = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        isDebuggable = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         if (isDebuggable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
             WebView.setWebContentsDebuggingEnabled(true);
         }
@@ -42,8 +45,8 @@ public class MainActivity extends Activity {
         web = new WebView(this) {
             @Override
             protected void onWindowVisibilityChanged(int visibility) {
-                // 保持 WebView 始终向 Chromium 报告 VISIBLE，防止切到后台或息屏时冻结 JS 定时器、批量声源匹配与下载队列
-                super.onWindowVisibilityChanged(View.VISIBLE);
+                // 传递真实窗口可见性给 Chromium，避免后台空闲时持续唤醒耗电
+                super.onWindowVisibilityChanged(visibility);
             }
         };
         WebSettings s = web.getSettings();
@@ -89,6 +92,7 @@ public class MainActivity extends Activity {
 
             @Override
             public android.webkit.WebResourceResponse shouldInterceptRequest(WebView view, String url) {
+                if (!isDebuggable) return null;
                 try {
                     final String prefix = "file:///android_asset/";
                     if (url == null || !url.startsWith(prefix)) return null;
@@ -116,7 +120,8 @@ public class MainActivity extends Activity {
         });
         web.setBackgroundColor(sysDark ? 0xFF0E0F13 : 0xFFF6F7F9);
 
-        web.addJavascriptInterface(new Bridge(this, web), "Android");
+        bridge = new Bridge(this, web);
+        web.addJavascriptInterface(bridge, "Android");
         web.addJavascriptInterface(new UiBridge(this), "AndroidUi");
 
         FrameLayout root = new FrameLayout(this);
@@ -149,8 +154,28 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] res) {
         super.onRequestPermissionsResult(code, perms, res);
-        // 授权后重新加载，让前端拿到列表
-        web.postDelayed(() -> web.reload(), 300);
+        boolean granted = false;
+        if (res != null) {
+            for (int r : res) {
+                if (r == PackageManager.PERMISSION_GRANTED) {
+                    granted = true;
+                    break;
+                }
+            }
+        }
+        // 仅在真正获批且页面尚未销毁时重载，避免拒绝权限或退出后空刷/崩溃
+        if (!granted || destroyed || isDestroyed() || isFinishing() || web == null) return;
+        web.postDelayed(() -> {
+            if (!destroyed && !isDestroyed() && !isFinishing() && web != null) {
+                web.reload();
+            }
+        }, 300);
+    }
+
+    private boolean keepWebTimersAlive() {
+        PlaybackService s = PlaybackService.instance;
+        boolean playing = s != null && s.isPlaying();
+        return PlaybackService.isBgTaskActive() || playing;
     }
 
     @Override
@@ -168,14 +193,27 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         try { Diag.writeLifecycle(this, "onPause"); } catch (Throwable ignored) { }
-        // 不暂停 WebView JS 计时器，保证后台批量匹配与下载持续运行
-        if (web != null) web.resumeTimers();
+        if (web != null) {
+            if (keepWebTimersAlive()) {
+                web.resumeTimers();
+            } else {
+                web.onPause();
+                web.pauseTimers();
+            }
+        }
     }
 
     @Override
     protected void onStop() {
         super.onStop();
-        if (web != null) web.resumeTimers();
+        if (web != null) {
+            if (keepWebTimersAlive()) {
+                web.resumeTimers();
+            } else {
+                web.onPause();
+                web.pauseTimers();
+            }
+        }
     }
 
     @Override
@@ -222,9 +260,19 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        destroyed = true;
         try { Diag.writeLifecycle(this, "onDestroy"); } catch (Throwable ignored) { }
-        current = null;
-        if (web != null) web.destroy();
+        PlaybackService.setListener(null);
+        if (bridge != null) {
+            bridge.destroy();
+            bridge = null;
+        }
+        if (current == this) current = null;
+        if (web != null) {
+            web.destroy();
+            web = null;
+        }
+        webView = null;
         super.onDestroy();
     }
 }

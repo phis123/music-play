@@ -68,7 +68,7 @@ function getFloatWindow() {
 }
 
 function isFloatOpen() {
-  return !!floatWin
+  return !!(floatWin && !floatWin.isDestroyed())
 }
 
 // ---------- 主窗口 ----------
@@ -157,7 +157,8 @@ function createFloatWindow() {
 
 /** float:toggle 的窗口侧语义：开着就关，关着就开；返回切换后的状态 */
 function toggleFloatWindow() {
-  if (floatWin) { floatWin.close(); floatWin = null; return false }
+  if (floatWin && !floatWin.isDestroyed()) { floatWin.close(); floatWin = null; return false }
+  floatWin = null
   createFloatWindow()
   return true
 }
@@ -211,21 +212,26 @@ function resizeFloat(rawHeight) {
 const TRAY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAyUlEQVR4nO2X0Q2DMAxEnVM3aBeCwWGhMgNVPyIBjZ04tRMkuL8o+N6ZSMEQdVbQFryHYZX2X/Os8gxW4NogwRqsDQJPeIkHPOElXvCG5zzRAi55oxWcY0Br8Jymqj1O4JJJgBRI2jtqywJ1FrTdp9bSHqfIBHUW7gB0H8HVj+ARhwbr7wB3FyzjuBtUUGoYC7l1rVA7TP6jLQuawti1Vfdf/XTtPRMc3zRyD3jCkwG8QnCe0BZYwsUAViFyHuH0v2akDNLyPjHRB4+YZ9o9UTaiAAAAAElFTkSuQmCC'
 
 function buildTrayMenu() {
+  const hasFloat = isFloatOpen()
   return Menu.buildFromTemplate([
     {
-      label: floatWin ? '关闭悬浮歌词' : '打开悬浮歌词',
+      label: hasFloat ? '关闭悬浮歌词' : '打开悬浮歌词',
       click: () => {
-        if (floatWin) { floatWin.close(); floatWin = null }
-        else { createFloatWindow(); setTimeout(() => { if (win) win.webContents.send('float:opened') }, 300) }
+        if (floatWin && !floatWin.isDestroyed()) { floatWin.close(); floatWin = null }
+        else {
+          floatWin = null
+          createFloatWindow()
+          setTimeout(() => { if (win && !win.isDestroyed()) win.webContents.send('float:opened') }, 300)
+        }
       },
     },
     {
       label: floatLocked ? '解锁悬浮歌词（鼠标可点）' : '锁定悬浮歌词（鼠标穿透）',
-      enabled: !!floatWin,
+      enabled: hasFloat,
       click: () => setFloatLock(!floatLocked),
     },
     { type: 'separator' },
-    { label: '显示主窗口', click: () => { if (win) { win.show(); win.focus() } } },
+    { label: '显示主窗口', click: () => focusMainWindow() },
     { type: 'separator' },
     { label: '退出 music-play', click: () => app.quit() },
   ])
@@ -238,7 +244,7 @@ function createTray() {
     tray.setToolTip('music-play 悬浮歌词')
     tray.on('right-click', () => tray.popUpContextMenu(buildTrayMenu()))
     tray.on('double-click', () => {
-      if (!floatWin) { createFloatWindow(); return }
+      if (!isFloatOpen()) { floatWin = null; createFloatWindow(); return }
       setFloatLock(!floatLocked)          // 双击托盘：快速切锁定
     })
   } catch (e) {
@@ -248,7 +254,7 @@ function createTray() {
 
 /** float:menu：在无托盘的环境里也能右键弹出同一个菜单 */
 function popupFloatMenu() {
-  buildTrayMenu().popup({ window: win || undefined })
+  buildTrayMenu().popup({ window: getMainWindow() || undefined })
 }
 
 // ---------- 解锁快捷键（多候选，注册成功才算数） ----------

@@ -3,7 +3,7 @@
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $, cleanTitle, esc } from '../core/dom.js'
-import { state } from '../core/state.js'
+import { getTrackIndex, state } from '../core/state.js'
 import { finishTask, recordTaskError, startTask, stepTask } from '../core/task.js'
 import { waitNavYield } from '../core/nav.js'
 import { coverCache } from './cover.js'
@@ -76,7 +76,7 @@ export function viewHealth() {
     </div>
     <div class="page-sub" style="margin-bottom:10px">${descMap[tab] || ''}</div>
     ${curList.length
-      ? `<div class="tracklist">${curList.map((t, i) => trackRowHtml(t, state.tracks.indexOf(t), i + 1)).join('')}</div>`
+      ? `<div class="tracklist">${curList.map((t, i) => trackRowHtml(t, getTrackIndex(t.path), i + 1)).join('')}</div>`
       : `<div class="empty-note" style="padding:56px 0"><div class="big">太棒了，这一项没有发现问题</div><div>曲库状态非常健康</div></div>`}
   </div>`
 }

@@ -9,7 +9,7 @@ window.MP = window.MP || {};
 function voiceRow(v, i) {
   const busy = S.voices.busy[v.mainTrackId];
   return `<div class="row">
-    <div class="row-cover" style="background-image:url('${esc(v.cover || '')}')"></div>
+    <div class="row-cover"${bgCoverStyle(v.cover)}></div>
     <div class="row-main">
       <div class="row-title">${esc(v.title || '未命名声音')}</div>
       <div class="row-sub">${esc(v.radio || '未知电台')} · ${fmt(v.duration)}</div>

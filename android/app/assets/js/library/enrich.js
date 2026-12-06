@@ -75,6 +75,111 @@ function deleteTrack(t) {
   openSheet('del', t);
 }
 
+/** 从本地 .lrc 提取作词/作曲/语种线索，辅助无歌手同名曲目消歧（如《月光》作词:廉 + 日文假名） */
+function extractLrcHints(t) {
+  const hints = { credits: [], hasKana: false, hasHangul: false, hasHan: false, hasText: false };
+  if (!t || !t.hasLrc || !t.path || !A) return hints;
+  try {
+    const lrcPath = t.path.replace(/\.[^.]+$/, '') + '.lrc';
+    let txt = A.readText ? A.readText(lrcPath) : null;
+    if (!txt && A.loadLyric) txt = A.loadLyric(t.path);
+    if (!txt && A.loadLyricByBase) txt = A.loadLyricByBase(t.path);
+    if (!txt) return hints;
+    hints.hasText = true;
+    const head = String(txt).slice(0, 3000);
+    hints.hasKana = /[\u3040-\u30ff]/.test(head);
+    hints.hasHangul = /[\uac00-\ud7af]/.test(head);
+    hints.hasHan = /[\u4e00-\u9fff]/.test(head);
+    const seen = new Set();
+    const lines = head.split(/\r?\n/).slice(0, 18);
+    for (let i = 0; i < lines.length; i++) {
+      const body = lines[i].replace(/^\s*(?:\[\d{1,2}:\d{1,2}(?:[.:]\d{1,3})?\]\s*)+/, '').trim();
+      const m = body.match(/^(?:作[词詞]|作曲|编[曲]?|編曲|演唱|歌手|词[曲]?|lyric(?:s|ist)?|compos(?:er|ed)|artist)\s*[:：]\s*(.+)$/i);
+      if (!m) continue;
+      const parts = m[1].split(/[\/、,&，;；]/).map((s) => s.trim()).filter((s) => s.length >= 1 && s.length <= 24);
+      for (let j = 0; j < parts.length; j++) {
+        const key = parts[j].toLowerCase();
+        if (!seen.has(key)) { seen.add(key); hints.credits.push(parts[j]); }
+      }
+    }
+  } catch (e) { }
+  return hints;
+}
+
+/** 严格评估补齐候选曲目：硬时长门控（>15s 必拒）+ 标题/歌手/LRC 语种与词曲线索打分 */
+function scoreEnrichCandidate(t, cand, lrcHints) {
+  if (!cand || !cand.name) return { score: -999, bad: true, reason: '候选无效' };
+  const sTitle = String(t.title || '').trim();
+  const cName = String(cand.name || '').trim();
+  const ntRaw = normNameRaw(sTitle), nt = normName(sTitle);
+  const ncRaw = normNameRaw(cName), nc = normName(cName);
+  const aliases = Array.isArray(cand.alias) ? cand.alias : [];
+
+  let tScore = 0;
+  if (ntRaw && ncRaw && ntRaw === ncRaw) tScore = 60;
+  else if (nt && nc && nt === nc) tScore = 55;
+  else if (aliases.some((al) => { const na = normNameRaw(al); return na && (na === ntRaw || na === nt); })) tScore = 50;
+  else if (ntRaw && ncRaw && (ncRaw.indexOf(ntRaw) >= 0 || ntRaw.indexOf(ncRaw) >= 0)) tScore = 36;
+  else if (nt && nc && (nc.indexOf(nt) >= 0 || nt.indexOf(nc) >= 0)) tScore = 32;
+  if (tScore === 0) return { score: -100, bad: true, reason: '标题不匹配' };
+
+  // 硬时长门控：本地曲目与候选都有时长时，误差超过 15 秒直接否决（杜绝胡彦斌 274s 误配神椿 201s）
+  const localDur = +(t.duration || 0);
+  const candDur = +(cand.duration || 0);
+  let dScore = 0;
+  let gap = null;
+  if (localDur > 0 && candDur > 0) {
+    gap = Math.abs(candDur - localDur);
+    if (gap > 15) return { score: -80, bad: true, gap: gap, reason: '时长相差 ' + Math.round(gap) + 's' };
+    if (gap <= 3) dScore = 60;
+    else if (gap <= 6) dScore = 44;
+    else if (gap <= 10) dScore = 26;
+    else dScore = 10;
+  }
+
+  // 已有歌手时必须核对歌手一致性，禁止换歌手
+  let aScore = 0;
+  const localArtist = String(t.artist || '').trim();
+  const candArtist = String(cand.artist || '').trim();
+  if (localArtist) {
+    const naLocal = normNameRaw(firstArtistClean(localArtist)) || normNameRaw(localArtist);
+    const naCand = normNameRaw(candArtist);
+    if (naLocal && naCand && (naCand.indexOf(naLocal) >= 0 || naLocal.indexOf(naCand) >= 0)) {
+      aScore = 40;
+    } else {
+      return { score: -70, bad: true, gap: gap, reason: '歌手不一致' };
+    }
+  }
+
+  // 本地 .lrc 线索加权（假名/韩文/词曲作者）
+  let lrcBonus = 0;
+  if (lrcHints && lrcHints.hasText) {
+    const metaBlob = [cand.name, cand.artist, cand.album].concat(aliases).join(' ');
+    const candHasKana = /[\u3040-\u30ff]/.test(metaBlob);
+    const candHasHangul = /[\uac00-\ud7af]/.test(metaBlob);
+    if (lrcHints.hasKana) {
+      if (candHasKana) lrcBonus += 14;
+      else if (/国语|电视剧|秦时明月|中国|动画《[^》]*》主题曲/.test(metaBlob) && !localArtist) lrcBonus -= 18;
+    }
+    if (lrcHints.hasHangul && candHasHangul) lrcBonus += 14;
+    if (lrcHints.credits && lrcHints.credits.length) {
+      const nBlob = normNameRaw(metaBlob);
+      for (let i = 0; i < lrcHints.credits.length; i++) {
+        const cr = normNameRaw(lrcHints.credits[i]);
+        if (cr && cr.length >= 2 && nBlob.indexOf(cr) >= 0) { lrcBonus += 20; break; }
+      }
+    }
+  }
+
+  const total = tScore + dScore + aScore + lrcBonus;
+  // 无歌手且无时长校验时，短通用名（≤3 字）宁缺毋滥
+  if (!localArtist && gap === null && ntRaw.length <= 3) {
+    return { score: total, bad: true, gap: null, reason: '缺少歌手与时长依据，无法安全消歧' };
+  }
+  const minThreshold = localDur > 0 && candDur > 0 ? 78 : 85;
+  return { score: total, bad: total < minThreshold, gap: gap, reason: total < minThreshold ? '置信度不足' : '' };
+}
+
 async function enrichTracks(manual) {
   if (enriching) {
     if (manual) toast('正在后台匹配封面与歌词，请稍候…');
@@ -97,12 +202,12 @@ async function enrichTracks(manual) {
     if (cached) {
       try {
         const m = JSON.parse(cached);
-        t.artist = m.artist || t.artist || '';
-        t.cover = m.cover || '';
+        if (!t.artist && m.artist) t.artist = m.artist;
+        if (!t.cover && m.cover) t.cover = m.cover;
         t.hasLrc = t.hasLrc || !!m.hasLrc;
-        if (m.alias) t.alias = String(m.alias).split('|');
+        if ((!t.alias || !t.alias.length) && m.alias) t.alias = String(m.alias).split('|').filter(Boolean);
         if (m.title && (!t.title || t.title.length > 40)) t.title = m.title;
-        if (m.v === 2) { t._enriched = true; return false; }
+        if (m.v >= 2) { t._enriched = true; return false; }
       } catch (e) { }
       return true;
     }
@@ -128,27 +233,54 @@ async function enrichTracks(manual) {
       done++;
       stepTask(done, `正在匹配 (${done}/${todo.length})：${t.title || '未知'}`);
       try {
+        const lrcHints = extractLrcHints(t);
         const q = (t.title + ' ' + (t.artist || '')).trim();
-        const list = await window.neta.searchSongs(q, 5);
-        const hit = (list || []).find((x) => x.name && t.title && (x.name.includes(t.title) || t.title.includes(x.name))) || (list && list[0]);
+        const rawList = await window.neta.searchSongs(q, 20);
+        const merged = [];
+        const seenIds = new Set();
+        const pushCands = (arr) => {
+          (arr || []).forEach((x) => {
+            if (x && x.id != null && !seenIds.has(String(x.id))) {
+              seenIds.add(String(x.id));
+              merged.push(x);
+            }
+          });
+        };
+        pushCands(rawList);
+        // 无歌手但本地 .lrc 有词曲作者线索时，追加一次「歌名 + 词曲作者」检索提升命中率
+        if (!t.artist && lrcHints.credits.length) {
+          try {
+            const q2 = (t.title + ' ' + lrcHints.credits[0]).trim();
+            if (q2 !== q) pushCands(await window.neta.searchSongs(q2, 12));
+          } catch (e2) { }
+        }
+        let best = null;
+        for (let ci = 0; ci < merged.length; ci++) {
+          const sc = scoreEnrichCandidate(t, merged[ci], lrcHints);
+          if (!sc.bad && (!best || sc.score > best.score)) {
+            best = { song: merged[ci], score: sc.score, gap: sc.gap };
+          }
+        }
+        const hit = best ? best.song : null;
         if (!hit) {
           t._enriched = true;
-          recordTaskError(t.title || t.path, `未搜到匹配歌曲（关键词：${q}）`);
+          recordTaskError(t.title || t.path, `未找到高置信匹配（已按时长/语种门控跳过，防误配；建议用原分享链接「仅校准元数据」）`);
           continue;
         }
         if (!t.artist) t.artist = hit.artist || '';
+        if (!t.album && hit.album) t.album = hit.album;
         if (hit.cover) {
           t.cover = hit.cover;
-          S.covers.set(t.path, hit.cover);
+          setCoverCache(t.path, hit.cover);
         }
         let hasLrc = t.hasLrc;
         let lrcErr = '';
         if (!hasLrc) {
           try {
             const ly = await window.neta.lyric(hit.id);
-            const merged = ly ? (window.neta.mergeLrc ? window.neta.mergeLrc(ly.lrc || '', ly.tlyric || '') : (ly.lrc || '')) : '';
-            if (merged && merged.length > 30 && A && A.saveLyric) {
-              hasLrc = A.saveLyric(t.path, merged);
+            const mergedLrc = ly ? (window.neta.mergeLrc ? window.neta.mergeLrc(ly.lrc || '', ly.tlyric || '') : (ly.lrc || '')) : '';
+            if (mergedLrc && mergedLrc.length > 30 && A && A.saveLyric) {
+              hasLrc = A.saveLyric(t.path, mergedLrc);
               t.hasLrc = hasLrc;
               if (!hasLrc) lrcErr = '写入本地 .lrc 失败（请检查存储权限）';
             } else {
@@ -160,11 +292,21 @@ async function enrichTracks(manual) {
         }
         try { t.kbps = A && A.bitrate ? A.bitrate(t.path) : 0; } catch (e) { }
         t._enriched = true;
+        t._metaSource = 'enriched';
         if (!t.alias || !t.alias.length) t.alias = hit.alias || [];
         localStorage.setItem('meta:' + t.path, JSON.stringify({
-          artist: t.artist, cover: t.cover, hasLrc: hasLrc,
-          alias: (t.alias || []).join('|'), title: t.title || hit.name || '', v: 2,
+          artist: t.artist,
+          album: t.album || hit.album || '',
+          cover: t.cover,
+          hasLrc: hasLrc,
+          alias: (t.alias || []).join('|'),
+          title: t.title || hit.name || '',
+          songId: hit.id || 0,
+          duration: hit.duration || Math.round(t.duration || 0),
+          source: 'enriched',
+          v: 3,
         }));
+        invalidateTrackHay(t);
         if (lrcErr && manual) {
           recordTaskError(t.title, lrcErr);
         } else {
@@ -183,7 +325,7 @@ async function enrichTracks(manual) {
     const stopMsg = window.__enrichStop ? '（已手动停止）' : '';
     finishTask(
       `封面与歌词匹配完成${stopMsg}`,
-      `成功更新 ${okCnt} 首${S.task.errors.length ? ` · 异常/未匹配 ${S.task.errors.length} 首` : ''}`,
+      `成功更新 ${okCnt} 首${S.task.errors.length ? ` · 跳过/异常 ${S.task.errors.length} 首` : ''}`,
       5000
     );
   }

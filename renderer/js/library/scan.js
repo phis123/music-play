@@ -3,8 +3,8 @@
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $, audio, cleanTitle } from '../core/dom.js'
-import { state } from '../core/state.js'
-import { FAV_KEY, RECENT_KEY, favSet, getPlaylists, getRecent, savePlaylists } from '../core/store.js'
+import { setTracks, state } from '../core/state.js'
+import { favSet, getPlaylists, getRecent, saveFavSet, savePlaylists, saveRecent } from '../core/store.js'
 import { askConfirm, toast } from '../core/ui.js'
 import { finishTask, recordTaskError, startTask, stepTask } from '../core/task.js'
 import { waitNavYield } from '../core/nav.js'
@@ -40,7 +40,7 @@ export async function rescan(showFeedback) {
   }
   try {
     const lib = await window.api.scan(state.root)
-    state.tracks = lib.tracks || []
+    setTracks(lib.tracks || [])
     state.root = lib.root || state.root
     if (showFeedback) {
       const diff = state.tracks.length - prevCount
@@ -74,9 +74,9 @@ export async function deleteTrack(t) {
   if (!r || !r.ok) { toast('删除失败：' + ((r && r.reason) || '未知错误')); return }
   // 清掉本地记录
   const set = favSet(); set.delete(t.path)
-  localStorage.setItem(FAV_KEY, JSON.stringify([...set]))
+  saveFavSet(set)
   const rec = getRecent().filter((x) => x.path !== t.path)
-  localStorage.setItem(RECENT_KEY, JSON.stringify(rec))
+  saveRecent(rec)
   const pls = getPlaylists()
   for (const p of pls) p.tracks = p.tracks.filter((x) => x.path !== t.path)
   savePlaylists(pls)

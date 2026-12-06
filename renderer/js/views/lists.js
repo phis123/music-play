@@ -3,13 +3,12 @@
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $, $$, audio, cleanTitle, esc, fmt } from '../core/dom.js'
-import { state } from '../core/state.js'
-import { FAV_DIR, FAV_KEY, favSet, getPlaylists, getRecent, isFav, savePlaylists } from '../core/store.js'
+import { getTrackByPath, getTrackIndex, setTracks, state } from '../core/state.js'
+import { FAV_DIR, favSet, getPlaylists, getRecent, isFav, saveFavSet, savePlaylists } from '../core/store.js'
 import { askConfirm, askText, toast } from '../core/ui.js'
-import { loadCover, setCover } from '../library/cover.js'
-import { rescan } from '../library/scan.js'
-import { matchLocalTrack } from '../library/search.js'
-import { play, playPath } from '../player/queue.js'
+import { getSongChunkToken, nextSongChunkToken } from '../core/nav.js'
+import { observeCovers } from '../library/cover.js'
+import { matchLocalTrack, updateHomeSearchBody } from '../library/search.js'
 import { render } from './router.js'
 
 
@@ -100,7 +99,7 @@ export function filterAndSortTracks(list) {
 
 
 export function heroCardHtml({ title, sub, firstTrack, actsHtml }) {
-  const covIdx = firstTrack ? state.tracks.indexOf(firstTrack) : -1
+  const covIdx = firstTrack ? getTrackIndex(firstTrack.path) : -1
   return `<div class="hero-card">
     <div class="hero-cover" ${covIdx >= 0 ? `data-rowcov="${covIdx}"` : ''}>${covIdx < 0 ? '♪' : ''}</div>
     <div class="hero-main">
@@ -137,29 +136,30 @@ export function currentListBaseTracks() {
   const hash = location.hash || '#/local'
   if (hash === '#/liked') return favTracks()
   if (hash === '#/recent') {
-    return getRecent().map((r) => state.tracks.find((x) => x.path === r.path) || r)
+    return getRecent().map((r) => getTrackByPath(r.path) || r)
   }
   if (hash.startsWith('#/playlist/')) {
     const pl = getPlaylists().find((p) => p.id === hash.split('/').pop())
-    return pl ? pl.tracks.map((r) => state.tracks.find((x) => x.path === r.path) || r) : []
+    return pl ? pl.tracks.map((r) => getTrackByPath(r.path) || r) : []
   }
   return state.tracks
 }
 
 
-export function renderCurrentListRowsHtml() {
-  const hash = location.hash || '#/local'
-  const base = currentListBaseTracks()
-  const shown = filterAndSortTracks(base)
-  if (!shown.length) return `<div class="search-hint">没有符合筛选条件的歌曲</div>`
-  if (hash.startsWith('#/playlist/')) {
-    return `<div class="tracklist">${shown.map((t, i) => {
-      const idx = state.tracks.findIndex((x) => x.path === t.path)
+const LIST_FIRST_CHUNK = 40
+const LIST_NEXT_CHUNK = 50
+let _pendingListRows = []
+let _pendingListIsPlaylist = false
+
+function renderListSliceHtml(slice, startOffset, isPlaylist) {
+  const paused = !audio || audio.paused
+  if (isPlaylist) {
+    return slice.map((t, k) => {
+      const idx = getTrackIndex(t.path)
       const isCur = idx >= 0 && state.cur === idx
-      const paused = !audio || audio.paused
       const eq = isCur ? `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>` : ''
       return `<div class="track-row${isCur ? ' active' : ''}" data-path="${esc(t.path)}" ${idx >= 0 ? `data-i="${idx}"` : ''}>
-        <div class="idx">${i + 1}</div>
+        <div class="idx">${startOffset + k + 1}</div>
         <div class="cov" ${idx >= 0 ? `data-rowcov="${idx}"` : ''}></div>
         <div class="tt">${eq}${esc(cleanTitle(t.title))}</div>
         <div class="ar">${esc(t.artist || '未知艺人')}</div>
@@ -169,20 +169,60 @@ export function renderCurrentListRowsHtml() {
           <button class="act" data-plrm-path="${esc(t.path)}" title="移出歌单">✕</button>
         </div>
       </div>`
-    }).join('')}</div>`
+    }).join('')
   }
-  return `<div class="tracklist">${shown.map((t, i) => {
-    const idx = state.tracks.findIndex((x) => x.path === t.path)
-    if (idx >= 0) return trackRowHtml(state.tracks[idx], idx, i + 1)
+  return slice.map((t, k) => {
+    const idx = getTrackIndex(t.path)
+    if (idx >= 0) return trackRowHtml(state.tracks[idx], idx, startOffset + k + 1)
     return `<div class="track-row" data-path="${esc(t.path)}">
-      <div class="idx">${i + 1}</div>
+      <div class="idx">${startOffset + k + 1}</div>
       <div class="cov"></div>
       <div class="tt">${esc(cleanTitle(t.title))}</div>
       <div class="ar">${esc(t.artist || '未知艺人')}</div>
       <div class="du">${fmt(t.duration || 0)}</div>
       <div class="row-acts"></div>
     </div>`
-  }).join('')}</div>`
+  }).join('')
+}
+
+
+export function renderCurrentListRowsHtml() {
+  const hash = location.hash || '#/local'
+  const base = currentListBaseTracks()
+  const shown = filterAndSortTracks(base)
+  const isPlaylist = hash.startsWith('#/playlist/')
+  state.shownTracks = shown
+  _pendingListRows = shown
+  _pendingListIsPlaylist = isPlaylist
+  if (!shown.length) return `<div class="search-hint">没有符合筛选条件的歌曲</div>`
+  const firstSlice = shown.slice(0, LIST_FIRST_CHUNK)
+  return `<div class="tracklist" id="deskTrackList">${renderListSliceHtml(firstSlice, 0, isPlaylist)}</div>`
+}
+
+
+export async function mountListRowsChunked() {
+  const token = nextSongChunkToken()
+  const list = _pendingListRows
+  const isPlaylist = _pendingListIsPlaylist
+  if (!list || list.length <= LIST_FIRST_CHUNK) return
+  await new Promise((resolve) => requestAnimationFrame(resolve))
+  if (token !== getSongChunkToken()) return
+  let offset = LIST_FIRST_CHUNK
+  let deadline = performance.now() + 32
+  while (offset < list.length) {
+    if (token !== getSongChunkToken()) return
+    const box = document.getElementById('deskTrackList')
+    if (!box) return
+    const slice = list.slice(offset, offset + LIST_NEXT_CHUNK)
+    if (!slice.length) break
+    box.insertAdjacentHTML('beforeend', renderListSliceHtml(slice, offset, isPlaylist))
+    observeCovers(box)
+    offset += slice.length
+    if (offset < list.length && performance.now() >= deadline) {
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      deadline = performance.now() + 32
+    }
+  }
 }
 
 
@@ -191,31 +231,13 @@ export function updateListBody() {
   if (!box) { render(); return }
   box.innerHTML = renderCurrentListRowsHtml()
   $$('.sort-pill[data-sort]').forEach((el) => el.classList.toggle('on', el.dataset.sort === state.listSort))
-  bindListBodyEvents()
+  observeCovers(box)
+  mountListRowsChunked()
 }
 
 
 export function bindListBodyEvents() {
-  $$('#listBody .track-row').forEach((el) => el.addEventListener('click', () => {
-    if (el.dataset.i != null && el.dataset.i !== '') play(+el.dataset.i)
-    else if (el.dataset.path) playPath(el.dataset.path)
-  }))
-  $$('#listBody [data-rowcov]').forEach((el) => {
-    const t = state.tracks[+el.dataset.rowcov]
-    if (t) loadCover(t.path, (url) => setCover(el, url))
-  })
-  $$('#listBody [data-plrm-path]').forEach((el) => el.addEventListener('click', (e) => {
-    e.stopPropagation()
-    const id = location.hash.split('/').pop()
-    const v = getPlaylists()
-    const p2 = v.find((x) => x.id === id)
-    if (p2) {
-      p2.tracks = p2.tracks.filter((x) => x.path !== el.dataset.plrmPath)
-      savePlaylists(v)
-      renderSidebar()
-      render()
-    }
-  }))
+  // 点击委托与封面视口懒加载已统一收口至 router.js 的 #view 委托与 observeCovers
 }
 
 
@@ -247,9 +269,50 @@ export async function toggleFav(t) {
   const r = await window.api.fav({ filePath: t.path, on })
   if (!r || !r.ok) { toast('操作失败：' + ((r && r.reason) || '未知错误')); return }
   if (on) set.add(t.path); else set.delete(t.path)
-  localStorage.setItem(FAV_KEY, JSON.stringify([...set]))
-  await rescan()
-  render()
+  saveFavSet(set)
+
+  // 就地同步 state.tracks 中的「我喜欢的音乐」副本，免去全库 rescan() + 全页 render()
+  const curTrack = state.tracks[state.cur]
+  const curPath = curTrack ? curTrack.path : ''
+  let indicesShifted = false
+  if (on && r.file && !getTrackByPath(r.file)) {
+    state.tracks.push({ ...t, path: r.file })
+    setTracks(state.tracks)
+  } else if (!on) {
+    const baseName = String(t.path).split(/[\\/]/).pop()
+    const favSeg = '\\' + FAV_DIR + '\\'
+    const rmIdx = state.tracks.findIndex((x) => x && x.path && x.path.includes(favSeg) && String(x.path).split(/[\\/]/).pop() === baseName)
+    if (rmIdx >= 0) {
+      const nextTracks = state.tracks.filter((_, k) => k !== rmIdx)
+      indicesShifted = rmIdx < nextTracks.length
+      setTracks(nextTracks)
+      state.cur = curPath ? getTrackIndex(curPath) : -1
+    }
+  }
+
+  // 就地刷新底栏、歌词页与当前列表中的心形状态
+  if (curPath && curPath === t.path) {
+    $('#pbFav')?.classList.toggle('on', on)
+    $('#lpFav')?.classList.toggle('on', on)
+  }
+  const idx = getTrackIndex(t.path)
+  if (idx >= 0) {
+    $$(`[data-fav="${idx}"]`).forEach((btn) => btn.classList.toggle('on', on))
+  }
+  if (location.hash === '#/liked') {
+    const list = favTracks()
+    if (!list.length) render()
+    else {
+      const subEl = document.querySelector('.hero-sub')
+      if (subEl) subEl.textContent = `共 ${list.length} 首${totalDurStr(list)} · ${state.root}\\${FAV_DIR}`
+      updateListBody()
+    }
+  } else if (indicesShifted) {
+    // 若移除了数组中间的副本导致后续行 data-i 偏移，刷新当前含行索引的视图（无 rescan）
+    if ($('#listBody')) updateListBody()
+    else if ($('#homeSearchBody')) updateHomeSearchBody()
+    else if (document.querySelector('#view [data-i]')) render()
+  }
 }
 
 

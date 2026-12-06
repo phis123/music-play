@@ -3,7 +3,7 @@
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $, $$, ICON_PAUSE, ICON_PLAY, MODE_ICONS, audio, cleanTitle, fmt, toFileUrl } from '../core/dom.js'
-import { state } from '../core/state.js'
+import { getTrackByPath, getTrackIndex, state } from '../core/state.js'
 import { getOffset, getRecent, incPlayCount, isFav, pushRecent, setOffset } from '../core/store.js'
 import { toast } from '../core/ui.js'
 import { extractAmbientColor } from '../core/theme.js'
@@ -15,7 +15,7 @@ import { renderSheetDialog } from '../views/sheet.js'
 import { pickNextShuffleIndex } from '../app.js'
 
 export async function playPath(p) {
-  const idx = state.tracks.findIndex((t) => t.path === p)
+  const idx = getTrackIndex(p)
   if (idx >= 0) return play(idx)
   const rec = getRecent().find((x) => x.path === p)
   const base = String(p).split(/[\\/]/).pop()
@@ -24,7 +24,7 @@ export async function playPath(p) {
 
 
 /* ---------------- 播放模式 / 队列 / 换声源 / 会话持久化 ---------------- */
-export const trackByPath = (p) => state.tracks.find((t) => t.path === p)
+export const trackByPath = (p) => getTrackByPath(p)
 
 
 export function paintPlayMode() {
@@ -81,13 +81,20 @@ export function applyVolume(v, muted) {
 
 
 let _posSaveAt = 0
+let _lastSavedPosPath = ''
+let _lastSavedPosSec = -1
 
-/** timeupdate 节流：每 4 秒把播放位置落盘一次（拆分后由 app.js 的 timeupdate 监听调用） */
+/** timeupdate 节流：每 4 秒且整数秒变化时把播放位置落盘一次（暂停/未变化时跳过） */
 export function maybeAutoSavePosition() {
-  if (Date.now() - _posSaveAt > 4000) {
-    _posSaveAt = Date.now()
-    savePlayerSession(true)
-  }
+  if (audio.paused) return
+  const now = Date.now()
+  if (now - _posSaveAt <= 4000) return
+  const curTrack = state.tracks[state.cur]
+  const curPath = curTrack ? curTrack.path : (state.queuePaths[state.qPos] || '')
+  const curSec = Math.floor(audio.currentTime || 0)
+  if (!curPath || (curPath === _lastSavedPosPath && curSec === _lastSavedPosSec)) return
+  _posSaveAt = now
+  savePlayerSession(true)
 }
 
 export function savePlayerSession(posOnly) {
@@ -103,9 +110,12 @@ export function savePlayerSession(posOnly) {
         mode: state.mode,
       }))
     }
+    const sec = Math.floor(audio.currentTime || 0)
+    _lastSavedPosPath = curPath
+    _lastSavedPosSec = sec
     localStorage.setItem('desk:pos', JSON.stringify({
       path: curPath,
-      pos: Math.floor(audio.currentTime || 0),
+      pos: sec,
     }))
   } catch { }
 }
@@ -134,8 +144,18 @@ export async function restorePlayerSession() {
 
 
 export function captureVisibleQueue(targetPath) {
+  // 优先直接读当前列表视图维护的 JS 数组，避免每次点歌遍历 738+ DOM 节点
+  let paths = []
+  if (Array.isArray(state.shownTracks) && state.shownTracks.length) {
+    const hitInShown = state.shownTracks.findIndex((t) => t && t.path === targetPath)
+    if (hitInShown >= 0) {
+      state.queuePaths = state.shownTracks.map((t) => t.path)
+      state.qPos = hitInShown
+      return
+    }
+  }
   const rows = $$('#view .track-row')
-  const paths = rows.map((el) => {
+  paths = rows.map((el) => {
     if (el.dataset.path) return el.dataset.path
     if (el.dataset.i != null && state.tracks[+el.dataset.i]) return state.tracks[+el.dataset.i].path
     return ''
@@ -215,8 +235,16 @@ export function play(i) {
 }
 
 
+let _playToken = 0
+let _pendingMetaHandler = null
+
 export async function playTrack(t, i, opts = {}) {
   if (!t) return
+  const myToken = ++_playToken
+  if (_pendingMetaHandler) {
+    audio.removeEventListener('loadedmetadata', _pendingMetaHandler)
+    _pendingMetaHandler = null
+  }
   state.cur = i
   if (!opts.keepQueue) captureVisibleQueue(t.path)
   pushRecent(t)
@@ -226,6 +254,7 @@ export async function playTrack(t, i, opts = {}) {
   if (typeof t.gainDb !== 'number' && window.api && window.api.trackGain) {
     window.api.trackGain(t.path).then((g) => {
       t.gainDb = Number(g) || 0
+      if (myToken !== _playToken) return
       if (state.tracks[state.cur] === t) {
         applyCurrentTrackGain()
         if (state.lpMiniOpen) renderLpMiniPanel()
@@ -236,8 +265,10 @@ export async function playTrack(t, i, opts = {}) {
   applyVolume(state.vol, state.muted)
   applyCurrentTrackGain()
   if (opts.restoreSec && opts.restoreSec > 0) {
-    audio.addEventListener('loadedmetadata', function onMeta() {
+    const onMeta = () => {
       audio.removeEventListener('loadedmetadata', onMeta)
+      if (_pendingMetaHandler === onMeta) _pendingMetaHandler = null
+      if (myToken !== _playToken) return
       try { audio.currentTime = opts.restoreSec } catch { }
       $('#pbCur').textContent = fmt(opts.restoreSec)
       const dur = audio.duration || t.duration || 0
@@ -247,7 +278,9 @@ export async function playTrack(t, i, opts = {}) {
         $('#pbSeek').value = String(Math.round(pct * 10))
         $('#pbSeek').style.setProperty('--seek-pct', pct.toFixed(1) + '%')
       }
-    })
+    }
+    _pendingMetaHandler = onMeta
+    audio.addEventListener('loadedmetadata', onMeta)
   }
   if (opts.autoPlay !== false) {
     audio.play().catch((e) => console.warn('播放失败', e))
@@ -268,20 +301,23 @@ export async function playTrack(t, i, opts = {}) {
   setCover($('#pbCover'), '')
   setCover($('#lpCover'), '')
   loadCover(t.path, (url) => {
+    if (myToken !== _playToken) return
     setCover($('#pbCover'), url)
     setCover($('#lpCover'), url)
-    if (typeof extractAmbientColor === 'function') extractAmbientColor(url)
+    if (typeof extractAmbientColor === 'function') extractAmbientColor(url, t.path)
   })
 
   if (state.sheetKind === 'queue') renderSheetDialog()
   renderActiveRowInView()
 
   let lyr = await window.api.lyrics(t.path)
+  if (myToken !== _playToken) return
   if (!lyr.lines || !lyr.lines.length) {
     $('#lpSrc').textContent = '正在搜索歌词…'
     const auto = await window.api.autoLyric({
       title: cleanTitle(t.title), artist: t.artist, filePath: t.path,
     })
+    if (myToken !== _playToken) return
     if (auto && auto.ok) {
       lyr = { source: 'netease', lines: auto.lines }
       t.hasLrc = true
@@ -293,6 +329,7 @@ export async function playTrack(t, i, opts = {}) {
   updateOffsetChip()
   if (savedOff == null && state.lines.length) {
     measureLeadSilence(t.path).then((lead) => {
+      if (myToken !== _playToken) return
       if (lead == null) return
       if (lead < 150) { setOffset(t.path, 0); return }
       state.offsetMs = Math.round(lead)
@@ -317,18 +354,26 @@ export function renderActiveRowInView() {
   const curTrack = state.tracks[state.cur]
   const curPath = curTrack ? curTrack.path : ''
   const paused = !audio || audio.paused
-  $$('#view .track-row').forEach((el) => {
+  // O(1) 局部切换：只清除旧 active 行与点亮新 active 行，不遍历全列表 738+ 行
+  $$('#view .track-row.active').forEach((el) => {
     const p = el.dataset.path || (el.dataset.i != null && state.tracks[+el.dataset.i] ? state.tracks[+el.dataset.i].path : '')
-    const act = !!(curPath && p === curPath)
-    el.classList.toggle('active', act)
+    if (!curPath || p !== curPath) {
+      el.classList.remove('active')
+      el.querySelector('.eq-bars')?.remove()
+    }
+  })
+  if (!curPath) return
+  const targets = state.cur >= 0
+    ? $$('#view .track-row[data-i="' + state.cur + '"]')
+    : $$('#view .track-row').filter((el) => el.dataset.path === curPath)
+  targets.forEach((el) => {
+    el.classList.add('active')
     const tt = el.querySelector('.tt')
     if (tt) {
       const oldEq = tt.querySelector('.eq-bars')
-      if (act && !oldEq) {
+      if (!oldEq) {
         tt.insertAdjacentHTML('afterbegin', `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>`)
-      } else if (!act && oldEq) {
-        oldEq.remove()
-      } else if (act && oldEq) {
+      } else {
         oldEq.classList.toggle('paused', paused)
       }
     }

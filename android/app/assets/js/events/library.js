@@ -138,7 +138,7 @@ function handleImportClick(e) {
     return true;
   }
 
-  if (e.target.closest('#impGo') || e.target.closest('#impAll') || e.target.closest('#impStop') || e.target.closest('#impClear') ||
+  if (e.target.closest('#impGo') || e.target.closest('#impAll') || e.target.closest('#impSyncMeta') || e.target.closest('#impStop') || e.target.closest('#impClear') ||
       e.target.closest('[data-imp-swap]') || e.target.closest('[data-imp-skip]') ||
       e.target.closest('[data-imp-pick]') || e.target.closest('[data-imp-play]')) {
     const pl = e.target.closest('[data-imp-play]');
@@ -152,6 +152,7 @@ function handleImportClick(e) {
     }
     if (e.target.closest('#impGo')) { doImportParse(); return true; }
     if (e.target.closest('#impAll')) { importDownloadAll(); return true; }
+    if (e.target.closest('#impSyncMeta')) { syncImportMetadataOnly(); return true; }
     if (e.target.closest('#impClear')) {
       window.__impMatchStop = true;
       imp.link = ''; imp.name = ''; imp.items = []; imp.err = ''; imp.open = -1; imp.matching = false;

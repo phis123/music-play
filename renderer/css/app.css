@@ -586,13 +586,16 @@ body {
   flex: 1;
   background: var(--red);
   border-radius: 1.5px;
-  height: 4px;
+  height: 12px;
+  transform-origin: bottom;
+  transform: scaleY(0.32);
+  will-change: transform;
   animation: eqBounce .72s ease-in-out infinite alternate;
 }
-.eq-bars i:nth-child(2) { animation-delay: .22s; height: 9px; }
-.eq-bars i:nth-child(3) { animation-delay: .41s; height: 6px; }
-.eq-bars.paused i { animation-play-state: paused; height: 4px !important; }
-@keyframes eqBounce { 0% { height: 3px; } 100% { height: 12px; } }
+.eq-bars i:nth-child(2) { animation-delay: .22s; transform: scaleY(0.75); }
+.eq-bars i:nth-child(3) { animation-delay: .41s; transform: scaleY(0.50); }
+.eq-bars.paused i { animation-play-state: paused; transform: scaleY(0.32) !important; }
+@keyframes eqBounce { 0% { transform: scaleY(0.25); } 100% { transform: scaleY(1); } }
 
 /* ---------------- 歌词独立页（核心视觉焦点） ---------------- */
 .overlay {
@@ -804,14 +807,14 @@ body.mp-playing .lp-disc > #lpCover { animation-play-state: running; }
   line-height: 1.5;
   letter-spacing: .01em;
   color: var(--ly-en);
-  transition: font-size .22s var(--ease-out), color .22s;
+  transition: color .22s;
 }
 .ly-line .zh {
   font-size: calc(var(--lrc-size, 17px) - 1px);
   line-height: 1.55;
   margin-top: 3px;
   color: var(--ly-zh);
-  transition: font-size .22s var(--ease-out), color .22s;
+  transition: color .22s;
 }
 .ly-line.cur .en, .ly-line.cur .one {
   font-size: calc(var(--lrc-size, 17px) + 2.5px);

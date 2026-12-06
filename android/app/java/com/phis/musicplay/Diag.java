@@ -86,7 +86,13 @@ public final class Diag {
     }
 
     private static String now() {
-        return TS.format(new Date());
+        synchronized (LOCK) {
+            try {
+                return TS.format(new Date());
+            } catch (Throwable t) {
+                return "00-00 00:00:00.000";
+            }
+        }
     }
 
     private static String buildTag(Context ctx) {
@@ -100,18 +106,25 @@ public final class Diag {
 
     /** 追加一行日志；同时打 logcat，方便 adb 直接看 */
     public static void write(String tag, String msg) {
-        String line = now() + " [" + Thread.currentThread().getName() + "] " + tag + ": " + msg + "\n";
-        android.util.Log.i("MusicPlay", tag + ": " + msg);
+        String line;
+        try {
+            line = now() + " [" + Thread.currentThread().getName() + "] " + tag + ": " + msg + "\n";
+        } catch (Throwable t) {
+            line = "00-00 00:00:00.000 " + tag + ": " + msg + "\n";
+        }
+        try { android.util.Log.i("MusicPlay", tag + ": " + msg); } catch (Throwable ignored) { }
         synchronized (LOCK) {
+            FileOutputStream out = null;
             try {
                 Context ctx = appCtx;
                 if (ctx == null) return;
                 File f = new File(dir(ctx), "session.log");
                 if (f.length() > MAX_LOG) rotate(ctx);
-                FileOutputStream out = new FileOutputStream(f, true);
+                out = new FileOutputStream(f, true);
                 out.write(line.getBytes("UTF-8"));
-                out.close();
             } catch (Throwable ignored) {
+            } finally {
+                if (out != null) try { out.close(); } catch (Throwable ignored) { }
             }
         }
     }

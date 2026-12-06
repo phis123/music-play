@@ -34,14 +34,31 @@ export function cycleTheme() {
 
 
 export const _ambientCache = new Map()
+const AMBIENT_CACHE_MAX = 100
+let _ambientReqId = 0
 
-export function extractAmbientColor(url) {
+function setAmbientCache(k, rgb) {
+  if (!k) return
+  if (_ambientCache.has(k)) _ambientCache.delete(k)
+  _ambientCache.set(k, rgb)
+  if (_ambientCache.size > AMBIENT_CACHE_MAX) {
+    const oldest = _ambientCache.keys().next().value
+    if (oldest !== undefined) _ambientCache.delete(oldest)
+  }
+}
+
+export function extractAmbientColor(url, cacheKey) {
+  const reqId = ++_ambientReqId
   if (!url) {
     document.documentElement.style.setProperty('--ambient-rgb', '236, 65, 65')
     return
   }
-  if (_ambientCache.has(url)) {
-    document.documentElement.style.setProperty('--ambient-rgb', _ambientCache.get(url))
+  // 以短路径为缓存键，避免把几百 KB 的 Base64 data: URL 长期钉在 Map 键里
+  const key = cacheKey || (url.length <= 256 ? url : `len:${url.length}:${url.slice(0, 64)}:${url.slice(-32)}`)
+  if (_ambientCache.has(key)) {
+    const rgb = _ambientCache.get(key)
+    setAmbientCache(key, rgb)
+    document.documentElement.style.setProperty('--ambient-rgb', rgb)
     return
   }
   try {
@@ -69,8 +86,10 @@ export function extractAmbientColor(url) {
         if (wSum > 0) {
           rgb = `${Math.round(rSum / wSum)}, ${Math.round(gSum / wSum)}, ${Math.round(bSum / wSum)}`
         }
-        _ambientCache.set(url, rgb)
-        document.documentElement.style.setProperty('--ambient-rgb', rgb)
+        setAmbientCache(key, rgb)
+        if (reqId === _ambientReqId) {
+          document.documentElement.style.setProperty('--ambient-rgb', rgb)
+        }
       } catch { }
     }
     img.src = url

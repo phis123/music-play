@@ -39,4 +39,41 @@ export const state = {
   floatBgOpacity: (function () { try { return Math.min(80, Math.max(0, +(localStorage.getItem('lyBgOpacity') || 0))) } catch { return 0 } })(),
   floatLocked: false,
   lpMiniOpen: false,
+  shownTracks: [],
+}
+
+// O(1) 路径索引：自动与 state.tracks 同步（按数组引用 + 长度校验，自愈防漂移）
+let _indexedTracksRef = null
+let _indexedTracksLen = -1
+const _trackIndexByPath = new Map()
+
+function ensureTrackIndex() {
+  const arr = state.tracks
+  if (arr === _indexedTracksRef && arr.length === _indexedTracksLen) return
+  _trackIndexByPath.clear()
+  for (let i = 0; i < arr.length; i++) {
+    const t = arr[i]
+    if (t && t.path) _trackIndexByPath.set(t.path, i)
+  }
+  _indexedTracksRef = arr
+  _indexedTracksLen = arr.length
+}
+
+export function setTracks(list) {
+  state.tracks = Array.isArray(list) ? list : []
+  _indexedTracksRef = null
+  _indexedTracksLen = -1
+  ensureTrackIndex()
+}
+
+export function getTrackIndex(path) {
+  if (!path) return -1
+  ensureTrackIndex()
+  const idx = _trackIndexByPath.get(path)
+  return idx === undefined ? -1 : idx
+}
+
+export function getTrackByPath(path) {
+  const idx = getTrackIndex(path)
+  return idx >= 0 ? state.tracks[idx] : undefined
 }

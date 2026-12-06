@@ -23,7 +23,7 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * JS <-> 原生 薄门面：完整保持 64 个 @JavascriptInterface 契约不变，
+ * JS <-> 原生 薄门面：完整保持原有 64 个 @JavascriptInterface 契约不变，并新增 writeText / httpPostAsync，
  * 具体实现按职责下沉至 BridgeStorage / BridgeNet / Mp3LoudnessEstimator。
  */
 public class Bridge {
@@ -37,11 +37,16 @@ public class Bridge {
     private final BridgeStorage storage;
     private final BridgeNet net;
     private final Mp3LoudnessEstimator loudness;
+    private volatile boolean destroyed = false;
 
     public Bridge(Activity act, WebView web) {
         this.act = act;
         this.web = web;
         this.sp = act.getSharedPreferences("musicplay", Context.MODE_PRIVATE);
+        String savedRoot = sp.getString("custom_root_dir", null);
+        if (savedRoot != null && !savedRoot.isEmpty()) {
+            AudioStore.setCustomRootDir(act, savedRoot);
+        }
         this.storage = new BridgeStorage(act, sp);
         this.net = new BridgeNet(act, new BridgeNet.JsEval() {
             @Override
@@ -57,7 +62,7 @@ public class Bridge {
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (Bridge.this.web == null) return;
+                        if (destroyed || Bridge.this.web == null || act.isDestroyed()) return;
                         Bridge.this.web.evaluateJavascript("window.onTick&&window.onTick(" + posSec + ")", null);
                         if (playing) {
                             Bridge.this.web.evaluateJavascript("window.onPlaying&&window.onPlaying(" + durSec + ")", null);
@@ -71,18 +76,19 @@ public class Bridge {
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        if (Bridge.this.web != null) {
+                        if (!destroyed && Bridge.this.web != null && !act.isDestroyed()) {
                             Bridge.this.web.evaluateJavascript("window.onEnded&&window.onEnded()", null);
                         }
                     }
                 });
             }
         });
+    }
 
-        String savedRoot = sp.getString("custom_root_dir", null);
-        if (savedRoot != null && !savedRoot.isEmpty()) {
-            AudioStore.setCustomRootDir(savedRoot);
-        }
+    void destroy() {
+        destroyed = true;
+        PlaybackService.setListener(null);
+        net.shutdown();
     }
 
     private PlaybackService svc() {
@@ -91,22 +97,27 @@ public class Bridge {
     }
 
     private void js(final String code) {
-        if (web == null) return;
+        if (destroyed || web == null) return;
         mainHandler.post(() -> {
-            if (web != null) web.evaluateJavascript(code, null);
+            if (!destroyed && web != null && !act.isDestroyed()) {
+                web.evaluateJavascript(code, null);
+            }
         });
     }
 
     private void notifyServiceMissing(String what) {
         Log.w(TAG, "播放服务未就绪，命令被丢弃: " + what);
         mainHandler.post(() -> {
-            if (web != null) web.evaluateJavascript("window.onPlayerError&&window.onPlayerError(-2,0)", null);
+            if (!destroyed && web != null && !act.isDestroyed()) {
+                web.evaluateJavascript("window.onPlayerError&&window.onPlayerError(-2,0)", null);
+            }
         });
     }
 
     // ---------------- 曲库与存储（委托 BridgeStorage） ----------------
     @JavascriptInterface public String listAudio() { return storage.listAudio(); }
     @JavascriptInterface public String readText(String path) { return storage.readText(path); }
+    @JavascriptInterface public boolean writeText(String path, String text) { return storage.writeText(path, text); }
     @JavascriptInterface public boolean lrcExists(String audioPath) { return storage.lrcExists(audioPath); }
     @JavascriptInterface public String cover(String path) { return storage.cover(path); }
     @JavascriptInterface public int rescan() { return storage.rescan(); }
@@ -252,6 +263,7 @@ public class Bridge {
 
     // ---------------- 网络与下载（委托 BridgeNet） ----------------
     @JavascriptInterface public String httpPost(String url, String body) { return net.httpPost(url, body); }
+    @JavascriptInterface public void httpPostAsync(String reqId, String url, String body) { net.httpPostAsync(reqId, url, body); }
     @JavascriptInterface public String httpGet(String url) { return net.httpGet(url); }
     @JavascriptInterface public String download(String url, String fileName, String lrcText) { return net.download(url, fileName, lrcText); }
     @JavascriptInterface public void downloadAsync(String url, String fileName, String lrcText) { net.downloadAsync(url, fileName, lrcText); }
@@ -265,7 +277,9 @@ public class Bridge {
     @JavascriptInterface
     public void nativeDelay(final int id, final int ms) {
         mainHandler.postDelayed(() -> {
-            if (web != null) web.evaluateJavascript("window.__onNativeDelay&&window.__onNativeDelay(" + id + ")", null);
+            if (!destroyed && web != null && !act.isDestroyed()) {
+                web.evaluateJavascript("window.__onNativeDelay&&window.__onNativeDelay(" + id + ")", null);
+            }
         }, Math.max(0, ms));
     }
 

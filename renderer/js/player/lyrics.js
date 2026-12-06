@@ -38,52 +38,118 @@ export function renderLyrics() {
   box.innerHTML = ''
   state.activeIdx = -1
   $('#lpEmpty').classList.toggle('hidden', state.lines.length > 0)
+  const frag = document.createDocumentFragment()
   state.lines.forEach((l) => {
     const d = document.createElement('div')
     d.className = 'ly-line'
     if (l.pair && l.pair.length > 1) {
-      d.innerHTML = '<div class="en"></div><div class="zh"></div>'
-      d.querySelector('.en').textContent = l.pair[0]
-      d.querySelector('.zh').textContent = l.pair[1]
+      const en = document.createElement('div')
+      en.className = 'en'
+      en.textContent = l.pair[0]
+      const zh = document.createElement('div')
+      zh.className = 'zh'
+      zh.textContent = l.pair[1]
+      d.appendChild(en)
+      d.appendChild(zh)
     } else {
-      d.innerHTML = '<div class="one"></div>'
-      d.querySelector('.one').textContent = l.text
+      const one = document.createElement('div')
+      one.className = 'one'
+      one.textContent = l.text
+      d.appendChild(one)
     }
-    box.appendChild(d)
+    frag.appendChild(d)
   })
+  box.appendChild(frag)
   state.activeIdx = -2
   syncLyrics(true)
   pushFloat()
 }
 
 
+function findLyricIndex(lines, ms, prevIdx) {
+  const len = lines.length
+  if (!len) return -1
+  const target = ms + 60
+  // 游标快路径：顺序播放时绝大多数 tick 仍在当前句或刚进入下一句（O(1)）
+  if (prevIdx >= 0 && prevIdx < len && lineTime(lines[prevIdx]) <= target) {
+    if (prevIdx + 1 >= len || lineTime(lines[prevIdx + 1]) > target) return prevIdx
+    if (prevIdx + 2 >= len || lineTime(lines[prevIdx + 2]) > target) return prevIdx + 1
+  }
+  // 二分查找：快进/快退/初始定位（O(log N)）
+  if (lineTime(lines[0]) > target) return -1
+  let lo = 0
+  let hi = len - 1
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    if (lineTime(lines[mid]) <= target) lo = mid
+    else hi = mid - 1
+  }
+  return lo
+}
+
+
+function applyLineClasses(kids, i, idx) {
+  if (i < 0 || i >= kids.length) return
+  const dist = Math.abs(i - idx)
+  const cl = kids[i].classList
+  cl.toggle('cur', i === idx)
+  cl.toggle('near', dist === 1)
+  cl.toggle('far', dist >= 3)
+}
+
+
 export function syncLyrics(force) {
   if (!state.lines.length) return
+  const page = $('#lyricsPage')
+  const pageOpen = !!(page && !page.classList.contains('hidden'))
+  // 歌词页收起且未开悬浮歌词时，完全跳过同步与 DOM 访问
+  if (!pageOpen && !state.floatOn) return
+
+  const prevIdx = state.activeIdx
+  const idx = findLyricIndex(state.lines, audio.currentTime * 1000, prevIdx)
+  const idxChanged = idx !== prevIdx
+
+  if (!pageOpen) {
+    if (idxChanged) {
+      state.activeIdx = idx
+      pushFloat()
+    }
+    return
+  }
+
   const pane = document.querySelector('.lp-right')
   const box = $('#lpLyrics')
   if (!pane || !box) return
-
-  const ms = audio.currentTime * 1000
-  let idx = -1
-  for (let i = 0; i < state.lines.length; i++) {
-    if (lineTime(state.lines[i]) <= ms + 60) idx = i
-    else break
-  }
-
   const kids = box.children
-  if (idx !== state.activeIdx) {
-    for (let i = 0; i < kids.length; i++) {
-      const dist = Math.abs(i - idx)
-      kids[i].classList.toggle('cur', i === idx)
-      kids[i].classList.toggle('near', dist === 1)
-      kids[i].classList.toggle('far', dist >= 3)
+
+  if (idxChanged || force) {
+    if (force || prevIdx < 0) {
+      for (let i = 0; i < kids.length; i++) applyLineClasses(kids, i, idx)
+    } else {
+      // 仅更新旧/新激活句 ±3 窗口，避免每次换行扫描全表 DOM
+      const lo1 = Math.max(0, prevIdx - 3)
+      const hi1 = Math.min(kids.length - 1, prevIdx + 3)
+      for (let i = lo1; i <= hi1; i++) applyLineClasses(kids, i, idx)
+      const lo2 = Math.max(0, idx - 3)
+      const hi2 = Math.min(kids.length - 1, idx + 3)
+      for (let i = lo2; i <= hi2; i++) applyLineClasses(kids, i, idx)
     }
     state.activeIdx = idx
-    pushFloat()
+    if (idxChanged) pushFloat()
   }
 
-  const following = Date.now() - (state.lastUserScrollAt || 0) > 3000
+  const wasUserScroll = !!(state.lastUserScrollAt && state.lastUserScrollAt > 0)
+  const following = !wasUserScroll || (Date.now() - state.lastUserScrollAt > 3000)
   if (!force && !following) return          // 用户刚滑动过，先不抢
+
+  const resumedFromUser = wasUserScroll && following
+  if (force || resumedFromUser) {
+    state.lastUserScrollAt = 0
+    $('#lpResume')?.classList.add('hidden')
+  }
+
+  // 仅在换行、强制同步或从手动滚动恢复跟随时触发滚动，杜绝 4Hz 连续读取 offsetTop 与 smooth scroll 抖动
+  if (!force && !idxChanged && !resumedFromUser) return
 
   // 首句（或还没到第一句）→ 顶部对齐；其余居中
   if (idx <= 0) {
@@ -94,27 +160,56 @@ export function syncLyrics(force) {
     const top = el.offsetTop - pane.clientHeight / 2 + el.offsetHeight / 2
     scrollLyricsTo(top, !force)
   }
-  // 自动跟随恢复（无论 force 还是 3 秒静默后自动恢复）都要收起「回到当前句」胶囊，
-  // 否则用户滚过一次、3 秒后自动恢复了，胶囊还会一直挂在那里。
-  if (force) state.lastUserScrollAt = 0
-  $('#lpResume')?.classList.add('hidden')
 }
 
 
 /**
- * 用 Web Audio 解码音频，测开头静音多长（毫秒）。
- * 取左右声道平均能量，前 30 秒内第一次超过阈值的位置。
+ * 用 Web Audio 解码音频前 768KB 切片，测开头静音多长（毫秒）。
+ * 只流式读取头部有限切片，绝不把 30MB FLAC 整首读入并解码到渲染进程内存；
+ * 无论成功或解码报错，finally 必定关闭 AudioContext 防泄漏（P2-13）。
  */
+const LEAD_SILENCE_MAX_BYTES = 768 * 1024
+
 export async function measureLeadSilence(path) {
+  let ctx = null
   try {
+    // 无损/容器大文件切片后无法单独解码，直接跳过，避免整首解码吃爆内存
+    if (/\.(?:flac|wav|ape|m4a|ogg|opus)$/i.test(String(path || ''))) return null
     const res = await fetch(toFileUrl(path))
-    const buf = await res.arrayBuffer()
+    if (!res.ok) return null
+    let buf = null
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader()
+      const chunks = []
+      let got = 0
+      try {
+        while (got < LEAD_SILENCE_MAX_BYTES) {
+          const { done, value } = await reader.read()
+          if (done || !value) break
+          const need = LEAD_SILENCE_MAX_BYTES - got
+          const slice = value.byteLength > need ? value.subarray(0, need) : value
+          chunks.push(slice)
+          got += slice.byteLength
+        }
+      } finally {
+        try { await reader.cancel() } catch { }
+      }
+      if (got < 4096) return null
+      const merged = new Uint8Array(got)
+      let off = 0
+      for (const c of chunks) { merged.set(c, off); off += c.byteLength }
+      buf = merged.buffer
+    } else {
+      const full = await res.arrayBuffer()
+      buf = full.byteLength > LEAD_SILENCE_MAX_BYTES ? full.slice(0, LEAD_SILENCE_MAX_BYTES) : full
+    }
     const AC = window.AudioContext || window.webkitAudioContext
-    const ctx = new AC()
-    const audio = await ctx.decodeAudioData(buf)
-    const sr = audio.sampleRate
-    const ch0 = audio.getChannelData(0)
-    const ch1 = audio.numberOfChannels > 1 ? audio.getChannelData(1) : null
+    if (!AC) return null
+    ctx = new AC()
+    const decoded = await ctx.decodeAudioData(buf)
+    const sr = decoded.sampleRate
+    const ch0 = decoded.getChannelData(0)
+    const ch1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : null
     const limit = Math.min(ch0.length, Math.floor(sr * 30))
     const TH = 0.012          // 幅度阈值（约 -38dB）
     let i = 0
@@ -122,10 +217,13 @@ export async function measureLeadSilence(path) {
       const v = Math.abs(ch0[i]) + (ch1 ? Math.abs(ch1[i]) : 0)
       if (v > TH) break
     }
-    ctx.close()
     return Math.round((i / sr) * 1000)
   } catch (e) {
     return null
+  } finally {
+    if (ctx) {
+      try { await ctx.close() } catch { }
+    }
   }
 }
 

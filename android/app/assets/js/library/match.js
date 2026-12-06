@@ -12,24 +12,31 @@ function idNorm(s) {
     .toLowerCase()
     .replace(/[\s\-_—–·・.,，。:：;；!！?？'"“”‘’\/\\|~`+*#@&^%$=<>{}\[\]()（）【】「」]/g, '');
 }
-/** 曲目的别名/译名（存在 meta 缓存里） */
-
-/** 曲目的别名/译名（存在 meta 缓存里） */
+/** 曲目的别名/译名（已在 loadLibrary 注入到 t.alias，避免筛选热路径重复解析 localStorage） */
 function trackAliases(t) {
+  if (!t) return [];
   if (Array.isArray(t.alias) && t.alias.length) return t.alias;
   if (typeof t.alias === 'string' && t.alias) return t.alias.split('|');
+  if (t._metaLoaded) return [];
   try {
     const meta = JSON.parse(localStorage.getItem('meta:' + t.path) || 'null');
     if (meta && meta.alias) return String(meta.alias).split('|');
   } catch (e) { }
   return [];
 }
-/** 一个曲目的可检索文本 */
 
-/** 一个曲目的可检索文本 */
+function invalidateTrackHay(t) {
+  if (t) t._searchHay = '';
+}
+
+/** 一个曲目的可检索文本（预计算并缓存于 t._searchHay，筛选零 localStorage/正则开销） */
 function trackHay(t) {
+  if (!t) return '';
+  if (t._searchHay) return t._searchHay;
   const base = String(t.path || '').split('/').pop().replace(/\.[^.]+$/, '');
-  return idNorm([t.title, t.artist, t.album, base, trackAliases(t).join(' ')].join(' '));
+  const hay = idNorm([t.title, t.artist, t.album, base, trackAliases(t).join(' ')].join(' '));
+  t._searchHay = hay;
+  return hay;
 }
 /** 本地检索：空关键词算命中 */
 

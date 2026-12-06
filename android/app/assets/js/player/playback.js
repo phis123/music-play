@@ -8,6 +8,8 @@ window.MP = window.MP || {};
 /* ---------------- 播放状态持久化与恢复 ---------------- */
 let _posSaveTimer = 0;
 
+let _lastSavedPosKey = '';
+
 function savePlayerSession(posOnly) {
   try {
     if (!posOnly && S.queuePaths.length && S.cur >= 0) {
@@ -17,10 +19,15 @@ function savePlayerSession(posOnly) {
         path: S.queuePaths[S.cur] || '',
       }));
     }
-    if (S.queuePaths[S.cur]) {
+    const p = S.queuePaths[S.cur];
+    if (p) {
+      const secInt = Math.floor(S.pos || 0);
+      const key = p + '|' + secInt;
+      if (posOnly && key === _lastSavedPosKey) return;
+      _lastSavedPosKey = key;
       localStorage.setItem('player:pos', JSON.stringify({
-        path: S.queuePaths[S.cur],
-        pos: Math.floor(S.pos || 0),
+        path: p,
+        pos: secInt,
       }));
     }
   } catch (e) { }
@@ -112,11 +119,7 @@ function showMini(t) {
   coverFor(t, $('#miniCover'));
   coverFor(t, $('#npCover'));
   const url = S.covers.get(t.path) || '';
-  const bg = $('#npBg');
-  if (bg) {
-    bg.style.backgroundImage = url ? `url("${url}")` : '';
-  }
-  extractAmbientColor(url);
+  extractAmbientColor(url, t.path);
   $('#npTitle').textContent = t.title || '未知标题';
   $('#npArtist').textContent = t.artist || '未知艺人';
   S.dur = t.duration || 0;
@@ -136,7 +139,7 @@ function enterPreviewMode(title, artist, coverUrl, durSec) {
   // 关键：试听也属于「已经播过东西」，必须清掉恢复会话标志，
   // 否则之后点「恢复」会被 _restoredNeedsPlay 分支劫走，去重播队列里的本地歌。
   S._restoredNeedsPlay = false;
-  S.covers.set(path, coverUrl || '');
+  setCoverCache(path, coverUrl || '');
   showMini({
     path,
     title: title || '试听',

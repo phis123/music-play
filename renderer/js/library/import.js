@@ -2,7 +2,7 @@
  * library/import.js — 批量导入（解析分享链接 → 匹配播客声源 → 批量下载）
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
-import { $, cleanTitle, esc, fmt, fmtPlays } from '../core/dom.js'
+import { $, cleanTitle, esc, fmt, fmtPlays, safeCssUrl } from '../core/dom.js'
 import { state } from '../core/state.js'
 import { askText, toast } from '../core/ui.js'
 import { finishTask, recordTaskError, startTask, stepTask } from '../core/task.js'
@@ -135,8 +135,9 @@ export function candStripHtml(it, i) {
                 : `<span class="imp-cand-badge warn">差 ${fmt(gapAbs)}</span>`
           const authorTxt = [v.dj ? `by ${v.dj}` : '', v.radio || ''].filter(Boolean).join(' · ') || '未知来源'
           const playsTxt = v.plays ? ` · ${fmtPlays(v.plays)}播放` : ''
+          const safeCov = safeCssUrl(v.cover)
           return `<div class="imp-cand-row${sel ? ' sel' : ''}" data-imp-pick="${i}:${k}">
-            <div class="imp-cand-cov" style="background-image:url('${esc(v.cover || '')}')">
+            <div class="imp-cand-cov"${safeCov ? ` style="background-image:url('${esc(safeCov)}')"` : ''}>
               <button class="imp-cand-play${isPv ? ' on' : ''}" data-imp-pv="${i}:${k}" title="试听声源">${isPv ? '❚❚' : '▶'}</button>
             </div>
             <div class="imp-cand-body">

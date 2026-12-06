@@ -6,17 +6,18 @@
  * assertSafeWriteTarget（此处包装成带 userDataDir 的版本），不新增任何绕过入口。
  * library:scan 的 dir 必须已在授权集合内（新目录唯一入口是 dialog:pickFolder）。
  */
-const { app, dialog, shell } = require('electron')
+const { app, dialog, shell, nativeImage } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const fsp = fs.promises
 const { parseLrc } = require('../lib/lrc')
-const { estimateFileGainDbSync } = require('../lib/loudness')
+const { estimateFileGainDb, fallbackReadMp3Meta } = require('../lib/loudness')
 const {
   authorizeDir,
   assertInsideLibrary: _assertInsideLib,
   isInsideLibrary,
   assertSafeWriteTarget: _assertSafeWrite,
+  assertAudioFile: _assertAudioFile,
 } = require('../lib/path-guard')
 const { pathToFileURL } = require('url')
 const netapi = require('../netapi')
@@ -31,6 +32,10 @@ const assertSafeWriteTarget = (filePath, opts = {}) => _assertSafeWrite(filePath
   ...opts,
   userDataDir: opts && opts.allowUserData ? app.getPath('userData') : '',
 })
+const assertAudioFile = (filePath, opts = {}, fileOpts = {}) => _assertAudioFile(filePath, {
+  ...opts,
+  userDataDir: opts && opts.allowUserData ? app.getPath('userData') : '',
+}, fileOpts)
 
 const fileUrl = (p) => pathToFileURL(path.resolve(String(p))).href
 
@@ -65,20 +70,25 @@ let scanGen = 0
 function scanCachePath() {
   return path.join(app.getPath('userData'), SCAN_CACHE_FILE)
 }
-// 增量缓存：{ [绝对路径]: { size, mtimeMs, title, artist, album, duration, bitrate, hasLrc } }
+// 增量缓存：{ [绝对路径]: { size, mtimeMs, title, artist, album, duration, bitrate, hasLrc, gainDb } }
 // 读写失败一律降级为空缓存 / 跳过写盘，绝不因此让扫描失败。
-function loadScanCache() {
+async function loadScanCache() {
   try {
-    const raw = JSON.parse(fs.readFileSync(scanCachePath(), 'utf8'))
+    const raw = JSON.parse(await fsp.readFile(scanCachePath(), 'utf8'))
     if (raw && raw.version === SCAN_CACHE_VERSION && raw.entries && typeof raw.entries === 'object') return raw.entries
   } catch { /* 缓存损坏或不存在：全量扫描 */ }
   return {}
 }
-function saveScanCache(entries) {
+async function saveScanCache(entries) {
+  const target = scanCachePath()
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
   try {
-    fs.mkdirSync(path.dirname(scanCachePath()), { recursive: true })
-    fs.writeFileSync(scanCachePath(), JSON.stringify({ version: SCAN_CACHE_VERSION, updatedAt: Date.now(), entries }, null, 2), 'utf8')
-  } catch { /* 写缓存失败不影响本次扫描结果 */ }
+    await fsp.mkdir(path.dirname(target), { recursive: true })
+    await fsp.writeFile(tmp, JSON.stringify({ version: SCAN_CACHE_VERSION, updatedAt: Date.now(), entries }), 'utf8')
+    await fsp.rename(tmp, target)
+  } catch {
+    try { await fsp.unlink(tmp) } catch { /* 忽略 */ }
+  }
 }
 
 // 有限并发任务队列（手写，不引入新依赖）：limit 个 worker 各自取下一个任务，
@@ -269,13 +279,14 @@ async function handleScan(event, dir) {
     const lrcPath = path.join(path.dirname(f), path.basename(f, path.extname(f)) + '.lrc')
     return fs.existsSync(lrcPath)
   }
-  const cache = loadScanCache()
+  const cache = await loadScanCache()
   const mm = await mmModule().catch(() => null)
   const tracks = []
   const newCache = {}
   let done = 0
   let lastSent = 0
   const emitProgress = () => {
+    if (scanGen !== myGen) return
     lastSent = done
     sendProgress({ phase: 'parse', done, total: limited.length, totalFiles: total, cancelled: scanCancelRequested })
   }
@@ -283,15 +294,19 @@ async function handleScan(event, dir) {
     let stat = null
     try { stat = await fsp.stat(f) } catch { /* 取不到 stat 时按缓存未命中处理 */ }
     const hasLrc = hasLrcFor(f)
-    // 缓存命中：(path, size, mtimeMs) 全一致才复用，直接跳过 parseFile。
-    if (stat && cache[f] && cache[f].size === stat.size && cache[f].mtimeMs === stat.mtimeMs) {
-      const c = cache[f]
-      const gainDb = typeof c.gainDb === 'number' ? c.gainDb : estimateFileGainDbSync(f)
+    // 缓存命中：(path, size, mtimeMs) 全一致才复用；若之前因 MpegContentError 存成 duration=0 且无歌手的 MP3，则重走兜底解析自愈。
+    const cached = stat && cache[f] && cache[f].size === stat.size && cache[f].mtimeMs === stat.mtimeMs ? cache[f] : null
+    const needsMp3Heal = !!(cached && !cached.artist && !(cached.duration > 0) && path.extname(f).toLowerCase() === '.mp3')
+    if (cached && !needsMp3Heal) {
+      const c = cached
+      const gainDb = typeof c.gainDb === 'number' ? c.gainDb : await estimateFileGainDb(f)
       newCache[f] = { size: stat.size, mtimeMs: stat.mtimeMs, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc, gainDb }
       return { path: f, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc, gainDb }
     }
-    let title = path.basename(f, path.extname(f))
+    const baseName = path.basename(f, path.extname(f))
+    let title = baseName
     let artist = '', album = '', duration = 0, bitrate = 0, tagGain = null
+    let mmFailed = false
     if (mm) {
       try {
         const meta = await mm.parseFile(f, { duration: true, skipCovers: true })
@@ -301,32 +316,48 @@ async function handleScan(event, dir) {
         duration = meta.format.duration || 0
         bitrate = Math.round((meta.format.bitrate || 0) / 1000)
         if (meta.common.replaygain_track_gain) tagGain = meta.common.replaygain_track_gain
-      } catch { /* 退回文件名 */ }
+      } catch {
+        mmFailed = true
+      }
+    }
+    // music-metadata 遇到部分播客 MP3 会抛 MpegContentError 导致整条标签与时长丢失：用纯 JS ID3v2 + MPEG 帧兜底恢复
+    if ((mmFailed || (!artist && !(duration > 0))) && path.extname(f).toLowerCase() === '.mp3') {
+      const fb = await fallbackReadMp3Meta(f)
+      if (fb) {
+        if (fb.title && title === baseName) title = fb.title
+        if (fb.artist && !artist) artist = fb.artist
+        if (fb.album && !album) album = fb.album
+        if (fb.duration > 0 && !(duration > 0)) duration = fb.duration
+        if (fb.bitrate > 0 && !(bitrate > 0)) bitrate = fb.bitrate
+      }
     }
     // 没有标签时用文件名兜底
-    if (!artist || title === path.basename(f, path.extname(f))) {
-      const g = parseName(path.basename(f, path.extname(f)))
-      if (g.artist) { title = g.title; artist = g.artist }
+    if (!artist || title === baseName) {
+      const g = parseName(baseName)
+      if (g.artist) {
+        if (title === baseName) title = g.title
+        if (!artist) artist = g.artist
+      }
     }
-    const gainDb = estimateFileGainDbSync(f, tagGain)
+    const gainDb = await estimateFileGainDb(f, tagGain)
     if (stat) newCache[f] = { size: stat.size, mtimeMs: stat.mtimeMs, title, artist, album, duration, bitrate, hasLrc, gainDb }
     return { path: f, title, artist, album, duration, bitrate, hasLrc, gainDb }
   }
   // 有限并发解析；每完成一批（每 10 首或全部完成）推送一次真实进度。
-  // 取消只在取下一个任务前检查：在途的最多 SCAN_CONCURRENCY 首会跑完当前解析。
+  // 取消或被新一代扫描取代时立即停止（不再让旧扫描空跑并污染进度条）。
   await runLimited(limited, SCAN_CONCURRENCY, async (f) => {
     const t = await parseOne(f)
     if (t) tracks.push(t)
     done++
     if (done - lastSent >= 10 || done === limited.length) emitProgress()
-  }, () => scanCancelRequested)
-  if (scanCancelRequested) emitProgress()
+  }, () => scanCancelRequested || scanGen !== myGen)
+  if (scanCancelRequested && scanGen === myGen) emitProgress()
   const stillCurrent = mergeScanGen(scanGen, myGen)
   // 只保留本次扫描到的文件条目（已删除文件的旧缓存随之丢弃，避免缓存文件无界增长）；
   // 取消时只保存已处理部分的条目，未处理文件下次重新解析。
-  if (stillCurrent) saveScanCache(newCache)
+  if (stillCurrent) await saveScanCache(newCache)
   sortTracksByTitle(tracks)
-  return { root: target, tracks, total, truncated, cancelled: scanCancelRequested }
+  return { root: target, tracks, total, truncated, cancelled: scanCancelRequested || !stillCurrent }
 }
 
 /** library:scan-cancel：只取消当前代际；不传则视为取消最新一次扫描 */
@@ -393,8 +424,25 @@ async function handleCoverGet(filePath) {
     const meta = await mm.parseFile(filePath, { duration: false, skipCovers: false })
     const pic = (meta.common.picture || [])[0]
     if (pic && pic.data) {
-      const b64 = Buffer.from(pic.data).toString('base64')
-      url = `data:${pic.format || 'image/jpeg'};base64,${b64}`
+      let outBuf = Buffer.from(pic.data)
+      let mime = pic.format || 'image/jpeg'
+      try {
+        if (nativeImage && typeof nativeImage.createFromBuffer === 'function') {
+          const img = nativeImage.createFromBuffer(outBuf)
+          if (img && !img.isEmpty()) {
+            const sz = img.getSize()
+            const resized = (sz.width > 160 || sz.height > 160)
+              ? (sz.width >= sz.height ? img.resize({ width: 160 }) : img.resize({ height: 160 }))
+              : img
+            const jpg = resized.toJPEG(80)
+            if (jpg && jpg.length) {
+              outBuf = jpg
+              mime = 'image/jpeg'
+            }
+          }
+        }
+      } catch { /* 非 Electron 或解码失败时回退原图 */ }
+      url = `data:${mime};base64,${outBuf.toString('base64')}`
     }
   } catch { /* 忽略 */ }
   setCoverCache(filePath, url)
@@ -412,7 +460,7 @@ async function handlePickFolder() {
 async function handleAudioGain(filePath) {
   try {
     const checked = assertInsideLibrary(filePath)
-    return estimateFileGainDbSync(checked)
+    return await estimateFileGainDb(checked)
   } catch {
     return 0
   }
@@ -420,10 +468,11 @@ async function handleAudioGain(filePath) {
 
 // ---------- 收藏（复制到「我喜欢的音乐」文件夹） ----------
 const FAV_DIR_NAME = '我喜欢的音乐'
-async function handleFav({ filePath, on }) {
+async function handleFav(payload) {
   try {
-    // 收藏是“复制源文件进收藏目录”：源文件必须在库内（目标端原有 path.basename 保留）
-    const checkedSrc = assertInsideLibrary(filePath)
+    const { filePath, on } = (payload && typeof payload === 'object') ? payload : {}
+    // 收藏是“复制源文件进收藏目录”：源文件必须是曲库内的常规音频文件
+    const checkedSrc = assertAudioFile(filePath)
     const dir = path.join(root, FAV_DIR_NAME)
     await fsp.mkdir(dir, { recursive: true })
     // 收藏目录本身若是指向库外的符号链接/junction，一律拒绝，避免复制或删除落到库外
@@ -456,13 +505,14 @@ async function handleCoverFix(tracks) {
   let done = 0, skipped = 0
   const errors = []
   for (const t of list) {
-    // 越界曲目或派生 .jpg 为符号链接时不写盘，记入 errors（不中断其余曲目）
+    // 越界曲目、非音频文件或派生 .jpg 为符号链接时不写盘，记入 errors（不中断其余曲目）
     let side = ''
+    let trackPath = ''
     try {
-      const trackPath = assertInsideLibrary(t.path)
+      trackPath = assertAudioFile(t && t.path)
       side = assertSafeWriteTarget(trackPath.replace(/\.[^.]+$/, '') + '.jpg')
     } catch {
-      errors.push({ name: t.title || t.path, reason: 'PATH_OUTSIDE_LIBRARY：路径不在曲库授权目录内' })
+      errors.push({ name: (t && (t.title || t.path)) || '未知项', reason: 'PATH_OUTSIDE_LIBRARY：路径不在曲库授权目录内或不是音频文件' })
       continue
     }
     if (fs.existsSync(side)) { skipped++; continue }
@@ -471,6 +521,7 @@ async function handleCoverFix(tracks) {
       if (buf && buf.length) {
         fs.writeFileSync(side, buf)
         coverCache.delete(t.path)
+        coverCache.delete(trackPath)
         done++
       } else {
         errors.push({ name: t.title || t.path, reason: '未在网易云搜到匹配的高清封面' })
@@ -479,14 +530,13 @@ async function handleCoverFix(tracks) {
       errors.push({ name: t.title || t.path, reason: String(e.message || e) })
     }
   }
-  coverCache.clear()
   return { done, skipped, total: list.length, errors }
 }
 
-// 删除文件：扩展名白名单 + 只能删库内文件 + 回收站失败不回退直接删除
+// 删除文件：扩展名白名单 + 只能删库内常规音频文件 + 回收站失败不回退直接删除
 async function handleDelete(filePath) {
   try {
-    const checked = assertInsideLibrary(filePath)
+    const checked = assertAudioFile(filePath)
     const base = checked.replace(/\.[^.]+$/, '')
     const targets = [checked, base + '.lrc', base + '.jpg']
     let removed = 0

@@ -39,14 +39,28 @@ function cycleTheme() {
 }
 
 const _ambientCache = new Map();
+const _AMBIENT_MAX = 100;
 
-function extractAmbientColor(url) {
+function _setAmbientCache(key, rgb) {
+  if (!key) return;
+  if (_ambientCache.has(key)) _ambientCache.delete(key);
+  else if (_ambientCache.size >= _AMBIENT_MAX) {
+    const oldest = _ambientCache.keys().next().value;
+    if (oldest !== undefined) _ambientCache.delete(oldest);
+  }
+  _ambientCache.set(key, rgb);
+}
+
+function extractAmbientColor(url, cacheKey) {
   if (!url) {
     document.documentElement.style.setProperty('--ambient-rgb', '236, 65, 65');
     return;
   }
-  if (_ambientCache.has(url)) {
-    document.documentElement.style.setProperty('--ambient-rgb', _ambientCache.get(url));
+  const key = cacheKey || (url.length > 256 ? (url.slice(0, 96) + '#' + url.length) : url);
+  if (_ambientCache.has(key)) {
+    const rgb = _ambientCache.get(key);
+    _setAmbientCache(key, rgb);
+    document.documentElement.style.setProperty('--ambient-rgb', rgb);
     return;
   }
   try {
@@ -75,7 +89,7 @@ function extractAmbientColor(url) {
           const rr = Math.round(rSum / wSum), gg = Math.round(gSum / wSum), bb = Math.round(bSum / wSum);
           rgb = `${rr}, ${gg}, ${bb}`;
         }
-        _ambientCache.set(url, rgb);
+        _setAmbientCache(key, rgb);
         document.documentElement.style.setProperty('--ambient-rgb', rgb);
       } catch (e) { }
     };

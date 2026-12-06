@@ -3,7 +3,7 @@
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $, $$, audio, fmt } from './core/dom.js'
-import { state } from './core/state.js'
+import { setTracks, state } from './core/state.js'
 import { getPlayCount, getPlaylists, getUserTrackGain, savePlaylists, setOffset, setUserTrackGain } from './core/store.js'
 import { askText, toast } from './core/ui.js'
 import { dismissTask, openTaskErrorDialog } from './core/task.js'
@@ -58,7 +58,7 @@ export function bindGlobal() {
     const dir = await window.api.pickFolder()
     if (!dir) return
     const lib = await window.api.scan(dir)
-    state.tracks = lib.tracks
+    setTracks(lib.tracks)
     state.root = lib.root
     location.hash = '#/local'
     render()
@@ -376,16 +376,38 @@ export function bindGlobal() {
     }
   })
 
-  audio.addEventListener('timeupdate', () => {
+  const pbCurEl = $('#pbCur')
+  const pbDurEl = $('#pbDur')
+  const pbSeekEl = $('#pbSeek')
+  let _lastCurSec = -1
+  let _lastDurSec = -1
+  let _lastSeekVal = ''
+
+  const paintDuration = () => {
     const dur = audio.duration || 0
-    $('#pbCur').textContent = fmt(audio.currentTime)
-    $('#pbDur').textContent = fmt(dur)
+    const durSec = Math.floor(dur)
+    if (durSec !== _lastDurSec && pbDurEl) {
+      _lastDurSec = durSec
+      pbDurEl.textContent = fmt(dur)
+    }
+  }
+  audio.addEventListener('loadedmetadata', () => { _lastCurSec = -1; _lastSeekVal = ''; paintDuration() })
+  audio.addEventListener('durationchange', paintDuration)
+  audio.addEventListener('timeupdate', () => {
+    const curSec = Math.floor(audio.currentTime || 0)
+    if (curSec !== _lastCurSec && pbCurEl) {
+      _lastCurSec = curSec
+      pbCurEl.textContent = fmt(audio.currentTime)
+    }
+    const dur = audio.duration || 0
     if (dur > 0) {
+      if (Math.floor(dur) !== _lastDurSec) paintDuration()
       const pct = Math.min(100, (audio.currentTime / dur) * 100)
-      const seek = $('#pbSeek')
-      if (seek) {
-        seek.value = String(Math.round(pct * 10))
-        seek.style.setProperty('--seek-pct', pct.toFixed(1) + '%')
+      const val = String(Math.round(pct * 10))
+      if (pbSeekEl && val !== _lastSeekVal) {
+        _lastSeekVal = val
+        pbSeekEl.value = val
+        pbSeekEl.style.setProperty('--seek-pct', pct.toFixed(1) + '%')
       }
     }
     maybeAutoSavePosition()
@@ -467,7 +489,7 @@ export function bindGlobal() {
     state.root = info.root
     $('#pbVer').textContent = `Electron ${info.electron} · Chromium ${String(info.chrome).split('.')[0]}`
     const lib = await window.api.scan(info.root)
-    state.tracks = lib.tracks
+    setTracks(lib.tracks)
     state.root = lib.root
     await restorePlayerSession()
   } catch (e) {

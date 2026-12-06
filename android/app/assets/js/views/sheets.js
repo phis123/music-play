@@ -97,7 +97,7 @@ function sheetHtml() {
           badge = `<span class="src-tag">差 ${(c.gap > 0 ? '+' : '-') + fmt(Math.abs(c.gap))}</span>`;
         }
         return `<div class="src-item${idx === 0 && !c.bad ? ' best' : ''}">
-          <div class="src-cover" style="background-image:url('${esc(v.cover || '')}')"></div>
+          <div class="src-cover"${bgCoverStyle(v.cover)}></div>
           <div class="src-main">
             <div class="src-title">${esc(v.title || '未命名声音')}</div>
             <div class="src-sub">
@@ -405,6 +405,7 @@ function deleteTrackNow(t) {
   savePlaylists();
   try { localStorage.removeItem('meta:' + t.path); } catch (e) { }
   try { localStorage.setItem('recentPaths', JSON.stringify(getRecentPaths().filter((p) => p !== t.path))); } catch (e) { }
+  S._libDirty = true;
   loadLibrary();
   render();
   toast('已删除');

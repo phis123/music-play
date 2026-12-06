@@ -4,16 +4,26 @@ import android.app.Activity;
 import android.media.MediaScannerConnection;
 import android.os.Environment;
 
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.net.URL;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Android 端 HTTP 请求与音频下载（与桌面端 netapi.js 对齐 200MB 上限与半截文件清理）。
+ * Android 端 HTTP 请求与音频下载（与桌面端 netapi.js 对齐 200MB 上限、网易云域名/IP 白名单与原子落盘）。
  * 由 Bridge 门面委托调用。
  */
 final class BridgeNet {
@@ -22,6 +32,15 @@ final class BridgeNet {
     static final long MAX_DOWNLOAD_BYTES = 200L * 1024 * 1024;
     /** 文本接口响应上限 16MB，防内存打爆 */
     static final int MAX_HTTP_TEXT_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_REDIRECTS = 5;
+
+    private static final String[] ALLOWED_HOST_SUFFIXES = {
+            "163.com",
+            "126.net",
+            "127.net",
+            "163yun.com",
+            "netease.com",
+    };
 
     interface JsEval {
         void eval(String code);
@@ -29,10 +48,169 @@ final class BridgeNet {
 
     private final Activity act;
     private final JsEval js;
+    private final ExecutorService httpPool;
+    private final ExecutorService downloadPool;
 
     BridgeNet(Activity act, JsEval js) {
         this.act = act;
         this.js = js;
+        this.httpPool = Executors.newFixedThreadPool(4, namedDaemonFactory("mp-http-"));
+        this.downloadPool = Executors.newFixedThreadPool(2, namedDaemonFactory("mp-dl-"));
+    }
+
+    private static ThreadFactory namedDaemonFactory(final String prefix) {
+        final AtomicInteger seq = new AtomicInteger(1);
+        return new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, prefix + seq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            }
+        };
+    }
+
+    void shutdown() {
+        try { httpPool.shutdownNow(); } catch (Throwable ignored) { }
+        try { downloadPool.shutdownNow(); } catch (Throwable ignored) { }
+    }
+
+    // ---------------- SSRF 域名 + IP + 重定向校验 ----------------
+
+    static boolean isAllowedHost(String host) {
+        if (host == null || host.isEmpty()) return false;
+        String h = host.toLowerCase(Locale.ROOT);
+        while (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if (h.isEmpty()) return false;
+        for (String suf : ALLOWED_HOST_SUFFIXES) {
+            if (h.equals(suf) || h.endsWith("." + suf)) return true;
+        }
+        return false;
+    }
+
+    private static boolean isBlockedAddress(InetAddress addr) {
+        if (addr == null) return true;
+        if (addr.isAnyLocalAddress()
+                || addr.isLoopbackAddress()
+                || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress()
+                || addr.isMulticastAddress()) {
+            return true;
+        }
+        byte[] raw = addr.getAddress();
+        if (raw == null) return true;
+        if (addr instanceof Inet4Address || raw.length == 4) {
+            int b0 = raw[0] & 0xFF;
+            int b1 = raw[1] & 0xFF;
+            // 0.0.0.0/8, 100.64.0.0/10 (CGNAT), 192.0.0.0/24, 198.18.0.0/15, 240.0.0.0/4
+            if (b0 == 0) return true;
+            if (b0 == 100 && (b1 & 0xC0) == 64) return true;
+            if (b0 == 192 && b1 == 0 && (raw[2] & 0xFF) == 0) return true;
+            if (b0 == 198 && (b1 == 18 || b1 == 19)) return true;
+            if (b0 >= 240) return true;
+        } else if (addr instanceof Inet6Address && raw.length == 16) {
+            int b0 = raw[0] & 0xFF;
+            // Unique Local fc00::/7
+            if ((b0 & 0xFE) == 0xFC) return true;
+            // IPv4-mapped ::ffff:a.b.c.d
+            boolean v4Mapped = true;
+            for (int i = 0; i < 10; i++) if (raw[i] != 0) { v4Mapped = false; break; }
+            if (v4Mapped && (raw[10] & 0xFF) == 0xFF && (raw[11] & 0xFF) == 0xFF) {
+                try {
+                    byte[] v4 = new byte[]{raw[12], raw[13], raw[14], raw[15]};
+                    return isBlockedAddress(InetAddress.getByAddress(v4));
+                } catch (Exception e) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static URL validateUrl(String urlStr) throws IOException {
+        if (urlStr == null || urlStr.trim().isEmpty()) {
+            throw new IOException("空 URL");
+        }
+        URL u = new URL(urlStr.trim());
+        String proto = u.getProtocol() == null ? "" : u.getProtocol().toLowerCase(Locale.ROOT);
+        if (!"http".equals(proto) && !"https".equals(proto)) {
+            throw new IOException("不支持的协议: " + proto);
+        }
+        String host = u.getHost();
+        if (!isAllowedHost(host)) {
+            throw new IOException("域名不在允许列表: " + host);
+        }
+        InetAddress[] addrs = InetAddress.getAllByName(host);
+        if (addrs == null || addrs.length == 0) {
+            throw new IOException("域名解析失败: " + host);
+        }
+        for (InetAddress a : addrs) {
+            if (isBlockedAddress(a)) {
+                throw new IOException("禁止访问内网/环回地址: " + host);
+            }
+        }
+        return u;
+    }
+
+    private static HttpURLConnection configureConn(URL u, String method, int connectMs, int readMs) throws IOException {
+        HttpURLConnection c = (HttpURLConnection) u.openConnection();
+        c.setRequestMethod(method);
+        c.setConnectTimeout(connectMs);
+        c.setReadTimeout(readMs);
+        c.setRequestProperty("User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
+        c.setRequestProperty("Referer", "https://music.163.com");
+        c.setRequestProperty("Accept", "*/*");
+        c.setInstanceFollowRedirects(false);
+        return c;
+    }
+
+    /** 供 BridgeNet 与 PlaybackService 共用：带域名/IP 校验与手动重定向跟踪的 HTTP 连接 */
+    static HttpURLConnection openAllowedConn(
+            String urlStr, String method, byte[] body, String contentType,
+            int connectMs, int readMs) throws IOException {
+        String curUrl = urlStr;
+        String curMethod = method;
+        byte[] curBody = body;
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            URL u = validateUrl(curUrl);
+            HttpURLConnection c = configureConn(u, curMethod, connectMs, readMs);
+            if ("POST".equals(curMethod) && curBody != null) {
+                c.setDoOutput(true);
+                if (contentType != null) c.setRequestProperty("Content-Type", contentType);
+                c.setFixedLengthStreamingMode(curBody.length);
+                c.getOutputStream().write(curBody);
+            }
+            int code = c.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null || loc.trim().isEmpty()) {
+                    throw new IOException("重定向缺少 Location");
+                }
+                if (hop >= MAX_REDIRECTS) {
+                    throw new IOException("重定向次数过多");
+                }
+                URL next = new URL(u, loc.trim());
+                curUrl = next.toString();
+                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                        || code == HttpURLConnection.HTTP_MOVED_TEMP
+                        || code == HttpURLConnection.HTTP_SEE_OTHER) {
+                    curMethod = "GET";
+                    curBody = null;
+                }
+                continue;
+            }
+            return c;
+        }
+        throw new IOException("重定向次数过多");
+    }
+
+    static HttpURLConnection openAllowedGet(String urlStr, int connectMs, int readMs) throws IOException {
+        return openAllowedConn(urlStr, "GET", null, null, connectMs, readMs);
     }
 
     private static String readAll(InputStream is) throws IOException {
@@ -50,179 +228,286 @@ final class BridgeNet {
         return new String(bos.toByteArray(), "UTF-8");
     }
 
-    private HttpURLConnection openConn(String url, String method) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setRequestMethod(method);
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(30000);
-        c.setRequestProperty("User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
-        c.setRequestProperty("Referer", "https://music.163.com");
-        c.setRequestProperty("Accept", "*/*");
-        c.setInstanceFollowRedirects(true);
-        return c;
+    private static String jsonError(int code, String message) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("code", code);
+            if (message != null) o.put("message", message);
+            return o.toString();
+        } catch (Exception e) {
+            return "{\"code\":-1}";
+        }
     }
+
+    private static String safeJsQuote(String s) {
+        String q = JSONObject.quote(s == null ? "" : s);
+        return q.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
+    }
+
+    // ---------------- 同步 / 异步 HTTP ----------------
 
     String httpPost(String url, String body) {
         HttpURLConnection c = null;
         try {
-            c = openConn(url, "POST");
-            c.setDoOutput(true);
-            c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-            byte[] data = body.getBytes("UTF-8");
-            c.setFixedLengthStreamingMode(data.length);
-            c.getOutputStream().write(data);
+            byte[] data = (body == null ? "" : body).getBytes("UTF-8");
+            c = openAllowedConn(url, "POST", data, "application/x-www-form-urlencoded", 15000, 30000);
             int code = c.getResponseCode();
             InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
             return is == null ? "" : readAll(is);
         } catch (Exception e) {
-            return "{\"code\":-1,\"message\":\"" + String.valueOf(e.getMessage()).replace("\"", " ") + "\"}";
+            return jsonError(-1, e.getMessage());
         } finally {
             if (c != null) try { c.disconnect(); } catch (Exception ignored) { }
+        }
+    }
+
+    void httpPostAsync(final String reqId, final String url, final String body) {
+        final String safeReqId = reqId == null ? "" : reqId;
+        try {
+            httpPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    HttpURLConnection c = null;
+                    boolean ok = false;
+                    String textOrErr;
+                    try {
+                        byte[] data = (body == null ? "" : body).getBytes("UTF-8");
+                        c = openAllowedConn(url, "POST", data, "application/x-www-form-urlencoded", 15000, 30000);
+                        int code = c.getResponseCode();
+                        InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
+                        String resp = is == null ? "" : readAll(is);
+                        if (code >= 200 && code < 400) {
+                            ok = true;
+                            textOrErr = resp;
+                        } else {
+                            ok = false;
+                            textOrErr = resp.isEmpty() ? ("HTTP " + code) : resp;
+                        }
+                    } catch (Exception e) {
+                        ok = false;
+                        textOrErr = e.getMessage() != null ? e.getMessage() : String.valueOf(e);
+                    } finally {
+                        if (c != null) try { c.disconnect(); } catch (Exception ignored) { }
+                    }
+                    js.eval("window.__onHttpResp&&window.__onHttpResp("
+                            + safeJsQuote(safeReqId) + ","
+                            + (ok ? "true" : "false") + ","
+                            + safeJsQuote(textOrErr) + ")");
+                }
+            });
+        } catch (Exception e) {
+            js.eval("window.__onHttpResp&&window.__onHttpResp("
+                    + safeJsQuote(safeReqId) + ",false,"
+                    + safeJsQuote(String.valueOf(e.getMessage())) + ")");
         }
     }
 
     String httpGet(String url) {
         HttpURLConnection c = null;
         try {
-            c = openConn(url, "GET");
+            c = openAllowedConn(url, "GET", null, null, 15000, 30000);
             int code = c.getResponseCode();
             InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
             return is == null ? "" : readAll(is);
         } catch (Exception e) {
-            return "{\"code\":-1}";
+            return jsonError(-1, e.getMessage());
         } finally {
             if (c != null) try { c.disconnect(); } catch (Exception ignored) { }
         }
     }
 
+    // ---------------- 下载（先写 .downloading 再原子替换） ----------------
+
+    private static void validateAudioResponse(HttpURLConnection c) throws IOException {
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300) {
+            throw new IOException("HTTP " + code + " " + c.getResponseMessage());
+        }
+        String ct = String.valueOf(c.getContentType()).toLowerCase(Locale.ROOT);
+        if (ct.contains("text/html") || ct.contains("json") || ct.contains("text/plain")) {
+            throw new IOException("服务器返回的不是音频（" + ct + "），可能需要会员或已下架");
+        }
+        long total = c.getContentLengthLong();
+        if (total > MAX_DOWNLOAD_BYTES) {
+            throw new IOException("音频体积超过 200MB 上限，已拒绝下载");
+        }
+    }
+
+    private static void replaceFileSafely(File tmp, File target) throws IOException {
+        if (tmp.renameTo(target)) return;
+        // 兼容部分 FAT/FUSE 文件系统不支持 rename 覆盖已有目标：先备份旧文件，失败时回滚，绝不丢失旧音频
+        if (target.exists()) {
+            File bak = new File(target.getParentFile(), target.getName() + ".bak." + System.nanoTime());
+            if (!target.renameTo(bak)) {
+                throw new IOException("无法替换目标文件");
+            }
+            if (tmp.renameTo(target)) {
+                try { bak.delete(); } catch (Exception ignored) { }
+                return;
+            }
+            // 恢复旧文件
+            try { bak.renameTo(target); } catch (Exception ignored) { }
+            throw new IOException("写入目标文件失败（已保留原文件）");
+        }
+        throw new IOException("重命名临时文件失败");
+    }
+
     String download(String url, String fileName, String lrcText) {
-        File out = null;
+        File tmp = null;
         HttpURLConnection c = null;
+        InputStream is = null;
+        FileOutputStream fos = null;
         try {
             File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
             if (!dir.exists()) dir.mkdirs();
             String safe = sanitizeFileName(fileName, true);
-            out = new File(dir, safe);
-            c = openConn(url, "GET");
+            File out = new File(dir, safe);
+            tmp = new File(dir, safe + ".downloading");
+            c = openAllowedConn(url, "GET", null, null, 15000, 30000);
+            validateAudioResponse(c);
             long total = c.getContentLengthLong();
-            if (total > MAX_DOWNLOAD_BYTES) {
-                throw new IOException("文件超过 200MB 上限");
-            }
-            InputStream is = c.getInputStream();
-            FileOutputStream fos = new FileOutputStream(out);
+            is = c.getInputStream();
+            fos = new FileOutputStream(tmp);
             long got = 0;
-            try {
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = is.read(buf)) > 0) {
-                    got += n;
-                    if (got > MAX_DOWNLOAD_BYTES) {
-                        throw new IOException("下载内容超过 200MB 上限");
-                    }
-                    fos.write(buf, 0, n);
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                got += n;
+                if (got > MAX_DOWNLOAD_BYTES) {
+                    throw new IOException("下载内容超过 200MB 上限");
                 }
-                fos.flush();
-            } finally {
-                try { fos.close(); } catch (Exception ignored) { }
-                try { is.close(); } catch (Exception ignored) { }
+                fos.write(buf, 0, n);
             }
+            fos.flush();
+            fos.close();
+            fos = null;
+            is.close();
+            is = null;
+            if (total > 0 && got < total) {
+                throw new IOException("下载不完整 " + got + "/" + total + " 字节");
+            }
+            if (got < 20000) {
+                throw new IOException("只拿到 " + got + " 字节（像是试听片段或出错页）");
+            }
+            replaceFileSafely(tmp, out);
+            tmp = null;
             writeSidecarLrc(dir, safe, lrcText);
             MediaScannerConnection.scanFile(act, new String[]{out.getAbsolutePath()}, null, null);
-            return "{\"ok\":true,\"path\":\"" + out.getAbsolutePath().replace("\"", " ") + "\"}";
+            JSONObject ok = new JSONObject();
+            ok.put("ok", true);
+            ok.put("path", out.getAbsolutePath());
+            return ok.toString();
         } catch (Exception e) {
-            if (out != null && out.exists()) {
-                try { out.delete(); } catch (Exception ignored) { }
+            if (fos != null) try { fos.close(); } catch (Exception ignored) { }
+            if (is != null) try { is.close(); } catch (Exception ignored) { }
+            if (tmp != null && tmp.exists()) {
+                try { tmp.delete(); } catch (Exception ignored) { }
             }
-            return "{\"ok\":false}";
+            try {
+                JSONObject err = new JSONObject();
+                err.put("ok", false);
+                if (e.getMessage() != null) err.put("error", e.getMessage());
+                return err.toString();
+            } catch (Exception e2) {
+                return "{\"ok\":false}";
+            }
         } finally {
+            if (fos != null) try { fos.close(); } catch (Exception ignored) { }
+            if (is != null) try { is.close(); } catch (Exception ignored) { }
             if (c != null) try { c.disconnect(); } catch (Exception ignored) { }
         }
     }
 
     void downloadAsync(final String url, final String fileName, final String lrcText) {
-        new Thread(() -> {
-            String safe = sanitizeFileName(fileName, false);
-            File dir = AudioStore.pickWritableDir(act);
-            File out = new File(dir, safe);
-            long got = 0;
-            long total = 0;
-            try {
-                for (int attempt = 0; attempt < 2; attempt++) {
-                    got = 0;
-                    total = 0;
-                    HttpURLConnection c = null;
-                    InputStream is = null;
-                    FileOutputStream fos = null;
+        try {
+            downloadPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    String safe = sanitizeFileName(fileName, false);
+                    File dir = AudioStore.pickWritableDir(act);
+                    File out = new File(dir, safe);
+                    File tmp = new File(dir, safe + ".downloading");
+                    long got = 0;
+                    long total = 0;
                     try {
-                        c = openConn(url, "GET");
-                        c.connect();
-                        int code = c.getResponseCode();
-                        if (code >= 400) {
-                            throw new IOException("HTTP " + code + " " + c.getResponseMessage());
-                        }
-                        String ct = String.valueOf(c.getContentType()).toLowerCase();
-                        if (ct.contains("text/html") || ct.contains("json")) {
-                            throw new IOException("服务器返回的不是音频（" + ct + "），可能需要会员或已下架");
-                        }
-                        total = c.getContentLengthLong();
-                        if (total > MAX_DOWNLOAD_BYTES) {
-                            throw new IOException("音频体积超过 200MB 上限，已拒绝下载");
-                        }
-                        is = c.getInputStream();
-                        try {
-                            fos = new FileOutputStream(out);
-                        } catch (Exception we) {
-                            dir = AudioStore.privateDir(act);
-                            out = new File(dir, safe);
-                            fos = new FileOutputStream(out);
-                        }
-                        byte[] buf = new byte[65536];
-                        int n;
-                        long last = 0;
-                        while ((n = is.read(buf)) > 0) {
-                            got += n;
-                            if (got > MAX_DOWNLOAD_BYTES) {
-                                throw new IOException("下载体积超过 200MB 上限，已中止");
+                        for (int attempt = 0; attempt < 2; attempt++) {
+                            got = 0;
+                            total = 0;
+                            HttpURLConnection c = null;
+                            InputStream is = null;
+                            FileOutputStream fos = null;
+                            try {
+                                c = openAllowedConn(url, "GET", null, null, 15000, 30000);
+                                validateAudioResponse(c);
+                                total = c.getContentLengthLong();
+                                is = c.getInputStream();
+                                try {
+                                    fos = new FileOutputStream(tmp);
+                                } catch (Exception we) {
+                                    dir = AudioStore.privateDir(act);
+                                    out = new File(dir, safe);
+                                    tmp = new File(dir, safe + ".downloading");
+                                    fos = new FileOutputStream(tmp);
+                                }
+                                byte[] buf = new byte[65536];
+                                int n;
+                                long last = 0;
+                                while ((n = is.read(buf)) > 0) {
+                                    got += n;
+                                    if (got > MAX_DOWNLOAD_BYTES) {
+                                        throw new IOException("下载体积超过 200MB 上限，已中止");
+                                    }
+                                    fos.write(buf, 0, n);
+                                    long now = System.currentTimeMillis();
+                                    if (now - last > 220) {
+                                        last = now;
+                                        int pct = total > 0 ? (int) (got * 100 / total) : -1;
+                                        js.eval("window.onDownload&&window.onDownload("
+                                                + pct + "," + safeJsQuote(safe) + "," + got + "," + total + ")");
+                                    }
+                                }
+                                fos.flush();
+                                fos.close();
+                                fos = null;
+                                is.close();
+                                is = null;
+                                c.disconnect();
+                                c = null;
+                                if (total > 0 && got < total) {
+                                    throw new IOException("下载不完整 " + got + "/" + total + " 字节");
+                                }
+                                if (got < 20000) {
+                                    throw new IOException("只拿到 " + got + " 字节（像是试听片段或出错页）");
+                                }
+                                break;
+                            } catch (Exception e1) {
+                                if (fos != null) try { fos.close(); } catch (Exception ignored) { }
+                                if (is != null) try { is.close(); } catch (Exception ignored) { }
+                                if (c != null) try { c.disconnect(); } catch (Exception ignored) { }
+                                try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) { }
+                                if (attempt >= 1) throw e1;
+                                try { Thread.sleep(800); } catch (InterruptedException ignored) { }
                             }
-                            fos.write(buf, 0, n);
-                            long now = System.currentTimeMillis();
-                            if (now - last > 220) {
-                                last = now;
-                                int pct = total > 0 ? (int) (got * 100 / total) : -1;
-                                js.eval("window.onDownload&&window.onDownload(" + pct + "," + jsStr(safe) + "," + got + "," + total + ")");
-                            }
                         }
-                        fos.flush();
-                        fos.close();
-                        fos = null;
-                        is.close();
-                        is = null;
-                        c.disconnect();
-                        c = null;
-                        if (total > 0 && got < total) {
-                            throw new IOException("下载不完整 " + got + "/" + total + " 字节");
+                        replaceFileSafely(tmp, out);
+                        tmp = null;
+                        writeSidecarLrc(dir, safe, lrcText);
+                        MediaScannerConnection.scanFile(act, new String[]{out.getAbsolutePath()}, null, null);
+                        js.eval("window.onDownloadDone&&window.onDownloadDone(true," + safeJsQuote(out.getAbsolutePath()) + ")");
+                    } catch (final Exception e) {
+                        // 仅清理临时 .downloading 文件，绝不删除用户原有的音频文件
+                        if (tmp != null) {
+                            try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) { }
                         }
-                        if (got < 20000) {
-                            throw new IOException("只拿到 " + got + " 字节（像是试听片段或出错页）");
-                        }
-                        break;
-                    } catch (Exception e1) {
-                        if (fos != null) try { fos.close(); } catch (Exception ignored) { }
-                        if (is != null) try { is.close(); } catch (Exception ignored) { }
-                        if (c != null) try { c.disconnect(); } catch (Exception ignored) { }
-                        if (attempt >= 1) throw e1;
-                        try { Thread.sleep(800); } catch (InterruptedException ignored) { }
+                        js.eval("window.onDownloadDone&&window.onDownloadDone(false,"
+                                + safeJsQuote(String.valueOf(e.getMessage())) + ")");
                     }
                 }
-                writeSidecarLrc(dir, safe, lrcText);
-                MediaScannerConnection.scanFile(act, new String[]{out.getAbsolutePath()}, null, null);
-                js.eval("window.onDownloadDone&&window.onDownloadDone(true," + jsStr(out.getAbsolutePath()) + ")");
-            } catch (final Exception e) {
-                try { if (out.exists()) out.delete(); } catch (Exception ignored) { }
-                js.eval("window.onDownloadDone&&window.onDownloadDone(false," + jsStr(String.valueOf(e.getMessage())) + ")");
-            }
-        }).start();
+            });
+        } catch (Exception e) {
+            js.eval("window.onDownloadDone&&window.onDownloadDone(false,"
+                    + safeJsQuote(String.valueOf(e.getMessage())) + ")");
+        }
     }
 
     private static String sanitizeFileName(String fileName, boolean clampLength) {
@@ -238,27 +523,23 @@ final class BridgeNet {
         if (lrcText == null || lrcText.length() == 0) return;
         String baseName = safeAudioName.replaceAll("\\.[^.]+$", "");
         File lrc = new File(dir, baseName + ".lrc");
-        FileOutputStream lf = new FileOutputStream(lrc);
+        File tmp = new File(dir, baseName + ".lrc.tmp");
+        FileOutputStream lf = new FileOutputStream(tmp);
         try {
             lf.write(lrcText.getBytes("UTF-8"));
+            lf.flush();
         } finally {
             try { lf.close(); } catch (Exception ignored) { }
+        }
+        try {
+            replaceFileSafely(tmp, lrc);
+        } catch (IOException e) {
+            try { tmp.delete(); } catch (Exception ignored) { }
+            throw e;
         }
     }
 
     static String jsStr(String s) {
-        if (s == null) return "''";
-        StringBuilder b = new StringBuilder("'");
-        for (int i = 0; i < s.length(); i++) {
-            char ch = s.charAt(i);
-            if (ch == '\'' || ch == '\\') {
-                b.append('\\').append(ch);
-            } else if (ch == '\n' || ch == '\r') {
-                b.append(' ');
-            } else {
-                b.append(ch);
-            }
-        }
-        return b.append("'").toString();
+        return safeJsQuote(s);
     }
 }

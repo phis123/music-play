@@ -41,26 +41,50 @@ async function previewVoice(i) {
   }
 }
 
-/** 下一次下载并等它结束；桥那边用全局回调报结果，这里临时接管一下 */
+/** 串行下载队列：保证同一时刻只有一个原生 downloadAsync 在跑，绝不互相踩踏 __dlCtx / onDownloadDone */
+let _dlQueueTail = Promise.resolve();
+let _activeDownload = null;
 
-/** 下一次下载并等它结束；桥那边用全局回调报结果，这里临时接管一下 */
-function downloadOnce(url, name, lrc) {
-  return new Promise((resolve) => {
-    const orig = window.onDownloadDone;
-    let done = false;
-    const fin = (ok, p) => {
-      if (done) return;
-      done = true;
-      window.onDownloadDone = orig;
-      try { orig.call(window, ok, p); } catch (e) { }
-      resolve({ ok: !!ok, p: p });
+function enqueueDownload(opts) {
+  const run = () => new Promise((resolve) => {
+    const slot = {
+      ctx: opts.ctx || null,
+      isBatch: !!opts.isBatch,
+      item: opts.item || null,
+      settled: false,
+      finish: (ok, pathOrMsg) => {
+        if (slot.settled) return;
+        slot.settled = true;
+        if (_activeDownload === slot) _activeDownload = null;
+        resolve({ ok: !!ok, p: pathOrMsg });
+      },
     };
-    window.onDownloadDone = fin;
+    _activeDownload = slot;
+    window.__dlCtx = slot.ctx;
     try {
-      A.downloadAsync(url, name, lrc);
+      A.downloadAsync(opts.url, opts.fileName, opts.lrc || '');
     } catch (e) {
-      fin(false, String((e && e.message) || e));
+      const msg = String((e && e.message) || e);
+      if (typeof window.onDownloadDone === 'function') {
+        try { window.onDownloadDone(false, msg); } catch (e2) { }
+      }
+      slot.finish(false, msg);
     }
+  });
+  const p = _dlQueueTail.then(run, run);
+  _dlQueueTail = p.catch(() => { });
+  return p;
+}
+
+/** 串行下载单曲并等待原生回调结束（不再临时劫持覆盖 window.onDownloadDone） */
+function downloadOnce(url, name, lrc, ctx) {
+  return enqueueDownload({
+    url: url,
+    fileName: name,
+    lrc: lrc || '',
+    ctx: ctx !== undefined ? ctx : (window.__dlCtx || null),
+    isBatch: false,
+    item: null,
   });
 }
 
@@ -86,7 +110,7 @@ async function downloadVoice(i) {
     // 文件名与元数据：一律用原歌曲，声音不参与
     // 文件名：去非法字符、去首尾点空格、限长（部分机型对超长名会直接写失败）
     const safe = String(song.name || '未知歌曲').replace(/[\\/:*?"<>|]/g, '_').replace(/^[\s.]+|[\s.]+$/g, '').slice(0, 60) || '未知歌曲';
-    window.__dlCtx = { song: song, voice: v, lrc: lrc };
+    const dlCtx = { song: song, voice: v, lrc: lrc };
     S.voices.activeKey = v.mainTrackId;
     S.voices.activeIdx = i;
     S.voices.busy[v.mainTrackId] = '0%';
@@ -102,7 +126,7 @@ async function downloadVoice(i) {
       return;
     }
     let last = null;
-    if (firstUrl) last = await downloadOnce(firstUrl, safe + '.mp3', lrc);
+    if (firstUrl) last = await downloadOnce(firstUrl, safe + '.mp3', lrc, dlCtx);
     // 失败就换地址重试：旧接口每次给的 CDN 节点不同，一首歌抽风换一个往往就好
     if (!last || !last.ok) {
       let u2 = null;
@@ -110,7 +134,7 @@ async function downloadVoice(i) {
       if (u2 && u2.url && u2.url !== firstUrl) {
         S.voices.busy[v.mainTrackId] = '重试中';
         render();
-        last = await downloadOnce(u2.url, safe + '.mp3', lrc);
+        last = await downloadOnce(u2.url, safe + '.mp3', lrc, dlCtx);
       }
     }
     if ((!last || !last.ok) && window.neta.songUrlV1) {
@@ -118,7 +142,7 @@ async function downloadVoice(i) {
       if (u3 && u3.url) {
         S.voices.busy[v.mainTrackId] = '重试中';
         render();
-        last = await downloadOnce(u3.url, safe + '.mp3', lrc);
+        last = await downloadOnce(u3.url, safe + '.mp3', lrc, dlCtx);
       }
     }
     if (!last || !last.ok) {

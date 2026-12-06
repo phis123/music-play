@@ -3,6 +3,8 @@ package com.phis.musicplay;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.MediaMetadataRetriever;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -15,20 +17,30 @@ import android.util.Base64;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
+import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * 曲库文件、路径边界校验、封面 LRU 缓存、私有歌词存储与系统存储权限。
+ * 曲库文件、路径边界校验、封面缩略图缓存、私有歌词与 .meta.json 边车存储。
  * 由 Bridge 门面委托调用，不直接暴露给 WebView。
  */
 final class BridgeStorage {
 
     private static final int MAX_COVER_CACHE = 160;
+    private static final int THUMB_MAX_DIM = 160;
+    private static final int THUMB_JPEG_QUALITY = 80;
+    private static final long MAX_TEXT_FILE_BYTES = 2L * 1024 * 1024;
 
     private final Activity act;
     private final SharedPreferences sp;
@@ -40,9 +52,16 @@ final class BridgeStorage {
                 }
             };
 
+    /** 缓存已规范化的白名单根目录路径（在 setRootDir 时失效），避免每次桥调用重复 getCanonicalFile */
+    private volatile List<String> cachedRootPaths = null;
+
     BridgeStorage(Activity act, SharedPreferences sp) {
         this.act = act;
         this.sp = sp;
+    }
+
+    void invalidateRootCache() {
+        cachedRootPaths = null;
     }
 
     String listAudio() {
@@ -59,39 +78,72 @@ final class BridgeStorage {
 
     void clearTagCache() {
         try { AudioStore.clearTagCache(act); } catch (Exception ignored) { }
+        synchronized (coverCache) {
+            coverCache.clear();
+        }
+        try {
+            File td = thumbDir();
+            File[] fs = td.listFiles();
+            if (fs != null) {
+                for (File f : fs) {
+                    if (f.isFile()) f.delete();
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private List<String> allowedRootPaths() {
+        List<String> cached = cachedRootPaths;
+        if (cached != null) return cached;
+        Set<String> set = new LinkedHashSet<String>();
+        File pubMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
+        File extFiles = act.getExternalFilesDir(null);
+        File[] roots = new File[]{
+                AudioStore.rootDir(),
+                new File(pubMusic, "music-play"),
+                pubMusic,
+                extFiles != null ? new File(extFiles, "music") : null,
+                extFiles != null ? new File(extFiles, "lyrics") : null,
+        };
+        for (File r : roots) {
+            if (r == null) continue;
+            try {
+                set.add(r.getCanonicalPath());
+            } catch (Exception ignored) { }
+        }
+        List<String> list = new ArrayList<String>(set);
+        cachedRootPaths = list;
+        return list;
     }
 
     /**
-     * 路径边界校验（P0-2）：只允许读写/删曲库白名单目录或 App 外部私有目录内的规范路径，
+     * 路径边界校验（P0-2）：只允许读写/删曲库白名单目录或 App 外部私有 music/lyrics 目录内的规范路径，
      * 符号链接逃逸到白名单外时拒绝。
      */
     boolean isInsideAllowedRoot(File f) {
         try {
             if (f == null) return false;
-            File canon = f.getCanonicalFile();
-            File pubMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
-            File[] roots = new File[]{
-                    AudioStore.rootDir(),
-                    new File(pubMusic, "music-play"),
-                    pubMusic,
-                    act.getExternalFilesDir(null),
-            };
-            for (File r : roots) {
-                if (r == null) continue;
-                File rc = r.getCanonicalFile();
-                if (canon.equals(rc)) return true;
-                String rp = rc.getAbsolutePath();
-                if (!rp.endsWith(File.separator)) rp += File.separator;
-                if (canon.getAbsolutePath().startsWith(rp)) return true;
+            String canon = f.getCanonicalPath();
+            for (String rp : allowedRootPaths()) {
+                if (canon.equals(rp)) return true;
+                String prefix = rp.endsWith(File.separator) ? rp : (rp + File.separator);
+                if (canon.startsWith(prefix)) return true;
             }
         } catch (Exception ignored) { }
         return false;
     }
 
+    private static boolean isAllowedTextPath(String path) {
+        if (path == null) return false;
+        String low = path.toLowerCase(Locale.ROOT);
+        return low.endsWith(".lrc") || low.endsWith(".meta.json");
+    }
+
     String readText(String path) {
         try {
+            if (!isAllowedTextPath(path)) return null;
             File f = new File(path);
-            if (!isInsideAllowedRoot(f) || !f.exists()) return null;
+            if (!isInsideAllowedRoot(f) || !f.isFile() || f.length() > MAX_TEXT_FILE_BYTES) return null;
             BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
             try {
                 StringBuilder sb = new StringBuilder();
@@ -113,6 +165,50 @@ final class BridgeStorage {
         }
     }
 
+    /** 允许在白名单目录内原子写入 .lrc 或 .meta.json 边车文本 */
+    boolean writeText(String path, String text) {
+        if (path == null || text == null || !isAllowedTextPath(path)) return false;
+        if (text.length() > MAX_TEXT_FILE_BYTES) return false;
+        File tmp = null;
+        FileOutputStream fos = null;
+        try {
+            File f = new File(path);
+            if (!isInsideAllowedRoot(f)) return false;
+            File parent = f.getParentFile();
+            if (parent == null) return false;
+            if (!parent.exists() && !parent.mkdirs()) return false;
+            if (!isInsideAllowedRoot(parent)) return false;
+            tmp = new File(parent, f.getName() + ".tmp");
+            fos = new FileOutputStream(tmp);
+            fos.write(text.getBytes("UTF-8"));
+            fos.flush();
+            fos.close();
+            fos = null;
+            if (tmp.renameTo(f)) {
+                tmp = null;
+                return true;
+            }
+            // FAT/FUSE 降级安全替换
+            if (f.exists()) {
+                File bak = new File(parent, f.getName() + ".bak." + System.nanoTime());
+                if (f.renameTo(bak)) {
+                    if (tmp.renameTo(f)) {
+                        tmp = null;
+                        try { bak.delete(); } catch (Exception ignored) { }
+                        return true;
+                    }
+                    try { bak.renameTo(f); } catch (Exception ignored) { }
+                }
+            }
+            return false;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (fos != null) try { fos.close(); } catch (Exception ignored) { }
+            if (tmp != null && tmp.exists()) try { tmp.delete(); } catch (Exception ignored) { }
+        }
+    }
+
     boolean lrcExists(String audioPath) {
         try {
             File f = new File(audioPath.replaceAll("\\.[^.]+$", "") + ".lrc");
@@ -122,48 +218,158 @@ final class BridgeStorage {
         }
     }
 
+    private File thumbDir() {
+        File d = new File(act.getCacheDir(), "thumbs");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private static String sha256Short(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] dig = md.digest(s.getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder(32);
+            for (int i = 0; i < 16 && i < dig.length; i++) {
+                sb.append(String.format(Locale.US, "%02x", dig[i] & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(s.hashCode());
+        }
+    }
+
+    private static byte[] readFileBytes(File f, int maxBytes) {
+        FileInputStream fis = null;
+        try {
+            long len = f.length();
+            if (len <= 0 || len > maxBytes) return null;
+            byte[] buf = new byte[(int) len];
+            fis = new FileInputStream(f);
+            int read = 0;
+            while (read < buf.length) {
+                int n = fis.read(buf, read, buf.length - read);
+                if (n <= 0) break;
+                read += n;
+            }
+            if (read == buf.length) return buf;
+            byte[] trimmed = new byte[read];
+            System.arraycopy(buf, 0, trimmed, 0, read);
+            return trimmed;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (fis != null) try { fis.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    /** 将内嵌/边车封面缩放至 <= 160px JPEG（quality 80），显著降低内存与 JNI Base64 开销 */
+    private static byte[] encodeThumbJpeg(byte[] raw) {
+        if (raw == null || raw.length == 0) return null;
+        Bitmap decoded = null;
+        Bitmap scaled = null;
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+            int w = opts.outWidth;
+            int h = opts.outHeight;
+            if (w <= 0 || h <= 0) return raw;
+            int sample = 1;
+            while ((w / (sample * 2)) >= THUMB_MAX_DIM && (h / (sample * 2)) >= THUMB_MAX_DIM) {
+                sample *= 2;
+            }
+            opts.inJustDecodeBounds = false;
+            opts.inSampleSize = sample;
+            opts.inPreferredConfig = Bitmap.Config.RGB_565;
+            decoded = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+            if (decoded == null) return raw;
+            int dw = decoded.getWidth();
+            int dh = decoded.getHeight();
+            Bitmap outBmp = decoded;
+            if (dw > THUMB_MAX_DIM || dh > THUMB_MAX_DIM) {
+                float ratio = Math.min((float) THUMB_MAX_DIM / dw, (float) THUMB_MAX_DIM / dh);
+                int nw = Math.max(1, Math.round(dw * ratio));
+                int nh = Math.max(1, Math.round(dh * ratio));
+                scaled = Bitmap.createScaledBitmap(decoded, nw, nh, true);
+                outBmp = scaled;
+            }
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(8192);
+            if (!outBmp.compress(Bitmap.CompressFormat.JPEG, THUMB_JPEG_QUALITY, bos)) {
+                return raw;
+            }
+            return bos.toByteArray();
+        } catch (Throwable t) {
+            return raw;
+        } finally {
+            if (scaled != null && scaled != decoded) try { scaled.recycle(); } catch (Throwable ignored) { }
+            if (decoded != null) try { decoded.recycle(); } catch (Throwable ignored) { }
+        }
+    }
+
     String cover(String path) {
         if (path == null) return "";
         synchronized (coverCache) {
             if (coverCache.containsKey(path)) return coverCache.get(path);
         }
+        File audioFile = new File(path);
         try {
-            if (!isInsideAllowedRoot(new File(path))) return "";
+            if (!isInsideAllowedRoot(audioFile) || !audioFile.isFile()) return "";
         } catch (Exception e) {
             return "";
         }
-        String out = "";
+        File sideJpg = new File(path.replaceAll("\\.[^.]+$", "") + ".jpg");
+        long sideMtime = (sideJpg.isFile() && isInsideAllowedRoot(sideJpg)) ? sideJpg.lastModified() : 0L;
+        String keyStr = path + "|" + audioFile.length() + "|" + audioFile.lastModified() + "|" + sideMtime;
+        File thumbFile = new File(thumbDir(), sha256Short(keyStr) + ".jpg");
+
+        // ① 命中磁盘缩略图缓存
+        if (thumbFile.isFile() && thumbFile.length() > 0 && thumbFile.length() < 512 * 1024) {
+            byte[] cachedBytes = readFileBytes(thumbFile, 512 * 1024);
+            if (cachedBytes != null && cachedBytes.length > 0) {
+                String out = "data:image/jpeg;base64," + Base64.encodeToString(cachedBytes, Base64.NO_WRAP);
+                synchronized (coverCache) {
+                    coverCache.put(path, out);
+                }
+                return out;
+            }
+        }
+
+        // ② 解码内嵌封面或边车 .jpg，缩略为 <=160px JPEG 后写盘缓存
+        byte[] rawPic = null;
         MediaMetadataRetriever mmr = new MediaMetadataRetriever();
         try {
             mmr.setDataSource(path);
             byte[] pic = mmr.getEmbeddedPicture();
-            if (pic != null && pic.length > 0) {
-                out = "data:image/jpeg;base64," + Base64.encodeToString(pic, Base64.NO_WRAP);
-            }
+            if (pic != null && pic.length > 0) rawPic = pic;
         } catch (Exception ignored) {
         } finally {
             try { mmr.release(); } catch (Exception ignored) { }
         }
-        if (out.isEmpty()) {
-            try {
-                File sideJpg = new File(path.replaceAll("\\.[^.]+$", "") + ".jpg");
-                if (sideJpg.exists() && isInsideAllowedRoot(sideJpg)
-                        && sideJpg.length() > 0 && sideJpg.length() < 10 * 1024 * 1024) {
-                    byte[] buf = new byte[(int) sideJpg.length()];
-                    FileInputStream fis = new FileInputStream(sideJpg);
-                    int read = 0;
-                    try {
-                        while (read < buf.length) {
-                            int n = fis.read(buf, read, buf.length - read);
-                            if (n <= 0) break;
-                            read += n;
-                        }
-                    } finally {
-                        try { fis.close(); } catch (Exception ignored) { }
+        if (rawPic == null && sideMtime > 0 && sideJpg.length() > 0 && sideJpg.length() < 10 * 1024 * 1024) {
+            rawPic = readFileBytes(sideJpg, 10 * 1024 * 1024);
+        }
+
+        String out = "";
+        if (rawPic != null && rawPic.length > 0) {
+            byte[] thumbBytes = encodeThumbJpeg(rawPic);
+            if (thumbBytes != null && thumbBytes.length > 0) {
+                File tmpThumb = new File(thumbFile.getParentFile(), thumbFile.getName() + ".tmp");
+                FileOutputStream fos = null;
+                try {
+                    fos = new FileOutputStream(tmpThumb);
+                    fos.write(thumbBytes);
+                    fos.flush();
+                    fos.close();
+                    fos = null;
+                    if (!tmpThumb.renameTo(thumbFile)) {
+                        tmpThumb.delete();
                     }
-                    out = "data:image/jpeg;base64," + Base64.encodeToString(buf, 0, read, Base64.NO_WRAP);
+                } catch (Exception ignored) {
+                    if (fos != null) try { fos.close(); } catch (Exception ignored2) { }
+                    try { tmpThumb.delete(); } catch (Exception ignored2) { }
                 }
-            } catch (Exception ignored) { }
+                out = "data:image/jpeg;base64," + Base64.encodeToString(thumbBytes, Base64.NO_WRAP);
+            }
         }
         synchronized (coverCache) {
             coverCache.put(path, out);
@@ -233,7 +439,7 @@ final class BridgeStorage {
             if (fs == null) return r;
             r.listable = true;
             for (File f : fs) {
-                String n = f.getName().toLowerCase();
+                String n = f.getName().toLowerCase(Locale.ROOT);
                 if (n.endsWith(".mp3") || n.endsWith(".flac") || n.endsWith(".m4a")
                         || n.endsWith(".wav") || n.endsWith(".ogg") || n.endsWith(".aac")
                         || n.endsWith(".opus")) {
@@ -308,7 +514,7 @@ final class BridgeStorage {
                 o.put("reason", "路径不在曲库目录内");
                 return o.toString();
             }
-            String lower = path.toLowerCase();
+            String lower = path.toLowerCase(Locale.ROOT);
             boolean isAudio = lower.endsWith(".mp3") || lower.endsWith(".flac") || lower.endsWith(".m4a")
                     || lower.endsWith(".wav") || lower.endsWith(".ogg") || lower.endsWith(".aac")
                     || lower.endsWith(".opus") || lower.endsWith(".wma") || lower.endsWith(".ape");
@@ -320,9 +526,14 @@ final class BridgeStorage {
             boolean existed = f.exists();
             boolean ok = existed ? f.delete() : true;
             if (ok) {
+                synchronized (coverCache) {
+                    coverCache.remove(path);
+                }
                 String base = path.replaceAll("\\.[^.]+$", "");
                 File lrc = new File(base + ".lrc");
                 if (lrc.exists() && isInsideAllowedRoot(lrc)) lrc.delete();
+                File meta = new File(base + ".meta.json");
+                if (meta.exists() && isInsideAllowedRoot(meta)) meta.delete();
                 try {
                     act.getContentResolver().delete(
                             MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
@@ -365,8 +576,9 @@ final class BridgeStorage {
 
     String setRootDir(String pathOrSub) {
         try {
-            if (AudioStore.setCustomRootDir(pathOrSub)) {
+            if (AudioStore.setCustomRootDir(act, pathOrSub)) {
                 sp.edit().putString("custom_root_dir", pathOrSub == null ? "" : pathOrSub.trim()).apply();
+                invalidateRootCache();
             }
         } catch (Exception ignored) { }
         return AudioStore.rootDir().getAbsolutePath();
@@ -374,7 +586,11 @@ final class BridgeStorage {
 
     boolean mkdir(String name) {
         try {
-            File d = new File(AudioStore.rootDir(), name.replaceAll("[\\\\/:*?\"<>|]", "_"));
+            if (name == null || name.trim().isEmpty()) return false;
+            String safe = name.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+            if (safe.isEmpty() || ".".equals(safe) || "..".equals(safe)) return false;
+            File d = new File(AudioStore.rootDir(), safe);
+            if (!isInsideAllowedRoot(d)) return false;
             return d.exists() || d.mkdirs();
         } catch (Exception e) {
             return false;

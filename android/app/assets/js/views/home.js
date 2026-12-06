@@ -119,8 +119,8 @@ function cardHtml(t) {
 }
 
 function onlineRow(sg) {
-  return `<div class="row" data-osong="${sg.id}">
-    <div class="row-cover" style="background-image:url('${esc(sg.cover || '')}')"></div>
+  return `<div class="row" data-osong="${esc(sg.id)}">
+    <div class="row-cover"${bgCoverStyle(sg.cover)}></div>
     <div class="row-main">
       <div class="row-title">${esc(sg.name)}</div>
       <div class="row-sub">${esc(sg.artist || '未知艺人')} · ${fmt(sg.duration)}</div>

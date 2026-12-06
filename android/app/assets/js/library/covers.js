@@ -5,13 +5,28 @@
 'use strict';
 window.MP = window.MP || {};
 
+const COVER_CACHE_MAX = 200;
+
+function setCoverCache(key, val) {
+  if (!key) return;
+  if (S.covers.has(key)) S.covers.delete(key);
+  else if (S.covers.size >= COVER_CACHE_MAX) {
+    const oldest = S.covers.keys().next().value;
+    if (oldest !== undefined) S.covers.delete(oldest);
+  }
+  S.covers.set(key, val);
+}
+
 let _jniCoverQueue = [];
 
 let _jniCoverRaf = 0;
 /** 本次会话内已确认取不到封面的曲目（不再反复排队；「重建歌手/封面」会清空） */
-
-/** 本次会话内已确认取不到封面的曲目（不再反复排队；「重建歌手/封面」会清空） */
 const _coverMiss = new Set();
+
+function applyCoverBg(el, rawUrl) {
+  const safe = typeof safeCssUrl === 'function' ? safeCssUrl(rawUrl) : String(rawUrl || '');
+  if (safe) el.style.backgroundImage = `url("${safe}")`;
+}
 
 function pumpJniCoverQueue() {
   _jniCoverRaf = 0;
@@ -23,14 +38,15 @@ function pumpJniCoverQueue() {
     const key = t.path;
     if (S.covers.has(key)) {
       const v = S.covers.get(key);
-      if (v) item.el.style.backgroundImage = `url("${v}")`;
+      setCoverCache(key, v);
+      if (v) applyCoverBg(item.el, v);
       continue;
     }
     let data = '';
     try { data = A && A.cover ? A.cover(key) : ''; } catch (e) { data = ''; }
     if (data) {
-      S.covers.set(key, data);
-      item.el.style.backgroundImage = `url("${data}")`;
+      setCoverCache(key, data);
+      applyCoverBg(item.el, data);
     } else {
       // 取不到就先记下来，不写进 S.covers（避免空串把「以后可能成功」永久锁死）
       _coverMiss.add(key);
@@ -47,12 +63,13 @@ function coverFor(t, el) {
   const key = t.path;
   if (S.covers.has(key)) {
     const v = S.covers.get(key);
-    if (v) el.style.backgroundImage = `url("${v}")`;
+    setCoverCache(key, v);
+    if (v) applyCoverBg(el, v);
     return;
   }
   if (t.cover) {
-    S.covers.set(key, t.cover);
-    el.style.backgroundImage = `url("${t.cover}")`;
+    setCoverCache(key, t.cover);
+    applyCoverBg(el, t.cover);
     return;
   }
   if (_coverMiss.has(key)) return;

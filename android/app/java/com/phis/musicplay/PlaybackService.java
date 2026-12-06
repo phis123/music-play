@@ -7,7 +7,9 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -21,6 +23,15 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * 前台播放服务：现在只是「壳」——播放动作全部交给 {@link PlayerEngine}（单线程串行），
  * 本类负责：MediaSession、通知栏、音频焦点、WakeLock、把状态推给网页。
@@ -33,6 +44,8 @@ public class PlaybackService extends Service {
 
     public static final String CH_ID = "mp_playback";
     public static final int NOTI_ID = 1001;
+    private static final int COVER_MAX_DIM = 512;
+    private static final int MAX_COVER_DOWNLOAD_BYTES = 15 * 1024 * 1024;
 
     public static volatile PlaybackService instance;
     /** 服务未就绪时的待播放请求（带代际，避免旧请求覆盖新请求） */
@@ -42,29 +55,42 @@ public class PlaybackService extends Service {
     private static AudioManager am;
 
     private PlayerEngine engine;
-    private android.media.audiofx.LoudnessEnhancer loudnessEnhancer = null;
     private float currentGainDb = 0f;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final AtomicInteger playGen = new AtomicInteger(0);
+    private final Runnable renewWakeLockTask = this::renewWakeLock;
+    private final AudioManager.OnAudioFocusChangeListener audioFocusListener = this::onFocusChange;
+    private final ExecutorService coverExec = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "mp-cover");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+
     private String curTitle = "", curArtist = "", curPath = "", coverUrl = "";
     private Bitmap coverBmp = null;
-    /** 封面位图缓存：按条目数限制，避免长会话 OOM */
+    /** 封面位图缓存：8MB（单位 KB，与 sizeOf 一致），配合 <=512px 降采样避免 OOM 与 0% 命中 */
     private final android.util.LruCache<String, Bitmap> coverCache =
-            new android.util.LruCache<String, Bitmap>(48) {
+            new android.util.LruCache<String, Bitmap>(8 * 1024) {
                 @Override protected int sizeOf(String key, Bitmap v) {
                     return v == null ? 1 : Math.max(1, v.getByteCount() / 1024);
                 }
             };
     private volatile boolean playing = false;
     private volatile boolean preparing = false;
+    private volatile boolean pendingFocusPause = false;
+    private volatile boolean fgStarted = false;
     private String lastUrl = "";
     private int lastPosMs = 0;
     private int durSec = 0;
     private boolean ducked = false;
-    private boolean bgTaskActive = false;
+    private volatile boolean bgTaskActive = false;
     private String bgTaskTitle = "", bgTaskSub = "";
     private PowerManager.WakeLock bgWakeLock = null;
 
-    public static volatile String buildTagText = "2026-11-26.22:20-v1.0.12";
+    public static volatile String buildTagText = "2026-12-06.19:16-v1.0.13";
 
     /** 播放状态回调（Bridge 实现，用来推给网页） */
     public interface Listener {
@@ -75,6 +101,25 @@ public class PlaybackService extends Service {
     public static void setListener(Listener l) { listener = l; }
     public static Listener listener() { return listener; }
 
+    public static boolean isBgTaskActive() {
+        PlaybackService s = instance;
+        return s != null && s.bgTaskActive;
+    }
+
+    private boolean startForegroundCompat(Notification n) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTI_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(NOTI_ID, n);
+            }
+            return true;
+        } catch (Throwable t) {
+            Diag.write(TAG, "startForeground 失败: " + t);
+            return false;
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -83,7 +128,12 @@ public class PlaybackService extends Service {
         createChannel();
         initSession();
         initEngine();
-        try { startForeground(NOTI_ID, buildNotification()); } catch (Throwable t) { Diag.write(TAG, "startForeground 失败: " + t); }
+        fgStarted = startForegroundCompat(buildNotification());
+        if (!fgStarted) {
+            Diag.write("service", "PlaybackService.onCreate startForeground 失败，主动 stopSelf");
+            stopSelf();
+            return;
+        }
         if (pending != null) {
             String[] p = pending;
             pending = null;
@@ -95,7 +145,9 @@ public class PlaybackService extends Service {
     @Override
     public void onDestroy() {
         Diag.write("service", "PlaybackService.onDestroy");
+        playGen.incrementAndGet();
         try { stopTicker(); } catch (Throwable ignored) { }
+        try { coverExec.shutdownNow(); } catch (Throwable ignored) { }
         try { if (engine != null) engine.release(); } catch (Throwable ignored) { }
         engine = null;
         // 音频焦点与 WakeLock 必须配对释放，否则别的 App 永久被 duck / 耗电
@@ -131,6 +183,12 @@ public class PlaybackService extends Service {
             @Override public void onStarted() {
                 playing = true;
                 preparing = false;
+                if (pendingFocusPause) {
+                    pendingFocusPause = false;
+                    Diag.write(TAG, "应用准备期间延后的音频焦点暂停");
+                    ui.post(PlaybackService.this::pause);
+                    return;
+                }
                 ui.post(() -> {
                     startTicker();
                     updateSession(); notifyState(); refreshNotification();
@@ -152,6 +210,7 @@ public class PlaybackService extends Service {
             @Override public void onError(int what, int extra) {
                 playing = false;
                 preparing = false;
+                pendingFocusPause = false;
                 ui.post(() -> {
                     stopTicker(); updateSession(); notifyState();
                     notifyPlayerError(what, extra);
@@ -213,53 +272,137 @@ public class PlaybackService extends Service {
         try { session.setPlaybackState(st.build()); } catch (Throwable ignored) { }
     }
 
-    /** 在线封面异步下载后刷新通知（不阻塞主线程） */
-    private void loadCoverAsync() {
+    /** 按 inSampleSize 降采样解码封面位图（<=512px），避免通知/MediaSession OOM 与 TransactionTooLargeException */
+    private static Bitmap decodeSampledBitmap(byte[] data, int maxDim) {
+        if (data == null || data.length == 0) return null;
+        try {
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(data, 0, data.length, opts);
+            int w = opts.outWidth;
+            int h = opts.outHeight;
+            if (w <= 0 || h <= 0) return null;
+            int sample = 1;
+            while ((w / (sample * 2)) >= maxDim && (h / (sample * 2)) >= maxDim) {
+                sample *= 2;
+            }
+            opts.inJustDecodeBounds = false;
+            opts.inSampleSize = sample;
+            Bitmap decoded = BitmapFactory.decodeByteArray(data, 0, data.length, opts);
+            if (decoded == null) return null;
+            int dw = decoded.getWidth();
+            int dh = decoded.getHeight();
+            if (dw > maxDim || dh > maxDim) {
+                float ratio = Math.min((float) maxDim / dw, (float) maxDim / dh);
+                int nw = Math.max(1, Math.round(dw * ratio));
+                int nh = Math.max(1, Math.round(dh * ratio));
+                Bitmap scaled = Bitmap.createScaledBitmap(decoded, nw, nh, true);
+                if (scaled != decoded) decoded.recycle();
+                return scaled;
+            }
+            return decoded;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static byte[] downloadCoverBytes(String url) {
+        HttpURLConnection c = null;
+        InputStream is = null;
+        try {
+            c = BridgeNet.openAllowedGet(url, 8000, 12000);
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            String ct = c.getContentType();
+            if (ct != null && !ct.isEmpty() && !ct.toLowerCase(Locale.ROOT).startsWith("image/")) {
+                return null;
+            }
+            long len = c.getContentLengthLong();
+            if (len > MAX_COVER_DOWNLOAD_BYTES) return null;
+            is = c.getInputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(32768);
+            byte[] buf = new byte[16384];
+            int n;
+            int total = 0;
+            while ((n = is.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_COVER_DOWNLOAD_BYTES) return null;
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (is != null) try { is.close(); } catch (Throwable ignored) { }
+            if (c != null) try { c.disconnect(); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** 在线/内嵌封面单线程异步加载（带 playGen 代际校验，快速切歌自动丢弃过期任务） */
+    private void loadCoverAsync(final int gen) {
         final String url = coverUrl;
         final String path = curPath;
         if (url != null && !url.isEmpty()) {
             Bitmap cached = coverCache.get(url);
-            if (cached != null) {
+            if (cached != null && !cached.isRecycled()) {
                 coverBmp = cached;
-                ui.post(() -> { updateSession(); refreshNotification(); });
+                ui.post(() -> {
+                    if (gen != playGen.get()) return;
+                    updateSession();
+                    refreshNotification();
+                });
+                return;
+            }
+        } else if (path != null && !path.isEmpty()) {
+            Bitmap cached = coverCache.get("path:" + path);
+            if (cached != null && !cached.isRecycled()) {
+                coverBmp = cached;
+                ui.post(() -> {
+                    if (gen != playGen.get()) return;
+                    updateSession();
+                    refreshNotification();
+                });
                 return;
             }
         }
-        new Thread(() -> {
-            Bitmap bmp = null;
-            if (url != null && url.startsWith("http")) {
-                try {
-                    java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
-                    c.setConnectTimeout(8000);
-                    c.setReadTimeout(12000);
-                    c.setRequestProperty("User-Agent", "Mozilla/5.0");
-                    java.io.InputStream is = c.getInputStream();
-                    bmp = android.graphics.BitmapFactory.decodeStream(is);
-                    try { is.close(); } catch (Throwable ignored) { }
-                    c.disconnect();
-                } catch (Throwable ignored) { }
-            }
-            if (bmp == null) bmp = coverOf(path);
-            final Bitmap fb = bmp;
-            ui.post(() -> {
-                coverBmp = fb;
-                if (url != null && fb != null) coverCache.put(url, fb);
-                updateSession();
-                refreshNotification();
+        try {
+            coverExec.execute(() -> {
+                if (gen != playGen.get()) return;
+                Bitmap bmp = null;
+                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    byte[] raw = downloadCoverBytes(url);
+                    if (gen != playGen.get()) return;
+                    if (raw != null && raw.length > 0) {
+                        bmp = decodeSampledBitmap(raw, COVER_MAX_DIM);
+                    }
+                }
+                if (gen != playGen.get()) return;
+                if (bmp == null) bmp = coverOf(path);
+                if (gen != playGen.get()) return;
+                final Bitmap fb = bmp;
+                if (fb != null) {
+                    if (url != null && !url.isEmpty()) coverCache.put(url, fb);
+                }
+                ui.post(() -> {
+                    if (gen != playGen.get()) return;
+                    coverBmp = fb;
+                    updateSession();
+                    refreshNotification();
+                });
             });
-        }, "mp-cover").start();
+        } catch (Throwable ignored) { }
     }
 
     private Bitmap coverOf(String path) {
         if (path == null || path.isEmpty()) return null;
         Bitmap cached = coverCache.get("path:" + path);
-        if (cached != null) return cached;
+        if (cached != null && !cached.isRecycled()) return cached;
         MediaMetadataRetriever r = new MediaMetadataRetriever();
         try {
             r.setDataSource(path);
             byte[] pic = r.getEmbeddedPicture();
             if (pic == null || pic.length == 0) return null;
-            Bitmap b = android.graphics.BitmapFactory.decodeByteArray(pic, 0, pic.length);
+            Bitmap b = decodeSampledBitmap(pic, COVER_MAX_DIM);
             if (b != null) coverCache.put("path:" + path, b);
             return b;
         } catch (Throwable t) {
@@ -330,7 +473,7 @@ public class PlaybackService extends Service {
         try {
             if (active) {
                 acquireWakeLock();
-                startForeground(NOTI_ID, buildNotification());
+                fgStarted = startForegroundCompat(buildNotification()) || fgStarted;
             } else {
                 releaseWakeLock();
                 refreshNotification();
@@ -352,7 +495,8 @@ public class PlaybackService extends Service {
             if (bgWakeLock != null && !bgWakeLock.isHeld()) {
                 // 单次上限 30 分钟，配合 25 分钟的续期，避免长任务静默失去 CPU
                 bgWakeLock.acquire(30 * 60 * 1000L);
-                ui.postDelayed(this::renewWakeLock, 25 * 60 * 1000L);
+                ui.removeCallbacks(renewWakeLockTask);
+                ui.postDelayed(renewWakeLockTask, 25 * 60 * 1000L);
             }
         } catch (Throwable ignored) { }
     }
@@ -363,12 +507,13 @@ public class PlaybackService extends Service {
             if (bgWakeLock != null && bgWakeLock.isHeld()) bgWakeLock.release();
             if (bgWakeLock != null) bgWakeLock.acquire(30 * 60 * 1000L);
         } catch (Throwable ignored) { }
-        ui.postDelayed(this::renewWakeLock, 25 * 60 * 1000L);
+        ui.removeCallbacks(renewWakeLockTask);
+        ui.postDelayed(renewWakeLockTask, 25 * 60 * 1000L);
     }
 
     private void releaseWakeLock() {
         try {
-            ui.removeCallbacks(this::renewWakeLock);
+            ui.removeCallbacks(renewWakeLockTask);
             if (bgWakeLock != null && bgWakeLock.isHeld()) bgWakeLock.release();
             bgWakeLock = null;
         } catch (Throwable ignored) { }
@@ -376,8 +521,11 @@ public class PlaybackService extends Service {
 
     private PendingIntent serviceIntent(String action) {
         Intent i = new Intent(this, PlaybackService.class).setAction(action);
-        return PendingIntent.getService(this, action.hashCode(), i,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return PendingIntent.getForegroundService(this, action.hashCode(), i, flags);
+        }
+        return PendingIntent.getService(this, action.hashCode(), i, flags);
     }
 
     public void refresh() { refreshNotification(); }
@@ -396,7 +544,8 @@ public class PlaybackService extends Service {
     }
 
     public void playUrl(String url, String title, String artist, String path, String cover) {
-        Diag.write(TAG, "playUrl thread=" + Thread.currentThread().getName() + " url=" + url);
+        final int gen = playGen.incrementAndGet();
+        Diag.write(TAG, "playUrl gen=" + gen + " thread=" + Thread.currentThread().getName() + " url=" + url);
         curTitle = title == null ? "" : title;
         curArtist = artist == null ? "" : artist;
         curPath = path == null ? "" : path;
@@ -406,19 +555,23 @@ public class PlaybackService extends Service {
         coverBmp = null;
         durSec = 0;
         preparing = true;
+        pendingFocusPause = false;
         requestFocus();
         if (!hasEngine()) initEngine();
-        boolean queued = engine.playUrl(url);
+        applyGainInternal();
+        boolean queued = engine.playUrl(url, 0);
         if (!queued) {
             preparing = false;
             notifyPlayerError(-1, 0);
             return;
         }
         ui.post(() -> { updateSession(); notifyState(); refreshNotification(); });
-        loadCoverAsync();
+        loadCoverAsync(gen);
     }
 
     public void pause() {
+        playGen.incrementAndGet();
+        pendingFocusPause = false;
         Diag.write(TAG, "pause thread=" + Thread.currentThread().getName() + " pos=" + positionMs());
         if (!hasEngine()) { notifyPlayerError(-2, 0); return; }
         engine.pause();
@@ -428,12 +581,16 @@ public class PlaybackService extends Service {
     }
 
     public void resume() {
-        Diag.write(TAG, "resume thread=" + Thread.currentThread().getName() + " lastUrl=" + lastUrl);
+        final int gen = playGen.incrementAndGet();
+        pendingFocusPause = false;
+        Diag.write(TAG, "resume gen=" + gen + " thread=" + Thread.currentThread().getName() + " lastUrl=" + lastUrl);
         if (!hasEngine()) { notifyPlayerError(-2, 0); return; }
+        requestFocus();
         // 数据源可能已失效：先尝试 start()，失败由 engine onError 上报，再按 lastUrl 重开
         engine.resume();
         ui.postDelayed(() -> {
-            if (!playing && !engine.isPlaying()) {
+            if (gen != playGen.get()) return;
+            if (!playing && !preparing && hasEngine() && !engine.isPlaying()) {
                 Diag.write(TAG, "resume 未生效，按上次数据源重开");
                 reopenLast("resume失败");
             }
@@ -451,12 +608,16 @@ public class PlaybackService extends Service {
             notifyPlayerError(-1, 0);
             return;
         }
+        playGen.incrementAndGet();
         final String url = lastUrl;
         final int pos = lastPosMs > 0 ? lastPosMs : positionMs();
         Diag.write(TAG, why + "：重开 " + url + " @" + pos + "ms");
+        preparing = true;
+        pendingFocusPause = false;
+        requestFocus();
         if (!hasEngine()) initEngine();
-        engine.playUrl(url);
-        if (pos > 0) ui.postDelayed(() -> { if (hasEngine()) engine.seek(pos); }, 600);
+        applyGainInternal();
+        engine.playUrl(url, pos);
     }
 
     public void toggle() { if (playing) pause(); else resume(); }
@@ -498,14 +659,14 @@ public class PlaybackService extends Service {
                         .setAudioAttributes(new AudioAttributes.Builder()
                                 .setUsage(AudioAttributes.USAGE_MEDIA)
                                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                        .setOnAudioFocusChangeListener(this::onFocusChange)
+                        .setOnAudioFocusChangeListener(audioFocusListener)
                         .build();
                 int r = am.requestAudioFocus(focusReq);
                 if (r != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                     Diag.write(TAG, "requestAudioFocus 未授予: " + r);
                 }
             } else {
-                int r = am.requestAudioFocus(this::onFocusChange, AudioManager.STREAM_MUSIC,
+                int r = am.requestAudioFocus(audioFocusListener, AudioManager.STREAM_MUSIC,
                         AudioManager.AUDIOFOCUS_GAIN);
                 if (r != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                     Diag.write(TAG, "requestAudioFocus(legacy) 未授予: " + r);
@@ -523,7 +684,7 @@ public class PlaybackService extends Service {
                 am.abandonAudioFocusRequest(focusReq);
                 focusReq = null;
             } else {
-                am.abandonAudioFocus(this::onFocusChange);
+                am.abandonAudioFocus(audioFocusListener);
             }
         } catch (Throwable ignored) { }
     }
@@ -532,9 +693,9 @@ public class PlaybackService extends Service {
         Diag.write(TAG, "onFocusChange change=" + change + " playing=" + playing + " preparing=" + preparing);
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             if (preparing) {
-                // 播放准备期间收到的焦点变化是 requestAudioFocus 自己引起的抖动：
-                // 记录下来，等准备完成后再决定是否真的暂停，避免把刚开始的播放打断。
-                Diag.write(TAG, "忽略准备期间的焦点变化 change=" + change);
+                // 准备期间失去焦点：记录延迟暂停标志，待准备完成进入 onStarted 后立即暂停，避免与其它 App 混播
+                pendingFocusPause = true;
+                Diag.write(TAG, "准备期间失去焦点，已标记延后暂停 change=" + change);
                 return;
             }
             if (playing) pause();
@@ -542,6 +703,7 @@ public class PlaybackService extends Service {
             ducked = true;
             if (hasEngine()) engine.setDucked(true);
         } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+            pendingFocusPause = false;
             if (ducked) {
                 ducked = false;
                 if (hasEngine()) engine.setDucked(false);
@@ -575,9 +737,9 @@ public class PlaybackService extends Service {
 
     private void js(final String code) {
         final MainActivity a = MainActivity.current;
-        if (a == null) return;
+        if (a == null || a.isDestroyed()) return;
         a.runOnUiThread(() -> {
-            try { if (a.webView != null) a.webView.evaluateJavascript(code, null); } catch (Throwable ignored) { }
+            try { if (!a.isDestroyed() && a.webView != null) a.webView.evaluateJavascript(code, null); } catch (Throwable ignored) { }
         });
     }
 
@@ -598,6 +760,14 @@ public class PlaybackService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!fgStarted) {
+            fgStarted = startForegroundCompat(buildNotification());
+            if (!fgStarted) {
+                Diag.write("service", "onStartCommand 无法进入前台，主动 stopSelf");
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+        }
         String act = intent != null ? intent.getAction() : null;
         if ("UNLOCK_LYRICS".equals(act)) {
             LyricsOverlay.get(this).setLocked(false);
@@ -609,7 +779,7 @@ public class PlaybackService extends Service {
         } else if ("PREV".equals(act)) {
             js("window.onMediaPrev&&window.onMediaPrev()");
         }
-        return START_STICKY;
+        return (playing || preparing || bgTaskActive) ? START_STICKY : START_NOT_STICKY;
     }
 
     @Override
@@ -631,8 +801,11 @@ public class PlaybackService extends Service {
             Diag.write("service", "start() 失败，播放请求被拒绝");
             try {
                 MainActivity a = MainActivity.current;
-                if (a != null) a.runOnUiThread(() ->
-                        a.webView.evaluateJavascript("window.onPlayerError&&window.onPlayerError(-2,0)", null));
+                if (a != null && !a.isDestroyed()) a.runOnUiThread(() -> {
+                    if (!a.isDestroyed() && a.webView != null) {
+                        a.webView.evaluateJavascript("window.onPlayerError&&window.onPlayerError(-2,0)", null);
+                    }
+                });
             } catch (Throwable ignored) { }
         }
     }
