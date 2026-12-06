@@ -9,18 +9,18 @@ window.MP = window.MP || {};
 const imp = {
   link: '', loading: false, matching: false, matchDone: 0, matchTotal: 0,
   name: '', items: [], err: '', busy: false, doneCount: 0, totalCount: 0,
-  curPct: -1, open: -1, filter: 'all',
+  curPct: -1, open: -1, filter: 'all', _syncingMeta: false,
 };
 
 let _impSaveTimer = null;
 
 function scheduleSaveImpState(immediate) {
   clearTimeout(_impSaveTimer);
-  if (immediate) {
+  if (immediate && !imp.items.length && !imp.link) {
     saveImpState();
     return;
   }
-  _impSaveTimer = setTimeout(saveImpState, 2200);
+  _impSaveTimer = setTimeout(saveImpState, immediate ? 300 : 2200);
 }
 
 function saveImpState() {
@@ -117,16 +117,19 @@ function updateSingleImpRow(i) {
   if (S.page.name !== 'import') return;
   const it = imp.items[i];
   if (!it) return;
-  const stWrap = document.getElementById('impstwrap-' + i);
-  if (stWrap) stWrap.innerHTML = impStatusHtml(it, i);
-  const subEl = document.getElementById('impsub-' + i);
-  if (subEl) subEl.textContent = `${it.song.artist || ''} · ${fmt(it.song.duration)} · ${impSubText(it)}`;
-  const swBtn = document.getElementById('impswap-' + i);
-  if (swBtn) swBtn.disabled = !!(it.running || it.done);
-  const skBtn = document.getElementById('impskip-' + i);
-  if (skBtn) {
-    skBtn.disabled = !!it.done;
-    skBtn.textContent = it.skip ? '恢复' : '跳过';
+  const rowEl = document.getElementById('improw-' + i);
+  if (rowEl) {
+    const stWrap = document.getElementById('impstwrap-' + i);
+    if (stWrap) stWrap.innerHTML = impStatusHtml(it, i);
+    const subEl = document.getElementById('impsub-' + i);
+    if (subEl) subEl.textContent = `${it.song.artist || ''} · ${fmt(it.song.duration)} · ${impSubText(it)}`;
+    const swBtn = document.getElementById('impswap-' + i);
+    if (swBtn) swBtn.disabled = !!(it.running || it.done);
+    const skBtn = document.getElementById('impskip-' + i);
+    if (skBtn) {
+      skBtn.disabled = !!it.done;
+      skBtn.textContent = it.skip ? '恢复' : '跳过';
+    }
   }
   updateImpSummaryInPlace();
 }
@@ -308,11 +311,15 @@ function filteredImportItems() {
   return imp.items;
 }
 
-const IMP_FIRST_CHUNK = 35;
+const IMP_FIRST_CHUNK = 40;
 
-const IMP_NEXT_CHUNK = 45;
+const IMP_NEXT_CHUNK = 50;
+
+let _impChunkToken = 0;
 
 function viewImport() {
+  _impChunkToken++;
+  if (_impChunkRaf) { cancelAnimationFrame(_impChunkRaf); _impChunkRaf = 0; }
   const total = imp.items.length;
   const usable = imp.items.filter((x) => !x.skip && !x.done && x.voice).length;
   const miss = imp.items.filter((x) => !x.done && (!x.voice || x.skip)).length;
@@ -347,7 +354,7 @@ function viewImport() {
     ${filters}
     <div style="text-align:center;margin:10px 0;display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
       <button id="impAll" class="dl-btn" style="${usable && !imp.busy ? '' : 'display:none'}">下载全部（${usable}）</button>
-      ${total && !imp.busy ? '<button id="impSyncMeta" class="dl-btn ghost">仅校准元数据</button>' : ''}
+      ${total && !imp.busy ? `<button id="impSyncMeta" class="dl-btn ghost"${imp._syncingMeta ? ' disabled' : ''}>${imp._syncingMeta ? '校准中…' : '仅校准元数据'}</button>` : ''}
       ${imp.matching ? '<button id="impMatchStop" class="dl-btn ghost">暂停声源匹配</button>' : ''}
       ${!imp.matching && miss > 0 && !imp.busy ? '<button id="impMatchResume" class="dl-btn ghost">继续匹配未完成项</button>' : ''}
       ${imp.busy ? '<button id="impStop" class="dl-btn ghost">停止下载</button>' : ''}
@@ -359,6 +366,7 @@ function viewImport() {
 
 /** 分片渐进挂载超长导入列表，保证切入「批量导入」首帧 < 5ms 不掉帧 */
 function mountImportRowsChunked() {
+  const token = ++_impChunkToken;
   if (_impChunkRaf) { cancelAnimationFrame(_impChunkRaf); _impChunkRaf = 0; }
   const box = document.getElementById('impListBox');
   if (!box) return;
@@ -366,9 +374,9 @@ function mountImportRowsChunked() {
   if (list.length <= IMP_FIRST_CHUNK) return;
   let offset = IMP_FIRST_CHUNK;
   const step = function () {
-    if (S.page.name !== 'import') { _impChunkRaf = 0; return; }
+    if (token !== _impChunkToken || S.page.name !== 'import') { _impChunkRaf = 0; return; }
     const b = document.getElementById('impListBox');
-    if (!b) { _impChunkRaf = 0; return; }
+    if (!b || b !== box) { _impChunkRaf = 0; return; }
     const slice = list.slice(offset, offset + IMP_NEXT_CHUNK);
     if (!slice.length) { _impChunkRaf = 0; return; }
     b.insertAdjacentHTML('beforeend', slice.map((it) => importRow(it, it._idx)).join(''));
@@ -647,6 +655,17 @@ function applyAuthoritativeTrackMeta(oldTrack, song) {
     source: 'import',
     v: 3,
   };
+  const alreadySynced = !!oldTrack.hasMeta
+    && oldMeta.source === 'import'
+    && +(oldMeta.v || 0) >= 3
+    && String(oldMeta.title || '') === String(metaObj.title || '')
+    && String(oldMeta.artist || '') === String(metaObj.artist || '')
+    && String(oldMeta.album || '') === String(metaObj.album || '')
+    && String(oldMeta.cover || '') === String(metaObj.cover || '')
+    && String(oldMeta.songId || 0) === String(metaObj.songId || 0);
+  if (alreadySynced) {
+    return { updated: false, artistChanged: false, alreadySynced: true };
+  }
   if (metaObj.title) oldTrack.title = metaObj.title;
   if (metaObj.artist) oldTrack.artist = metaObj.artist;
   if (metaObj.album) oldTrack.album = metaObj.album;
@@ -659,74 +678,105 @@ function applyAuthoritativeTrackMeta(oldTrack, song) {
   oldTrack._metaSource = 'import';
   oldTrack._enriched = true;
   try { localStorage.setItem('meta:' + oldTrack.path, JSON.stringify(metaObj)); } catch (e) { }
-  if (typeof writeMetaSidecar === 'function') writeMetaSidecar(oldTrack.path, metaObj);
+  if (typeof writeMetaSidecar === 'function' && writeMetaSidecar(oldTrack.path, metaObj)) {
+    oldTrack.hasMeta = true;
+  }
   if (typeof invalidateTrackHay === 'function') invalidateTrackHay(oldTrack);
-  return { updated: true, artistChanged: artistChanged };
+  return { updated: true, artistChanged: artistChanged, alreadySynced: false };
 }
 
-/** 仅用已解析的分享链接曲目表校准本地曲库元数据（不重新下载音频，一键修复《月光》等同名误配） */
-function syncImportMetadataOnly() {
+/** 仅用已解析的分享链接曲目表校准本地曲库元数据（异步分批防卡顿，一键修复《月光》等同名误配） */
+async function syncImportMetadataOnly() {
+  if (imp._syncingMeta) {
+    toast('正在校准元数据，请稍候…');
+    return;
+  }
   if (!imp.items || !imp.items.length) {
     toast('请先解析歌单或单曲分享链接');
     return;
   }
-  const byName = new Map();
-  const byNorm = new Map();
-  for (let i = 0; i < S.tracks.length; i++) {
-    const t = S.tracks[i];
-    const fn = String(t.path || '').split('/').pop().toLowerCase();
-    if (fn) {
-      if (!byName.has(fn)) byName.set(fn, []);
-      byName.get(fn).push(t);
+  imp._syncingMeta = true;
+  const syncBtn = document.getElementById('impSyncMeta');
+  if (syncBtn) { syncBtn.disabled = true; syncBtn.textContent = '校准中…'; }
+  const total = imp.items.length;
+  startTask('impmatch', '正在校准曲库元数据…', `共 ${total} 首待核对`, total, false);
+  try {
+    await new Promise((r) => setTimeout(r, 0));
+    const byName = new Map();
+    const byNorm = new Map();
+    for (let i = 0; i < S.tracks.length; i++) {
+      const t = S.tracks[i];
+      const fn = String(t.path || '').split('/').pop().toLowerCase();
+      if (fn) {
+        if (!byName.has(fn)) byName.set(fn, []);
+        byName.get(fn).push(t);
+      }
+      const nt = normName(t.title || '');
+      if (nt) {
+        if (!byNorm.has(nt)) byNorm.set(nt, []);
+        byNorm.get(nt).push(t);
+      }
     }
-    const nt = normName(t.title || '');
-    if (nt) {
-      if (!byNorm.has(nt)) byNorm.set(nt, []);
-      byNorm.get(nt).push(t);
+    let synced = 0, unchanged = 0, fixedArtist = 0, skippedDur = 0;
+    const touched = new Set();
+    const BATCH_YIELD = 20;
+    for (let i = 0; i < total; i++) {
+      if (i > 0 && i % BATCH_YIELD === 0) {
+        stepTask(i, `正在核对 (${i}/${total}) · 已更新 ${synced}${unchanged ? ` · 已最新 ${unchanged}` : ''}`);
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      const sg = imp.items[i] && imp.items[i].song;
+      if (!sg || !sg.name) continue;
+      const fn = (String(sg.name).replace(/[\\/:*?"<>|]/g, '_').trim() + '.mp3').toLowerCase();
+      const cands = [];
+      const seen = new Set();
+      const addC = (arr) => {
+        (arr || []).forEach((x) => {
+          if (x && !seen.has(x.path)) { seen.add(x.path); cands.push(x); }
+        });
+      };
+      addC(byName.get(fn));
+      addC(byNorm.get(normName(sg.name)));
+      if (!cands.length) continue;
+      let best = null, bestGap = Infinity;
+      for (let j = 0; j < cands.length; j++) {
+        const c = cands[j];
+        const a = +(c.duration || 0), b = +(sg.duration || 0);
+        const gap = (a > 0 && b > 0) ? Math.abs(a - b) : 0;
+        if (a > 0 && b > 0 && gap > 15) continue;
+        if (!best || gap < bestGap) { best = c; bestGap = gap; }
+      }
+      if (!best) { skippedDur++; continue; }
+      if (touched.has(best.path)) continue;
+      touched.add(best.path);
+      const r = applyAuthoritativeTrackMeta(best, sg);
+      if (r.updated) synced++;
+      else if (r.alreadySynced) unchanged++;
+      if (r.artistChanged) fixedArtist++;
     }
-  }
-  let synced = 0, fixedArtist = 0, skippedDur = 0;
-  const touched = new Set();
-  for (let i = 0; i < imp.items.length; i++) {
-    const sg = imp.items[i] && imp.items[i].song;
-    if (!sg || !sg.name) continue;
-    const fn = (String(sg.name).replace(/[\\/:*?"<>|]/g, '_').trim() + '.mp3').toLowerCase();
-    const cands = [];
-    const seen = new Set();
-    const addC = (arr) => {
-      (arr || []).forEach((x) => {
-        if (x && !seen.has(x.path)) { seen.add(x.path); cands.push(x); }
-      });
-    };
-    addC(byName.get(fn));
-    addC(byNorm.get(normName(sg.name)));
-    if (!cands.length) continue;
-    let best = null, bestGap = Infinity;
-    for (let j = 0; j < cands.length; j++) {
-      const c = cands[j];
-      const a = +(c.duration || 0), b = +(sg.duration || 0);
-      const gap = (a > 0 && b > 0) ? Math.abs(a - b) : 0;
-      if (a > 0 && b > 0 && gap > 15) continue;
-      if (!best || gap < bestGap) { best = c; bestGap = gap; }
+    if (synced > 0) {
+      stepTask(total, `正在刷新曲库 (${synced} 首已更新)…`);
+      await new Promise((r) => setTimeout(r, 0));
+      S._libDirty = true;
+      loadLibrary();
+      render();
     }
-    if (!best) { skippedDur++; continue; }
-    if (touched.has(best.path)) continue;
-    touched.add(best.path);
-    const r = applyAuthoritativeTrackMeta(best, sg);
-    if (r.updated) synced++;
-    if (r.artistChanged) fixedArtist++;
+    const msg = synced
+      ? `已校准 ${synced} 首曲目元数据${fixedArtist ? `（修复 ${fixedArtist} 首歌手误配）` : ''}${unchanged ? ` · ${unchanged} 首已是最新` : ''}${skippedDur ? ` · ${skippedDur} 首时长不符已跳过` : ''}`
+      : unchanged
+        ? `已核对 ${unchanged} 首曲目，元数据均已是最新${skippedDur ? ` · ${skippedDur} 首时长不符已跳过` : ''}`
+        : (skippedDur ? `找到同名曲目但有 ${skippedDur} 首时长相差超过 15 秒，未覆盖` : '本地曲库中未找到与该分享链接匹配的曲目');
+    finishTask('元数据校准完成', msg, 5000);
+    toast(msg);
+  } catch (e) {
+    const errMsg = (e && e.message) ? e.message : String(e || '未知错误');
+    finishTask('元数据校准失败', errMsg, 5000);
+    toast('元数据校准失败：' + errMsg);
+  } finally {
+    imp._syncingMeta = false;
+    const b = document.getElementById('impSyncMeta');
+    if (b) { b.disabled = false; b.textContent = '仅校准元数据'; }
   }
-  if (synced > 0) {
-    S._libDirty = true;
-    loadLibrary();
-    render();
-  }
-  const msg = synced
-    ? `已校准 ${synced} 首曲目元数据${fixedArtist ? `（修复 ${fixedArtist} 首歌手误配）` : ''}${skippedDur ? ` · ${skippedDur} 首时长不符已跳过` : ''}`
-    : (skippedDur ? `找到同名曲目但有 ${skippedDur} 首时长相差超过 15 秒，未覆盖` : '本地曲库中未找到与该分享链接匹配的曲目');
-  startTask('impmatch', '元数据校准完成', msg, 1, false);
-  finishTask('元数据校准完成', msg, 5000);
-  toast(msg);
 }
 
 function importDownloadAll() {
