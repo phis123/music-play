@@ -13,7 +13,7 @@ import { deleteTrack, fixCovers, pickRoot, rescan } from '../library/scan.js'
 import { bindHomeBodyEvents, doSearch, search, stopPreview, updateHomeSearchBody, viewHome } from '../library/search.js'
 import { doImportParse, firstArtistClean, imp, importAll, importInlineSearch, importRekw, importSwap, matchAllImport, mountImportRowsChunked, refreshOpenImpPanel, scheduleSaveImpState, updateSingleImpRow, viewImport } from '../library/import.js'
 import { healthFixAll, viewHealth } from '../library/health.js'
-import { applyCurrentTrackGain } from '../player/audio.js'
+import { analyzeAllUncachedLoudness, applyCurrentTrackGain } from '../player/audio.js'
 import { paintPlayMode, play, playNextInsert, playPath, playTrack, setPlayMode } from '../player/queue.js'
 import { applyLyricsStyle } from '../player/lyrics.js'
 import { bindListBodyEvents, currentListBaseTracks, deletePlaylist, filterAndSortTracks, mountListRowsChunked, openAddMenu, renderSidebar, toggleFav, updateListBody, viewLiked, viewLocal, viewPlaylist, viewRecent } from './lists.js'
@@ -192,6 +192,25 @@ export function bindRowActions() {
     }
     if (e.target.closest('#setRescanBtn')) {
       rescan(true).then(() => render())
+      return
+    }
+    if (e.target.closest('#setAnalyzeLoudnessBtn')) {
+      analyzeAllUncachedLoudness()
+      return
+    }
+    if (e.target.closest('#setClearLoudnessBtn')) {
+      window.api.clearLoudnessCache?.().then(() => {
+        for (const tr of state.tracks) {
+          if (!tr) continue
+          tr.lufs = null
+          tr.peakDb = null
+          tr.gainDb = null
+          tr.loudnessMeasured = false
+        }
+        applyCurrentTrackGain()
+        render()
+        toast('已清除响度测算缓存')
+      }).catch(() => toast('清除响度缓存失败'))
       return
     }
     if (e.target.closest('#setClearTrackGains')) {

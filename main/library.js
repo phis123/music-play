@@ -11,7 +11,7 @@ const path = require('path')
 const fs = require('fs')
 const fsp = fs.promises
 const { parseLrc } = require('../lib/lrc')
-const { estimateFileGainDb, fallbackReadMp3Meta } = require('../lib/loudness')
+const { parseReplayGainTag, fallbackReadMp3Meta, computeGainFromLoudness, replayGainToLufs } = require('../lib/loudness')
 const {
   authorizeDir,
   assertInsideLibrary: _assertInsideLib,
@@ -61,11 +61,113 @@ const AUDIO_EXT = new Set(DEFAULT_AUDIO_EXTS)
 const SCAN_CONCURRENCY = 4
 const SCAN_MAX_TRACKS = DEFAULT_SCAN_MAX_TRACKS
 const SCAN_CACHE_FILE = 'scan-cache.json'
-const SCAN_CACHE_VERSION = 2
+const SCAN_CACHE_VERSION = 3
+const LOUDNESS_CACHE_FILE = 'loudness-cache.json'
+const LOUDNESS_CACHE_VERSION = 1
+const MAX_AUDIO_DECODE_BYTES = 120 * 1024 * 1024
 // 由渲染层“取消”按钮经 'library:scan-cancel' 置位；扫描在每批处理间隙检查。
 let scanCancelRequested = false
 /** 每次扫描的代际号：并发/重叠扫描时旧扫描不会误清新扫描的取消标志 */
 let scanGen = 0
+
+function loudnessCachePath() {
+  return path.join(app.getPath('userData'), LOUDNESS_CACHE_FILE)
+}
+function loudnessKey(filePath) {
+  const abs = path.resolve(String(filePath || ''))
+  return process.platform === 'win32' ? abs.toLowerCase() : abs
+}
+let loudnessCacheMap = null
+let loudnessSaveTimer = null
+let loudnessCacheWriting = false
+let loudnessCachePending = false
+
+async function loadLoudnessCache() {
+  if (loudnessCacheMap) return loudnessCacheMap
+  try {
+    const raw = JSON.parse(await fsp.readFile(loudnessCachePath(), 'utf8'))
+    if (raw && raw.version === LOUDNESS_CACHE_VERSION && raw.entries && typeof raw.entries === 'object') {
+      loudnessCacheMap = raw.entries
+      return loudnessCacheMap
+    }
+  } catch { /* 首次运行或损坏时初始化空缓存 */ }
+  loudnessCacheMap = {}
+  return loudnessCacheMap
+}
+
+async function flushLoudnessCache() {
+  if (!loudnessCacheMap) return
+  if (loudnessCacheWriting) {
+    loudnessCachePending = true
+    return
+  }
+  loudnessCacheWriting = true
+  const target = loudnessCachePath()
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
+  try {
+    await fsp.mkdir(path.dirname(target), { recursive: true })
+    await fsp.writeFile(tmp, JSON.stringify({
+      version: LOUDNESS_CACHE_VERSION,
+      updatedAt: Date.now(),
+      entries: loudnessCacheMap,
+    }), 'utf8')
+    await fsp.rename(tmp, target)
+  } catch {
+    try { await fsp.unlink(tmp) } catch { /* 忽略 */ }
+  } finally {
+    loudnessCacheWriting = false
+    if (loudnessCachePending) {
+      loudnessCachePending = false
+      scheduleSaveLoudnessCache()
+    }
+  }
+}
+
+function scheduleSaveLoudnessCache() {
+  clearTimeout(loudnessSaveTimer)
+  loudnessSaveTimer = setTimeout(() => {
+    loudnessSaveTimer = null
+    flushLoudnessCache().catch(() => {})
+  }, 1200)
+}
+
+function flushLoudnessCacheSync() {
+  if (!loudnessSaveTimer || !loudnessCacheMap) return
+  clearTimeout(loudnessSaveTimer)
+  loudnessSaveTimer = null
+  loudnessCachePending = false
+  const target = loudnessCachePath()
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(tmp, JSON.stringify({
+      version: LOUDNESS_CACHE_VERSION,
+      updatedAt: Date.now(),
+      entries: loudnessCacheMap,
+    }), 'utf8')
+    fs.renameSync(tmp, target)
+  } catch {
+    try { fs.unlinkSync(tmp) } catch { /* 忽略 */ }
+  }
+}
+
+function invalidateLoudness(filePath) {
+  if (!filePath) return
+  const k = loudnessKey(filePath)
+  if (loudnessCacheMap) {
+    if (Object.prototype.hasOwnProperty.call(loudnessCacheMap, k)) {
+      delete loudnessCacheMap[k]
+      scheduleSaveLoudnessCache()
+    }
+    return
+  }
+  loadLoudnessCache().then((map) => {
+    if (Object.prototype.hasOwnProperty.call(map, k)) {
+      delete map[k]
+      scheduleSaveLoudnessCache()
+    }
+  }).catch(() => {})
+}
 
 function scanCachePath() {
   return path.join(app.getPath('userData'), SCAN_CACHE_FILE)
@@ -280,6 +382,8 @@ async function handleScan(event, dir) {
     return fs.existsSync(lrcPath)
   }
   const cache = await loadScanCache()
+  const loudCache = await loadLoudnessCache()
+  let loudDirty = false
   const mm = await mmModule().catch(() => null)
   const tracks = []
   const newCache = {}
@@ -290,6 +394,25 @@ async function handleScan(event, dir) {
     lastSent = done
     sendProgress({ phase: 'parse', done, total: limited.length, totalFiles: total, cancelled: scanCancelRequested })
   }
+  const readCachedLoudness = (f, stat) => {
+    if (!stat) return { lufs: null, peakDb: null, gainDb: null, loudnessMeasured: false }
+    const entry = loudCache[loudnessKey(f)]
+    if (
+      entry &&
+      entry.size === stat.size &&
+      entry.mtimeMs === stat.mtimeMs &&
+      Number.isFinite(entry.lufs) &&
+      Number.isFinite(entry.gainDb)
+    ) {
+      return {
+        lufs: entry.lufs,
+        peakDb: Number.isFinite(entry.peakDb) ? entry.peakDb : null,
+        gainDb: entry.gainDb,
+        loudnessMeasured: true,
+      }
+    }
+    return { lufs: null, peakDb: null, gainDb: null, loudnessMeasured: false }
+  }
   const parseOne = async (f) => {
     let stat = null
     try { stat = await fsp.stat(f) } catch { /* 取不到 stat 时按缓存未命中处理 */ }
@@ -299,13 +422,13 @@ async function handleScan(event, dir) {
     const needsMp3Heal = !!(cached && !cached.artist && !(cached.duration > 0) && path.extname(f).toLowerCase() === '.mp3')
     if (cached && !needsMp3Heal) {
       const c = cached
-      const gainDb = typeof c.gainDb === 'number' ? c.gainDb : await estimateFileGainDb(f)
-      newCache[f] = { size: stat.size, mtimeMs: stat.mtimeMs, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc, gainDb }
-      return { path: f, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc, gainDb }
+      const loud = readCachedLoudness(f, stat)
+      newCache[f] = { size: stat.size, mtimeMs: stat.mtimeMs, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc }
+      return { path: f, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc, ...loud }
     }
     const baseName = path.basename(f, path.extname(f))
     let title = baseName
-    let artist = '', album = '', duration = 0, bitrate = 0, tagGain = null
+    let artist = '', album = '', duration = 0, bitrate = 0, tagGain = null, tagPeakRatio = null
     let mmFailed = false
     if (mm) {
       try {
@@ -316,6 +439,13 @@ async function handleScan(event, dir) {
         duration = meta.format.duration || 0
         bitrate = Math.round((meta.format.bitrate || 0) / 1000)
         if (meta.common.replaygain_track_gain) tagGain = meta.common.replaygain_track_gain
+        if (meta.common.replaygain_track_peak != null) {
+          const pkRaw = typeof meta.common.replaygain_track_peak === 'object'
+            ? meta.common.replaygain_track_peak.ratio
+            : meta.common.replaygain_track_peak
+          const pkNum = Number(pkRaw)
+          if (Number.isFinite(pkNum) && pkNum > 0) tagPeakRatio = pkNum
+        }
       } catch {
         mmFailed = true
       }
@@ -339,9 +469,28 @@ async function handleScan(event, dir) {
         if (!artist) artist = g.artist
       }
     }
-    const gainDb = await estimateFileGainDb(f, tagGain)
-    if (stat) newCache[f] = { size: stat.size, mtimeMs: stat.mtimeMs, title, artist, album, duration, bitrate, hasLrc, gainDb }
-    return { path: f, title, artist, album, duration, bitrate, hasLrc, gainDb }
+    let loud = readCachedLoudness(f, stat)
+    if (!loud.loudnessMeasured && tagGain != null) {
+      const rg = parseReplayGainTag(tagGain)
+      if (rg !== null) {
+        const lufs = replayGainToLufs(rg)
+        const peakDb = tagPeakRatio ? Math.round(20 * Math.log10(tagPeakRatio) * 10) / 10 : null
+        const computed = computeGainFromLoudness({ enabled: true, preset: 'standard', lufs, peakDb })
+        loud = { lufs, peakDb, gainDb: computed.autoDb, loudnessMeasured: true }
+        if (stat) {
+          loudCache[loudnessKey(f)] = {
+            size: stat.size,
+            mtimeMs: stat.mtimeMs,
+            lufs,
+            peakDb,
+            gainDb: computed.autoDb,
+          }
+          loudDirty = true
+        }
+      }
+    }
+    if (stat) newCache[f] = { size: stat.size, mtimeMs: stat.mtimeMs, title, artist, album, duration, bitrate, hasLrc }
+    return { path: f, title, artist, album, duration, bitrate, hasLrc, ...loud }
   }
   // 有限并发解析；每完成一批（每 10 首或全部完成）推送一次真实进度。
   // 取消或被新一代扫描取代时立即停止（不再让旧扫描空跑并污染进度条）。
@@ -356,6 +505,7 @@ async function handleScan(event, dir) {
   // 只保留本次扫描到的文件条目（已删除文件的旧缓存随之丢弃，避免缓存文件无界增长）；
   // 取消时只保存已处理部分的条目，未处理文件下次重新解析。
   if (stillCurrent) await saveScanCache(newCache)
+  if (loudDirty) scheduleSaveLoudnessCache()
   sortTracksByTitle(tracks)
   return { root: target, tracks, total, truncated, cancelled: scanCancelRequested || !stillCurrent }
 }
@@ -460,10 +610,61 @@ async function handlePickFolder() {
 async function handleAudioGain(filePath) {
   try {
     const checked = assertInsideLibrary(filePath)
-    return await estimateFileGainDb(checked)
+    const st = await fsp.stat(checked)
+    const loudCache = await loadLoudnessCache()
+    const entry = loudCache[loudnessKey(checked)]
+    if (entry && entry.size === st.size && entry.mtimeMs === st.mtimeMs && Number.isFinite(entry.gainDb)) {
+      return entry.gainDb
+    }
+    return null
   } catch {
-    return 0
+    return null
   }
+}
+
+async function handleReadAudioBytes(filePath) {
+  const checked = assertAudioFile(filePath)
+  const st = await fsp.stat(checked)
+  if (!st.isFile() || st.size <= 0 || st.size > MAX_AUDIO_DECODE_BYTES) return null
+  const buf = await fsp.readFile(checked)
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+}
+
+async function handleSaveLoudness(payload) {
+  if (!payload || typeof payload !== 'object') return { ok: false, reason: 'INVALID_PAYLOAD' }
+  try {
+    const checked = assertAudioFile(payload.filePath)
+    const lufs = Number(payload.lufs)
+    const peakDb = payload.peakDb == null ? null : Number(payload.peakDb)
+    const gainDb = Number(payload.gainDb)
+    if (!Number.isFinite(lufs) || lufs < -70 || lufs > 10) return { ok: false, reason: 'INVALID_LUFS' }
+    if (peakDb !== null && (!Number.isFinite(peakDb) || peakDb < -120 || peakDb > 24)) return { ok: false, reason: 'INVALID_PEAK' }
+    if (!Number.isFinite(gainDb) || gainDb < -15 || gainDb > 15) return { ok: false, reason: 'INVALID_GAIN' }
+    const st = await fsp.stat(checked)
+    const loudCache = await loadLoudnessCache()
+    loudCache[loudnessKey(checked)] = {
+      size: st.size,
+      mtimeMs: st.mtimeMs,
+      lufs: Math.round(lufs * 10) / 10,
+      peakDb: peakDb === null ? null : Math.round(peakDb * 10) / 10,
+      gainDb: Math.round(gainDb * 10) / 10,
+    }
+    scheduleSaveLoudnessCache()
+    return { ok: true }
+  } catch (e) {
+    return { ok: false, reason: String((e && e.message) || e) }
+  }
+}
+
+async function handleClearLoudnessCache() {
+  clearTimeout(loudnessSaveTimer)
+  loudnessSaveTimer = null
+  loudnessCachePending = false
+  loudnessCacheMap = {}
+  try {
+    if (fs.existsSync(loudnessCachePath())) await fsp.unlink(loudnessCachePath())
+  } catch { /* 忽略 */ }
+  return { ok: true }
 }
 
 // ---------- 收藏（复制到「我喜欢的音乐」文件夹） ----------
@@ -549,6 +750,8 @@ async function handleDelete(filePath) {
     }
     coverCache.delete(filePath)
     coverCache.delete(checked)
+    invalidateLoudness(filePath)
+    invalidateLoudness(checked)
     if (trashFailed) return { ok: false, reason: 'TRASH_FAILED：移入回收站失败，文件未删除', removed }
     return { ok: true, removed }
   } catch (e) {
@@ -564,9 +767,11 @@ module.exports = {
   // 路径校验（供 net.js 复用同一套 userDataDir 语义）
   assertInsideLibrary,
   assertSafeWriteTarget,
-  // 封面缓存失效
+  // 封面与响度缓存失效
   invalidateCover,
   clearCoverCache,
+  invalidateLoudness,
+  flushLoudnessCacheSync,
   // IPC 业务实现
   handleScan,
   handleScanCancel,
@@ -574,6 +779,9 @@ module.exports = {
   handleCoverGet,
   handlePickFolder,
   handleAudioGain,
+  handleReadAudioBytes,
+  handleSaveLoudness,
+  handleClearLoudnessCache,
   handleFav,
   handleCoverFix,
   handleDelete,

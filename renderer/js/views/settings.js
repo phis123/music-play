@@ -11,6 +11,7 @@ import { getPlayCounts, getTrackGainMap } from '../core/store.js'
 export function viewSettings() {
   const gainMapCount = Object.keys(getTrackGainMap()).length
   const playCountsCount = Object.keys(getPlayCounts()).length
+  const measuredLoudCount = state.tracks.filter((x) => !!(x && x.loudnessMeasured)).length
   const lrcColors = [
     ['#ec4141', '网易珊瑚红'],
     ['#4da3ff', '极光冰蓝'],
@@ -50,7 +51,7 @@ export function viewSettings() {
       <div class="set-card-head">
         <div>
           <div class="set-card-title">♪ 音量平衡（Loudness Normalization）</div>
-          <div class="set-card-desc">基于 MP3 帧增益分析 + WebAudio 增益与软限幅器，自动消除不同播客音源声音忽大忽小的问题</div>
+          <div class="set-card-desc">基于 ITU-R BS.1770-4 (LUFS) 真响度测算 + 透明防削波限幅器，支持 MP3 / FLAC / M4A / OGG / WAV 全格式</div>
         </div>
       </div>
       <div class="set-row">
@@ -76,6 +77,16 @@ export function viewSettings() {
             <button data-set-preset="night" class="${state.normPreset === 'night' ? 'on' : ''}">轻柔夜间 (-17 LUFS)</button>
             <button data-set-preset="boost" class="${state.normPreset === 'boost' ? 'on' : ''}">人声增强 (-12 LUFS)</button>
           </div>
+        </div>
+      </div>
+      <div class="set-row">
+        <div class="set-row-main">
+          <div class="set-row-label">曲库响度测算缓存</div>
+          <div class="set-row-sub" id="setLoudnessStatsText">已精确测算 ${measuredLoudCount} / ${state.tracks.length} 首曲目（未测曲目将在播放时自动测算并落盘缓存）</div>
+        </div>
+        <div class="set-row-ctrl">
+          <button class="btn-sm primary" id="setAnalyzeLoudnessBtn">🔍 分析未测曲目</button>
+          <button class="btn-sm" id="setClearLoudnessBtn" ${measuredLoudCount ? '' : 'disabled'}>🧹 清除响度缓存</button>
         </div>
       </div>
       <div class="set-row">

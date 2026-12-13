@@ -10,7 +10,7 @@ import { dismissTask, openTaskErrorDialog } from './core/task.js'
 import { applyTheme, cycleTheme } from './core/theme.js'
 import { markNavTransition } from './core/nav.js'
 import { restoreImpState } from './library/import.js'
-import { applyCurrentTrackGain } from './player/audio.js'
+import { applyCurrentTrackGain, formatGainInfoText, stopLoudnessScan } from './player/audio.js'
 import { applyVolume, cyclePlayMode, paintPlayMode, play, playTrack, maybeAutoSavePosition, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
 import { applyLyricsStyle, closeLyrics, nudgeOffset, openLyrics, pushFloat, pushFloatStyle, renderLpMiniPanel, syncLyrics, toggleLpMiniPanel, updateOffsetChip } from './player/lyrics.js'
 import { openAddMenu, renderSidebar, toggleFav } from './views/lists.js'
@@ -76,6 +76,7 @@ export function bindGlobal() {
       else if (k === 'healthfix') window.__deskHealthStop = true
       else if (k === 'impmatch') window.__deskImpMatchStop = true
       else if (k === 'impdl') window.__deskImpStop = true
+      else if (k === 'loudness') stopLoudnessScan()
       toast('正在停止当前任务…')
     }
   })
@@ -316,11 +317,11 @@ export function bindGlobal() {
       if (e.target.id === 'lpMiniGainRange' && t) {
         const v = +e.target.value || 0
         setUserTrackGain(t.path, v)
-        const { autoDb, manualDb, totalDb } = applyCurrentTrackGain()
+        const gainInfo = applyCurrentTrackGain()
         const vEl = $('#lpMiniGainVal')
-        if (vEl) vEl.textContent = `${manualDb > 0 ? '+' : ''}${manualDb.toFixed(1)}dB`
+        if (vEl) vEl.textContent = `${gainInfo.manualDb > 0 ? '+' : ''}${gainInfo.manualDb.toFixed(1)}dB`
         const infoEl = $('#lpMiniGainInfo')
-        if (infoEl) infoEl.textContent = `自动 ${autoDb >= 0 ? '+' : ''}${autoDb.toFixed(1)}dB · 合成 ${totalDb >= 0 ? '+' : ''}${totalDb.toFixed(1)}dB`
+        if (infoEl) infoEl.textContent = formatGainInfoText(gainInfo)
       } else if (e.target.id === 'lpMiniOffRange' && t) {
         state.offsetMs = Math.round(+e.target.value || 0)
         setOffset(t.path, state.offsetMs)

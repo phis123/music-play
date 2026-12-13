@@ -5,7 +5,7 @@
 import { $, audio, cleanTitle, toFileUrl } from '../core/dom.js'
 import { state } from '../core/state.js'
 import { setOffset } from '../core/store.js'
-import { getCurrentTrackEffectiveGain } from './audio.js'
+import { formatGainInfoText, getCurrentTrackEffectiveGain } from './audio.js'
 import { playTrack } from './queue.js'
 
 
@@ -374,7 +374,8 @@ export function renderLpMiniPanel() {
   if (!state.lpMiniOpen) return
 
   const t = state.tracks[state.cur]
-  const { autoDb, manualDb, totalDb } = getCurrentTrackEffectiveGain()
+  const gainInfo = getCurrentTrackEffectiveGain()
+  const { manualDb } = gainInfo
   const offSec = ((state.offsetMs || 0) / 1000).toFixed(1)
   const floatSwatches = ['#ffffff', '#ec4141', '#4da3ff', '#ffd54a', '#4ade80', '#ff8ad4', '#c084fc', '#111114']
 
@@ -382,7 +383,7 @@ export function renderLpMiniPanel() {
     <div class="lp-mini-sec">
       <div class="lp-mini-head">
         <span class="lp-mini-title">♪ 本曲声音平衡（单歌独立调整）</span>
-        <span class="lp-mini-sub" id="lpMiniGainInfo">自动 ${autoDb >= 0 ? '+' : ''}${autoDb.toFixed(1)}dB · 合成 ${totalDb >= 0 ? '+' : ''}${totalDb.toFixed(1)}dB</span>
+        <span class="lp-mini-sub" id="lpMiniGainInfo">${formatGainInfoText(gainInfo)}</span>
       </div>
       <div class="lp-mini-row">
         <span style="font-size:12px;color:var(--dim)">本曲微调</span>

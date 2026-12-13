@@ -21,6 +21,7 @@ function handleTopLevelClick(e) {
     if (S.task.kind === 'enrich') window.__enrichStop = true;
     else if (S.task.kind === 'impmatch') window.__impMatchStop = true;
     else if (S.task.kind === 'impdl') window.__impStop = true;
+    else if (S.task.kind === 'loudness') { if (A && A.stopLoudnessScan) A.stopLoudnessScan(); }
     toast('正在停止当前任务…');
     return true;
   }

@@ -5,6 +5,10 @@ const {
   parseReplayGainTag,
   extractMp3GlobalGainsFromBuffer,
   computeEffectiveGainDb,
+  measureLufsFromChannels,
+  measureLufsFromChannelsAsync,
+  computeGainFromLoudness,
+  replayGainToLufs,
 } = require('../lib/loudness')
 const { pickNextShuffleIndex } = require('../lib/random')
 
@@ -72,5 +76,84 @@ test('随机播放三种策略验证：通过 lib/random 真实实现校验 no-r
     playCountOf: (p) => playCounts[p] || 0,
   })]
   assert.ok(firstRare === 'd.mp3' || firstRare === 'e.mp3', `expected d.mp3 or e.mp3, got ${firstRare}`)
+})
+
+function makeSineChannels({ sr = 48000, seconds = 2, amp = 1.0, freq = 1000, nch = 2 }) {
+  const n = Math.floor(sr * seconds)
+  const ch0 = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    ch0[i] = amp * Math.sin((2 * Math.PI * freq * i) / sr)
+  }
+  if (nch === 1) return [ch0]
+  return [ch0, ch0.slice()]
+}
+
+test('ITU-R BS.1770-4：1kHz 立体声/单声道正弦波 LUFS 与 Peak 测算精度验证', async () => {
+  const fullStereo = makeSineChannels({ sr: 48000, seconds: 2, amp: 1.0, nch: 2 })
+  const r0 = measureLufsFromChannels(fullStereo, 48000)
+  assert.ok(r0 && Math.abs(r0.lufs - 0.0) <= 0.25, `0 dBFS stereo expected ~0.0 LUFS, got ${r0 && r0.lufs}`)
+  assert.ok(Math.abs(r0.peakDb - 0.0) <= 0.05, `peak expected 0.0 dBFS, got ${r0 && r0.peakDb}`)
+
+  const ampMinus14 = Math.pow(10, -14 / 20)
+  const ch14 = makeSineChannels({ sr: 48000, seconds: 2, amp: ampMinus14, nch: 2 })
+  const r14 = measureLufsFromChannels(ch14, 48000)
+  assert.ok(r14 && Math.abs(r14.lufs - (-14.0)) <= 0.25, `-14 dBFS stereo expected ~-14.0 LUFS, got ${r14 && r14.lufs}`)
+  assert.ok(Math.abs(r14.peakDb - (-14.0)) <= 0.05, `peak expected -14.0 dBFS, got ${r14 && r14.peakDb}`)
+
+  const ampMinus20 = Math.pow(10, -20 / 20)
+  const ch20 = makeSineChannels({ sr: 44100, seconds: 2, amp: ampMinus20, nch: 2 })
+  const r20Async = await measureLufsFromChannelsAsync(ch20, 44100, 16000)
+  assert.ok(r20Async && Math.abs(r20Async.lufs - (-20.0)) <= 0.25, `async -20 dBFS expected ~-20.0 LUFS, got ${r20Async && r20Async.lufs}`)
+
+  // 单声道按 2.0 声道等效能量加权（双扬声器回放），同幅度与立体声一致
+  const mono14 = makeSineChannels({ sr: 48000, seconds: 2, amp: ampMinus14, nch: 1 })
+  const rMono = measureLufsFromChannels(mono14, 48000)
+  assert.ok(rMono && Math.abs(rMono.lufs - r14.lufs) <= 0.1, `mono (${rMono && rMono.lufs}) should match stereo (${r14.lufs})`)
+})
+
+test('ITU-R BS.1770-4：门控验证（大段静音不拉低响度）与多采样率一致性', () => {
+  const sr = 48000
+  const silent = new Float32Array(sr * 10)
+  const tone = makeSineChannels({ sr, seconds: 4, amp: Math.pow(10, -14 / 20), nch: 1 })[0]
+  const combined = new Float32Array(silent.length + tone.length)
+  combined.set(silent, 0)
+  combined.set(tone, silent.length)
+  const rGated = measureLufsFromChannels([combined, combined], sr)
+  assert.ok(rGated && Math.abs(rGated.lufs - (-14.0)) <= 0.3, `10s silence + 4s -14dBFS tone expected ~-14.0 LUFS, got ${rGated && rGated.lufs}`)
+
+  const amp = Math.pow(10, -14 / 20)
+  const lufs22 = measureLufsFromChannels(makeSineChannels({ sr: 22050, seconds: 2, amp, nch: 2 }), 22050).lufs
+  const lufs44 = measureLufsFromChannels(makeSineChannels({ sr: 44100, seconds: 2, amp, nch: 2 }), 44100).lufs
+  const lufs48 = measureLufsFromChannels(makeSineChannels({ sr: 48000, seconds: 2, amp, nch: 2 }), 48000).lufs
+  assert.ok(Math.abs(lufs22 - lufs48) < 0.25 && Math.abs(lufs44 - lufs48) < 0.2, `sample-rate drift: 22k=${lufs22}, 44k=${lufs44}, 48k=${lufs48}`)
+
+  // 纯静音必须返回 null
+  assert.equal(measureLufsFromChannels([new Float32Array(sr), new Float32Array(sr)], sr), null)
+})
+
+test('computeGainFromLoudness & replayGainToLufs：峰值防削波保护、预设与手动叠加', () => {
+  // 极响曲目 -3.1 LUFS / +1.0 dBFS -> -10.9 dB
+  const loudTrack = computeGainFromLoudness({ enabled: true, preset: 'standard', lufs: -3.1, peakDb: 1.0 })
+  assert.equal(loudTrack.autoDb, -10.9)
+  assert.equal(loudTrack.totalDb, -10.9)
+  assert.equal(loudTrack.measured, true)
+
+  // 偏轻高动态余量 -20.0 LUFS / -6.9 dBFS -> 完整 +6.0 dB（上限 -1 - (-6.9) + 2 = 7.9 > 6.0）
+  const quietHighHeadroom = computeGainFromLoudness({ enabled: true, preset: 'standard', lufs: -20.0, peakDb: -6.9 })
+  assert.equal(quietHighHeadroom.autoDb, 6.0)
+  assert.equal(quietHighHeadroom.totalDb, 6.0)
+
+  // 偏轻低动态余量 -18.0 LUFS / -0.5 dBFS -> 受峰值保护限制在 +2.0 dB（防止抽吸失真）
+  const quietLowHeadroom = computeGainFromLoudness({ enabled: true, preset: 'standard', lufs: -18.0, peakDb: -0.5 })
+  assert.equal(quietLowHeadroom.autoDb, 2.0)
+
+  // 预设 night (-2.5) / boost (+2.0) 与单曲微调、总开关关闭
+  assert.equal(computeGainFromLoudness({ enabled: true, preset: 'night', lufs: -14.0, peakDb: -1.0 }).totalDb, -2.5)
+  assert.equal(computeGainFromLoudness({ enabled: true, preset: 'boost', lufs: -20.0, peakDb: -10.0, userTrackGainDb: 1.0 }).totalDb, 9.0)
+  assert.equal(computeGainFromLoudness({ enabled: false, preset: 'standard', lufs: -5.0, peakDb: 0.0, userTrackGainDb: 2.5 }).totalDb, 2.5)
+
+  // ReplayGain (-18 LUFS 基准) -> 真实 LUFS
+  assert.equal(replayGainToLufs(-6.0), -12.0)
+  assert.equal(computeGainFromLoudness({ enabled: true, preset: 'standard', lufs: replayGainToLufs(-6.0) }).autoDb, -2.0)
 })
 

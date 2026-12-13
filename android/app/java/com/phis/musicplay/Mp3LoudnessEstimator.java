@@ -1,123 +1,789 @@
 package com.phis.musicplay;
 
+import android.content.Context;
+import android.media.AudioFormat;
+import android.media.MediaCodec;
+import android.media.MediaExtractor;
+import android.media.MediaFormat;
+import android.os.Build;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
 import java.io.File;
-import java.io.RandomAccessFile;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.HashMap;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * MP3 快速响度测算器（按 25%/50%/75% 采样 global_gain 估算与目标响度的差值 dB）。
- * 从 Bridge.java 独立拆出，专注音频帧解析与缓存。
+ * 全格式音频真实响度测算器（MediaExtractor + MediaCodec PCM 解码 + ITU-R BS.1770-4 K-weighted Gated LUFS）。
+ *
+ * 保持类名 Mp3LoudnessEstimator 不变以兼容既有架构守门测试；实际支持 MP3/FLAC/M4A/AAC/OGG/Opus/WAV。
+ * 所有耗时解码都在后台单工作线程执行（按需播控队列严格优先于批量扫盘队列），绝不阻塞 WebView UI 线程。
  */
 final class Mp3LoudnessEstimator {
 
-    private static final int[] BR_V1_L3 = {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0};
-    private static final int[] BR_V2_L3 = {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0};
-    private static final int[] SR_V1 = {44100, 48000, 32000, 0};
-    private static final int[] SR_V2 = {22050, 24000, 16000, 0};
-    private static final int[] SR_V25 = {11025, 12000, 8000, 0};
+    private static final String TAG = "MusicPlay";
+    private static final String CACHE_FILE = "loudness-cache-v1.json";
 
+    private static final double DEFAULT_TARGET_LUFS = -14.0;
+    private static final double MIN_AUTO_GAIN_DB = -14.0;
+    private static final double MAX_AUTO_GAIN_DB = 9.0;
+    private static final double LIMITER_CEILING_DB = -1.0;
+    private static final double MAX_LIMITER_DRIVE_DB = 2.0;
+    private static final double ABS_GATE_POWER = Math.pow(10.0, (-70.0 + 0.691) / 10.0);
+
+    private static final double[] SAMPLE_RATIOS = {0.12, 0.30, 0.50, 0.70, 0.86};
+    private static final long LONG_TRACK_THRESHOLD_US = 90_000_000L;
+    private static final long WINDOW_DECODE_US = 12_000_000L;
+    private static final long SHORT_MAX_DECODE_US = 120_000_000L;
+    private static final long FALLBACK_MAX_DECODE_US = 75_000_000L;
+    private static final long SEEK_WARMUP_SKIP_US = 150_000L;
+
+    static final class Result {
+        final float lufs;
+        final float peakDb;
+        final float gainDb;
+
+        Result(float lufs, float peakDb, float gainDb) {
+            this.lufs = lufs;
+            this.peakDb = peakDb;
+            this.gainDb = gainDb;
+        }
+    }
+
+    private final Context ctx;
     private final BridgeStorage storage;
-    private final HashMap<String, Float> gainCache = new HashMap<>();
+    private final BridgeNet.JsEval jsEval;
 
-    Mp3LoudnessEstimator(BridgeStorage storage) {
+    private final Object cacheLock = new Object();
+    private JSONObject diskCache = null;
+    private boolean cacheDirty = false;
+    private int unsavedAdds = 0;
+
+    private final Object queueLock = new Object();
+    private final Deque<String> prioQueue = new ArrayDeque<>();
+    private final Set<String> pendingPrio = new HashSet<>();
+    private final Deque<String> batchQueue = new ArrayDeque<>();
+    private final AtomicBoolean batchRunning = new AtomicBoolean(false);
+    private final AtomicBoolean batchStop = new AtomicBoolean(false);
+    private volatile boolean workerShutdown = false;
+    private int batchTotal = 0;
+    private int batchDone = 0;
+    private int batchOk = 0;
+    private int batchFail = 0;
+    private Thread workerThread = null;
+
+    Mp3LoudnessEstimator(Context ctx, BridgeStorage storage, BridgeNet.JsEval jsEval) {
+        this.ctx = ctx.getApplicationContext();
         this.storage = storage;
+        this.jsEval = jsEval;
+        startWorker();
     }
 
-    private static int readBits(byte[] buf, int baseByte, int bitOffset, int nBits) {
-        int val = 0;
-        for (int i = 0; i < nBits; i++) {
-            int totalBit = bitOffset + i;
-            int byteIdx = baseByte + (totalBit >> 3);
-            if (byteIdx >= buf.length) return 0;
-            int bitInByte = 7 - (totalBit & 7);
-            val = (val << 1) | (((buf[byteIdx] & 0xFF) >> bitInByte) & 1);
+    private void startWorker() {
+        synchronized (queueLock) {
+            if (workerThread != null || workerShutdown) return;
+            workerThread = new Thread(this::workerLoop, "mp-loudness");
+            workerThread.setDaemon(true);
+            workerThread.start();
         }
-        return val;
     }
 
-    float estimateGainDb(String path) {
-        if (path == null || path.isEmpty()) return 0f;
-        synchronized (gainCache) {
-            if (gainCache.containsKey(path)) return gainCache.get(path);
-        }
-        if (!path.toLowerCase().endsWith(".mp3")) return 0f;
-        float result = 0f;
-        RandomAccessFile raf = null;
-        try {
-            File f = new File(path);
-            if (!storage.isInsideAllowedRoot(f) || !f.isFile() || f.length() < 16384) return 0f;
-            long size = f.length();
-            raf = new RandomAccessFile(f, "r");
-            int chunk = 24576;
-            byte[] buf = new byte[chunk];
-            long[] offsets = {(long) (size * 0.25), (long) (size * 0.50), (long) (size * 0.75)};
-            ArrayList<Integer> gains = new ArrayList<>(256);
-            for (long off : offsets) {
-                if (off + 1024 >= size) continue;
-                raf.seek(off);
-                int nRead = raf.read(buf, 0, (int) Math.min(chunk, size - off));
-                if (nRead < 256) continue;
-                int i = 0;
-                int end = nRead - 40;
-                while (i < end) {
-                    if ((buf[i] & 0xFF) != 0xFF || (buf[i + 1] & 0xE0) != 0xE0) { i++; continue; }
-                    int b1 = buf[i + 1] & 0xFF;
-                    int b2 = buf[i + 2] & 0xFF;
-                    int b3 = buf[i + 3] & 0xFF;
-                    int ver = (b1 >> 3) & 0x03;
-                    int lay = (b1 >> 1) & 0x03;
-                    int prot = b1 & 0x01;
-                    if (ver == 1 || lay != 1) { i++; continue; }
-                    int brIdx = (b2 >> 4) & 0x0F;
-                    int srIdx = (b2 >> 2) & 0x03;
-                    int pad = (b2 >> 1) & 0x01;
-                    if (brIdx == 0 || brIdx == 15 || srIdx == 3) { i++; continue; }
-                    boolean isV1 = (ver == 3);
-                    int br = (isV1 ? BR_V1_L3[brIdx] : BR_V2_L3[brIdx]) * 1000;
-                    int sr = ver == 3 ? SR_V1[srIdx] : (ver == 2 ? SR_V2[srIdx] : SR_V25[srIdx]);
-                    if (br == 0 || sr == 0) { i++; continue; }
-                    int frameLen = (isV1 ? (144 * br) / sr : (72 * br) / sr) + pad;
-                    if (frameLen < 24 || frameLen > 2880 || i + frameLen + 2 >= nRead) { i++; continue; }
-                    if ((buf[i + frameLen] & 0xFF) != 0xFF || (buf[i + frameLen + 1] & 0xFE) != (b1 & 0xFE)) {
-                        i++;
-                        continue;
+    private void workerLoop() {
+        while (!workerShutdown) {
+            String prioPath = null;
+            String batchPath = null;
+            synchronized (queueLock) {
+                while (!workerShutdown && prioQueue.isEmpty() && batchQueue.isEmpty()) {
+                    try {
+                        queueLock.wait();
+                    } catch (InterruptedException ignored) {
+                        if (workerShutdown) return;
                     }
-                    int sideStart = i + 4 + (prot == 0 ? 2 : 0);
-                    int nch = ((b3 >> 6) == 3) ? 1 : 2;
-                    int sideLen = isV1 ? (nch == 1 ? 17 : 32) : (nch == 1 ? 9 : 17);
-                    if (sideStart + sideLen + 4 > nRead) break;
-                    if (isV1) {
-                        int bitPos = nch == 1 ? 18 : 20;
-                        for (int gr = 0; gr < 2; gr++) {
-                            for (int ch = 0; ch < nch; ch++) {
-                                int p23 = readBits(buf, sideStart, bitPos, 12);
-                                int gg = readBits(buf, sideStart, bitPos + 21, 8);
-                                if (p23 > 32 && gg >= 115 && gg <= 250) gains.add(gg);
-                                bitPos += 59;
-                            }
-                        }
-                    }
-                    i += frameLen;
+                }
+                if (workerShutdown) return;
+                if (!prioQueue.isEmpty()) {
+                    prioPath = prioQueue.pollFirst();
+                } else if (!batchQueue.isEmpty()) {
+                    batchPath = batchQueue.pollFirst();
                 }
             }
-            if (gains.size() >= 8) {
-                Collections.sort(gains);
-                int p80 = gains.get(Math.min(gains.size() - 1, (int) (gains.size() * 0.80)));
-                double rawDiff = (171.0 - p80) * 1.50515 * 0.65;
-                rawDiff = Math.max(-8.5, Math.min(8.5, rawDiff));
-                result = Math.round(rawDiff * 10f) / 10f;
+
+            if (prioPath != null) {
+                try {
+                    Result r = getOrMeasureBlocking(prioPath);
+                    if (r != null && jsEval != null && !workerShutdown) {
+                        jsEval.eval("window.onLoudnessReady&&window.onLoudnessReady("
+                                + JSONObject.quote(prioPath) + ","
+                                + r.lufs + "," + r.peakDb + "," + r.gainDb + ")");
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "按需 LUFS 测算失败: " + prioPath, t);
+                } finally {
+                    synchronized (queueLock) {
+                        pendingPrio.remove(prioPath);
+                    }
+                }
+                saveCacheIfDirty(false);
+                continue;
             }
-        } catch (Exception ignored) {
+
+            if (batchPath != null) {
+                if (batchStop.get()) {
+                    finishBatchLocked();
+                    continue;
+                }
+                boolean ok = false;
+                try {
+                    Result r = getOrMeasureBlocking(batchPath);
+                    ok = (r != null);
+                    if (ok && jsEval != null && !workerShutdown) {
+                        jsEval.eval("window.onLoudnessReady&&window.onLoudnessReady("
+                                + JSONObject.quote(batchPath) + ","
+                                + r.lufs + "," + r.peakDb + "," + r.gainDb + ")");
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "批量 LUFS 测算失败: " + batchPath, t);
+                }
+                boolean isEnd = false;
+                int d, tot, k, fl;
+                synchronized (queueLock) {
+                    batchDone++;
+                    if (ok) batchOk++;
+                    else batchFail++;
+                    d = batchDone;
+                    tot = batchTotal;
+                    k = batchOk;
+                    fl = batchFail;
+                    if (batchStop.get() || batchQueue.isEmpty()) {
+                        batchQueue.clear();
+                        batchRunning.set(false);
+                        isEnd = true;
+                    }
+                }
+                if (jsEval != null && !workerShutdown) {
+                    jsEval.eval("window.onLoudnessScanProgress&&window.onLoudnessScanProgress("
+                            + d + "," + tot + "," + k + "," + fl + ")");
+                }
+                if (isEnd) {
+                    saveCacheIfDirty(true);
+                    if (jsEval != null && !workerShutdown) {
+                        jsEval.eval("window.onLoudnessScanDone&&window.onLoudnessScanDone("
+                                + d + "," + tot + "," + k + "," + fl + ")");
+                    }
+                } else if (unsavedAdds >= 5) {
+                    saveCacheIfDirty(false);
+                }
+            }
+        }
+    }
+
+    private void finishBatchLocked() {
+        int d, tot, k, fl;
+        synchronized (queueLock) {
+            batchQueue.clear();
+            batchRunning.set(false);
+            d = batchDone;
+            tot = batchTotal;
+            k = batchOk;
+            fl = batchFail;
+        }
+        saveCacheIfDirty(true);
+        if (jsEval != null && !workerShutdown) {
+            jsEval.eval("window.onLoudnessScanDone&&window.onLoudnessScanDone("
+                    + d + "," + tot + "," + k + "," + fl + ")");
+        }
+    }
+
+    // ---------------- 公开给 Bridge 的接口 ----------------
+
+    /** 兼容旧同步签名：绝不阻塞 UI 线程，命中缓存立即返回，未命中入队异步测算并返回 0f */
+    float estimateGainDb(String path) {
+        Result r = lookupCached(path);
+        if (r != null) return r.gainDb;
+        analyzeAsync(path);
+        return 0f;
+    }
+
+    String loudnessInfoJson(String path) {
+        try {
+            Result r = lookupCached(path);
+            JSONObject o = new JSONObject();
+            if (r != null) {
+                o.put("measured", true);
+                o.put("lufs", r.lufs);
+                o.put("peakDb", r.peakDb);
+                o.put("gainDb", r.gainDb);
+            } else {
+                o.put("measured", false);
+            }
+            return o.toString();
+        } catch (Throwable t) {
+            return "{\"measured\":false}";
+        }
+    }
+
+    void analyzeAsync(String path) {
+        if (path == null || path.isEmpty() || workerShutdown) return;
+        Result cached = lookupCached(path);
+        if (cached != null) {
+            if (jsEval != null) {
+                jsEval.eval("window.onLoudnessReady&&window.onLoudnessReady("
+                        + JSONObject.quote(path) + ","
+                        + cached.lufs + "," + cached.peakDb + "," + cached.gainDb + ")");
+            }
+            return;
+        }
+        synchronized (queueLock) {
+            if (!pendingPrio.add(path)) return;
+            prioQueue.addLast(path);
+            queueLock.notifyAll();
+        }
+    }
+
+    void startBatchScan(String pathsJson) {
+        if (workerShutdown || pathsJson == null || pathsJson.isEmpty()) return;
+        if (!batchRunning.compareAndSet(false, true)) return;
+        final String rawJson = pathsJson;
+        Thread prep = new Thread(() -> {
+            try {
+                JSONArray arr = new JSONArray(rawJson);
+                List<String> todo = new ArrayList<>();
+                for (int i = 0; i < arr.length(); i++) {
+                    String p = arr.optString(i, "");
+                    if (!p.isEmpty() && lookupCached(p) == null) todo.add(p);
+                }
+                if (todo.isEmpty()) {
+                    batchRunning.set(false);
+                    if (jsEval != null && !workerShutdown) {
+                        jsEval.eval("window.onLoudnessScanDone&&window.onLoudnessScanDone(0,0,0,0)");
+                    }
+                    return;
+                }
+                synchronized (queueLock) {
+                    batchQueue.clear();
+                    batchQueue.addAll(todo);
+                    batchTotal = todo.size();
+                    batchDone = 0;
+                    batchOk = 0;
+                    batchFail = 0;
+                    batchStop.set(false);
+                    queueLock.notifyAll();
+                }
+            } catch (Throwable t) {
+                batchRunning.set(false);
+                Log.w(TAG, "startBatchScan 参数解析失败", t);
+            }
+        }, "mp-loudness-prep");
+        prep.setDaemon(true);
+        prep.start();
+    }
+
+    void stopBatchScan() {
+        batchStop.set(true);
+        synchronized (queueLock) {
+            queueLock.notifyAll();
+        }
+    }
+
+    void clearCache() {
+        synchronized (cacheLock) {
+            diskCache = new JSONObject();
+            cacheDirty = false;
+            unsavedAdds = 0;
+            try {
+                File f = new File(ctx.getFilesDir(), CACHE_FILE);
+                if (f.exists()) f.delete();
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    String statsJson() {
+        int count = 0;
+        synchronized (cacheLock) {
+            ensureCacheLoaded();
+            count = diskCache != null ? diskCache.length() : 0;
+        }
+        try {
+            return new JSONObject()
+                    .put("cached", count)
+                    .put("scanning", batchRunning.get())
+                    .toString();
+        } catch (Throwable t) {
+            return "{\"cached\":" + count + ",\"scanning\":false}";
+        }
+    }
+
+    void shutdown() {
+        workerShutdown = true;
+        batchStop.set(true);
+        synchronized (queueLock) {
+            queueLock.notifyAll();
+        }
+        saveCacheIfDirty(true);
+    }
+
+    // ---------------- 磁盘缓存 ----------------
+
+    private void ensureCacheLoaded() {
+        if (diskCache != null) return;
+        diskCache = new JSONObject();
+        File f = new File(ctx.getFilesDir(), CACHE_FILE);
+        if (!f.exists()) return;
+        BufferedReader r = null;
+        try {
+            r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+            diskCache = new JSONObject(sb.toString());
+        } catch (Throwable ignored) {
+            diskCache = new JSONObject();
         } finally {
-            if (raf != null) {
-                try { raf.close(); } catch (Exception ignored) { }
+            if (r != null) try { r.close(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private static String cacheKey(File f) {
+        return f.getAbsolutePath() + "|" + f.length() + "|" + f.lastModified();
+    }
+
+    private Result lookupCached(String path) {
+        if (path == null || path.isEmpty()) return null;
+        File f = new File(path);
+        if (!storage.isInsideAllowedRoot(f) || !f.isFile()) return null;
+        String key = cacheKey(f);
+        synchronized (cacheLock) {
+            ensureCacheLoaded();
+            JSONObject o = diskCache.optJSONObject(key);
+            if (o == null || !o.has("lufs") || !o.has("gainDb")) return null;
+            double lufs = o.optDouble("lufs", Double.NaN);
+            double peakDb = o.optDouble("peakDb", Double.NaN);
+            double gainDb = o.optDouble("gainDb", Double.NaN);
+            if (Double.isNaN(lufs) || Double.isNaN(gainDb)) return null;
+            return new Result((float) lufs, Double.isNaN(peakDb) ? -1.0f : (float) peakDb, (float) gainDb);
+        }
+    }
+
+    private void putCache(File f, Result res) {
+        if (f == null || res == null) return;
+        String key = cacheKey(f);
+        synchronized (cacheLock) {
+            ensureCacheLoaded();
+            try {
+                JSONObject o = new JSONObject();
+                o.put("lufs", res.lufs);
+                o.put("peakDb", res.peakDb);
+                o.put("gainDb", res.gainDb);
+                diskCache.put(key, o);
+                cacheDirty = true;
+                unsavedAdds++;
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    private void saveCacheIfDirty(boolean force) {
+        String payload;
+        synchronized (cacheLock) {
+            if (!cacheDirty || diskCache == null) return;
+            if (!force && unsavedAdds < 1) return;
+            payload = diskCache.toString();
+            cacheDirty = false;
+            unsavedAdds = 0;
+        }
+        File target = new File(ctx.getFilesDir(), CACHE_FILE);
+        File tmp = new File(target.getParentFile(), CACHE_FILE + ".tmp");
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(tmp);
+            fos.write(payload.getBytes("UTF-8"));
+            fos.flush();
+            fos.close();
+            fos = null;
+            if (!tmp.renameTo(target)) {
+                throw new java.io.IOException("rename 失败");
+            }
+        } catch (Throwable ignored) {
+            synchronized (cacheLock) {
+                cacheDirty = true;
+            }
+            if (fos != null) try { fos.close(); } catch (Throwable ignored2) { }
+            try { if (tmp.exists()) tmp.delete(); } catch (Throwable ignored2) { }
+        }
+    }
+
+    private Result getOrMeasureBlocking(String path) {
+        Result hit = lookupCached(path);
+        if (hit != null) return hit;
+        File f = new File(path);
+        if (!storage.isInsideAllowedRoot(f) || !f.isFile() || f.length() < 512) return null;
+        Result measured = measureFile(f);
+        if (measured != null) putCache(f, measured);
+        return measured;
+    }
+
+    // ---------------- ITU-R BS.1770-4 解码与测算 ----------------
+
+    private static float round1(double v) {
+        return Math.round(v * 10.0) / 10.0f;
+    }
+
+    private static double clamp(double v, double lo, double hi) {
+        return v < lo ? lo : Math.min(v, hi);
+    }
+
+    private static float computeStandardGainDb(double lufs, double peakDb) {
+        double raw = clamp(DEFAULT_TARGET_LUFS - lufs, MIN_AUTO_GAIN_DB, MAX_AUTO_GAIN_DB);
+        if (raw > 0.0) {
+            double maxSafe = Math.max(0.0, LIMITER_CEILING_DB - peakDb) + MAX_LIMITER_DRIVE_DB;
+            raw = Math.min(raw, maxSafe);
+        }
+        return round1(raw);
+    }
+
+    private static final class LufsAccumulator {
+        int fs;
+        int nch;
+        int hop;
+        double s1b0, s1b1, s1b2, s1a1, s1a2;
+        double s2b0, s2b1, s2b2, s2a1, s2a2;
+        double[] weights;
+        double[] z1a, z1b, z2a, z2b;
+
+        final List<List<Double>> windows = new ArrayList<>();
+        List<Double> curSubs = null;
+        double blockSum = 0.0;
+        int blockCount = 0;
+        double totalWeightedEnergy = 0.0;
+        long totalFrames = 0;
+        double maxAbs = 0.0;
+
+        LufsAccumulator(int sampleRate, int channelCount) {
+            configure(sampleRate, channelCount);
+        }
+
+        void configure(int sampleRate, int channelCount) {
+            int newFs = sampleRate >= 8000 ? sampleRate : 48000;
+            int newCh = Math.max(1, channelCount);
+            if (newFs == fs && newCh == nch && z1a != null) return;
+            fs = newFs;
+            nch = newCh;
+            hop = Math.max(1, (int) Math.round(fs * 0.1));
+
+            double k1 = Math.tan(Math.PI * 1681.974450955533 / fs);
+            double vh = Math.pow(10.0, 3.999843853973347 / 20.0);
+            double vb = Math.pow(vh, 0.4996667741545416);
+            double q1 = 0.7071752369554196;
+            double a01 = 1.0 + k1 / q1 + k1 * k1;
+            s1b0 = (vh + (vb * k1) / q1 + k1 * k1) / a01;
+            s1b1 = (2.0 * (k1 * k1 - vh)) / a01;
+            s1b2 = (vh - (vb * k1) / q1 + k1 * k1) / a01;
+            s1a1 = (2.0 * (k1 * k1 - 1.0)) / a01;
+            s1a2 = (1.0 - k1 / q1 + k1 * k1) / a01;
+
+            double k2 = Math.tan(Math.PI * 38.13547087602444 / fs);
+            double q2 = 0.5003270373238773;
+            double a02 = 1.0 + k2 / q2 + k2 * k2;
+            s2b0 = 1.0 / a02;
+            s2b1 = -2.0 / a02;
+            s2b2 = 1.0 / a02;
+            s2a1 = (2.0 * (k2 * k2 - 1.0)) / a02;
+            s2a2 = (1.0 - k2 / q2 + k2 * k2) / a02;
+
+            weights = new double[nch];
+            if (nch == 1) {
+                weights[0] = 2.0;
+            } else if (nch == 2) {
+                weights[0] = 1.0;
+                weights[1] = 1.0;
+            } else {
+                for (int c = 0; c < nch; c++) {
+                    if (c <= 2) weights[c] = 1.0;
+                    else if (c == 3 && nch >= 6) weights[c] = 0.0;
+                    else weights[c] = 1.41;
+                }
+            }
+            z1a = new double[nch];
+            z1b = new double[nch];
+            z2a = new double[nch];
+            z2b = new double[nch];
+            startWindow();
+        }
+
+        void startWindow() {
+            curSubs = new ArrayList<>(128);
+            windows.add(curSubs);
+            blockSum = 0.0;
+            blockCount = 0;
+            if (z1a != null) {
+                for (int c = 0; c < nch; c++) {
+                    z1a[c] = 0.0;
+                    z1b[c] = 0.0;
+                    z2a[c] = 0.0;
+                    z2b[c] = 0.0;
+                }
             }
         }
-        synchronized (gainCache) {
-            gainCache.put(path, result);
+
+        void feedPcm(ByteBuffer buf, int sizeBytes, boolean isFloat) {
+            if (buf == null || sizeBytes <= 0 || nch <= 0) return;
+            buf.order(ByteOrder.LITTLE_ENDIAN);
+            int bytesPerSample = isFloat ? 4 : 2;
+            int frameBytes = bytesPerSample * nch;
+            int frames = sizeBytes / frameBytes;
+            if (frames <= 0) return;
+
+            if (curSubs == null) startWindow();
+
+            for (int f = 0; f < frames; f++) {
+                double framePower = 0.0;
+                for (int c = 0; c < nch; c++) {
+                    double x = isFloat ? buf.getFloat() : (buf.getShort() / 32768.0);
+                    double ax = x < 0.0 ? -x : x;
+                    if (ax > maxAbs) maxAbs = ax;
+                    double w = weights[c];
+                    if (w == 0.0) continue;
+
+                    double y1 = s1b0 * x + z1a[c];
+                    z1a[c] = s1b1 * x - s1a1 * y1 + z1b[c];
+                    z1b[c] = s1b2 * x - s1a2 * y1;
+
+                    double y2 = s2b0 * y1 + z2a[c];
+                    z2a[c] = s2b1 * y1 - s2a1 * y2 + z2b[c];
+                    z2b[c] = s2b2 * y1 - s2a2 * y2;
+
+                    framePower += w * y2 * y2;
+                }
+                blockSum += framePower;
+                blockCount++;
+                totalWeightedEnergy += framePower;
+                totalFrames++;
+                if (blockCount == hop) {
+                    curSubs.add(blockSum / hop);
+                    blockSum = 0.0;
+                    blockCount = 0;
+                }
+            }
         }
-        return result;
+
+        Result finalizeResult() {
+            if (totalFrames <= 0) return null;
+            double peakDb = maxAbs > 1e-6 ? 20.0 * Math.log10(maxAbs) : -120.0;
+
+            List<Double> gatedBlocks = new ArrayList<>();
+            double absSum = 0.0;
+            for (List<Double> subs : windows) {
+                if (subs == null || subs.size() < 4) continue;
+                for (int j = 0; j <= subs.size() - 4; j++) {
+                    double z = 0.25 * (subs.get(j) + subs.get(j + 1) + subs.get(j + 2) + subs.get(j + 3));
+                    if (z > ABS_GATE_POWER) {
+                        gatedBlocks.add(z);
+                        absSum += z;
+                    }
+                }
+            }
+
+            double meanPower;
+            if (!gatedBlocks.isEmpty()) {
+                double zAbs = absSum / gatedBlocks.size();
+                double relThreshold = Math.pow(10.0, ((-0.691 + 10.0 * Math.log10(zAbs)) - 10.0 + 0.691) / 10.0);
+                double relSum = 0.0;
+                int relCnt = 0;
+                for (double z : gatedBlocks) {
+                    if (z > relThreshold) {
+                        relSum += z;
+                        relCnt++;
+                    }
+                }
+                if (relCnt == 0) return null;
+                meanPower = relSum / relCnt;
+            } else {
+                double fallbackPower = totalWeightedEnergy / totalFrames;
+                if (!(fallbackPower > ABS_GATE_POWER)) return null;
+                meanPower = fallbackPower;
+            }
+
+            if (!(meanPower > 0.0) || Double.isNaN(meanPower) || Double.isInfinite(meanPower)) return null;
+            double lufs = -0.691 + 10.0 * Math.log10(meanPower);
+            if (Double.isNaN(lufs) || Double.isInfinite(lufs)) return null;
+
+            float rLufs = round1(lufs);
+            float rPeak = round1(peakDb);
+            float gain = computeStandardGainDb(rLufs, rPeak);
+            return new Result(rLufs, rPeak, gain);
+        }
+    }
+
+    private Result measureFile(File f) {
+        MediaExtractor ex = null;
+        MediaCodec codec = null;
+        try {
+            ex = new MediaExtractor();
+            ex.setDataSource(f.getAbsolutePath());
+            int audioIdx = -1;
+            MediaFormat fmt = null;
+            String mime = null;
+            int nTracks = ex.getTrackCount();
+            for (int i = 0; i < nTracks; i++) {
+                MediaFormat tf = ex.getTrackFormat(i);
+                String m = tf.getString(MediaFormat.KEY_MIME);
+                if (m != null && m.startsWith("audio/")) {
+                    audioIdx = i;
+                    fmt = tf;
+                    mime = m;
+                    break;
+                }
+            }
+            if (audioIdx < 0 || fmt == null || mime == null) return null;
+            ex.selectTrack(audioIdx);
+
+            int sr = fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE) ? fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 44100;
+            int ch = fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) ? fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
+            long durUs = fmt.containsKey(MediaFormat.KEY_DURATION) ? fmt.getLong(MediaFormat.KEY_DURATION) : -1L;
+
+            codec = MediaCodec.createDecoderByType(mime);
+            codec.configure(fmt, null, null, 0);
+            codec.start();
+
+            LufsAccumulator acc = new LufsAccumulator(sr, ch);
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            boolean[] isFloatHolder = new boolean[]{false};
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                try {
+                    isFloatHolder[0] = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT;
+                } catch (Throwable ignored) { }
+            }
+
+            if (durUs > LONG_TRACK_THRESHOLD_US) {
+                long deadline = System.currentTimeMillis() + 4500L;
+                long firstTarget = Math.round(durUs * SAMPLE_RATIOS[0]);
+                boolean seekOk = decodeWindow(ex, codec, info, acc, isFloatHolder, firstTarget, WINDOW_DECODE_US, SEEK_WARMUP_SKIP_US, deadline);
+                if (!seekOk || acc.totalFrames == 0) {
+                    ex.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                    codec.flush();
+                    acc.startWindow();
+                    decodeWindow(ex, codec, info, acc, isFloatHolder, 0L, FALLBACK_MAX_DECODE_US, 0L, deadline);
+                } else {
+                    for (int w = 1; w < SAMPLE_RATIOS.length; w++) {
+                        if (System.currentTimeMillis() > deadline) break;
+                        acc.startWindow();
+                        long target = Math.round(durUs * SAMPLE_RATIOS[w]);
+                        decodeWindow(ex, codec, info, acc, isFloatHolder, target, WINDOW_DECODE_US, SEEK_WARMUP_SKIP_US, deadline);
+                    }
+                }
+            } else {
+                long deadline = System.currentTimeMillis() + 4000L;
+                decodeWindow(ex, codec, info, acc, isFloatHolder, 0L, SHORT_MAX_DECODE_US, 0L, deadline);
+            }
+
+            return acc.finalizeResult();
+        } catch (Throwable t) {
+            Log.w(TAG, "MediaCodec LUFS 解码失败: " + f.getName(), t);
+            return null;
+        } finally {
+            if (codec != null) {
+                try { codec.stop(); } catch (Throwable ignored) { }
+                try { codec.release(); } catch (Throwable ignored) { }
+            }
+            if (ex != null) {
+                try { ex.release(); } catch (Throwable ignored) { }
+            }
+        }
+    }
+
+    private static boolean decodeWindow(
+            MediaExtractor ex,
+            MediaCodec codec,
+            MediaCodec.BufferInfo info,
+            LufsAccumulator acc,
+            boolean[] isFloatHolder,
+            long startUs,
+            long maxDecodeUs,
+            long skipInitialUs,
+            long deadlineMs
+    ) {
+        if (startUs > 0) {
+            ex.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+            codec.flush();
+            if (ex.getSampleTime() < 0) return false;
+        }
+        boolean inputEos = false;
+        boolean outputEos = false;
+        long skippedUs = 0L;
+        long decodedUs = 0L;
+        int idleTries = 0;
+
+        while (!outputEos && System.currentTimeMillis() <= deadlineMs) {
+            if (!inputEos) {
+                int inIdx = codec.dequeueInputBuffer(5000L);
+                if (inIdx >= 0) {
+                    ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                    if (inBuf != null) {
+                        int sampleSize = ex.readSampleData(inBuf, 0);
+                        if (sampleSize < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputEos = true;
+                        } else {
+                            long pts = ex.getSampleTime();
+                            codec.queueInputBuffer(inIdx, 0, sampleSize, Math.max(0L, pts), 0);
+                            ex.advance();
+                        }
+                    }
+                }
+            }
+
+            int outIdx = codec.dequeueOutputBuffer(info, 5000L);
+            if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (inputEos && ++idleTries > 40) break;
+            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                idleTries = 0;
+                MediaFormat outFmt = codec.getOutputFormat();
+                int newSr = outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE) ? outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : acc.fs;
+                int newCh = outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) ? outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : acc.nch;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                    try {
+                        isFloatHolder[0] = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT;
+                    } catch (Throwable ignored) { }
+                }
+                acc.configure(newSr, newCh);
+            } else if (outIdx >= 0) {
+                idleTries = 0;
+                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    outputEos = true;
+                }
+                if (info.size > 0) {
+                    int bytesPerFrame = (isFloatHolder[0] ? 4 : 2) * acc.nch;
+                    long framesHere = bytesPerFrame > 0 ? info.size / bytesPerFrame : 0L;
+                    long frameDurUs = (framesHere > 0 && acc.fs > 0) ? (framesHere * 1_000_000L) / acc.fs : 0L;
+                    if (skippedUs < skipInitialUs) {
+                        skippedUs += frameDurUs;
+                    } else {
+                        ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
+                        if (outBuf != null) {
+                            outBuf.position(info.offset);
+                            outBuf.limit(info.offset + info.size);
+                            ByteBuffer dup = outBuf.slice();
+                            acc.feedPcm(dup, info.size, isFloatHolder[0]);
+                            decodedUs += frameDurUs;
+                        }
+                    }
+                }
+                codec.releaseOutputBuffer(outIdx, false);
+                if (decodedUs >= maxDecodeUs) break;
+            }
+        }
+        return true;
     }
 }

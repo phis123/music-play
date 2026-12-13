@@ -37,8 +37,14 @@ const CHANNELS = [
     handler: (_event, filePath) => library.handleCoverGet(filePath) },
   { channel: 'dialog:pickFolder', kind: 'handle', allowFloat: false, onDeny: 'reject',
     handler: () => library.handlePickFolder() },
-  { channel: 'audio:gain', kind: 'handle', allowFloat: false, onDeny: 0,
+  { channel: 'audio:gain', kind: 'handle', allowFloat: false, onDeny: null,
     handler: (_event, filePath) => library.handleAudioGain(filePath) },
+  { channel: 'audio:readBytes', kind: 'handle', allowFloat: false, onDeny: 'reject',
+    handler: (_event, filePath) => library.handleReadAudioBytes(filePath) },
+  { channel: 'audio:saveLoudness', kind: 'handle', allowFloat: false, onDeny: 'return',
+    handler: (_event, payload) => library.handleSaveLoudness(payload) },
+  { channel: 'audio:clearLoudnessCache', kind: 'handle', allowFloat: false, onDeny: 'reject',
+    handler: () => library.handleClearLoudnessCache() },
 
   // ---------- 内置网易云 API ----------
   { channel: 'net:songs', kind: 'handle', allowFloat: false, onDeny: 'reject',

@@ -2,6 +2,8 @@ package com.phis.musicplay;
 
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
+import android.media.audiofx.DynamicsProcessing;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -42,8 +44,13 @@ public class PlayerEngine {
     private volatile String lastUrl = "";
 
     private android.media.audiofx.LoudnessEnhancer enhancer;
+    private Object dynamics;
+    private boolean dynamicsUnavailable = false;
     private volatile float gainDb = 0f;
     private volatile float duckFactor = 1f;
+    private float appliedLinear = 1f;
+    private float rampTargetLinear = 1f;
+    private int rampStepsLeft = 0;
 
     public PlayerEngine() {
         thread = new HandlerThread("mp-player");
@@ -92,6 +99,30 @@ public class PlayerEngine {
         }
     };
 
+    private final Runnable gainRampTick = new Runnable() {
+        @Override public void run() {
+            if (mp == null || rampStepsLeft <= 0) return;
+            try {
+                if (rampStepsLeft == 1) {
+                    appliedLinear = rampTargetLinear;
+                    rampStepsLeft = 0;
+                } else {
+                    appliedLinear += (rampTargetLinear - appliedLinear) / rampStepsLeft;
+                    rampStepsLeft--;
+                    h.postDelayed(this, 15);
+                }
+                mp.setVolume(appliedLinear, appliedLinear);
+            } catch (Throwable ignored) {
+                rampStepsLeft = 0;
+            }
+        }
+    };
+
+    private void cancelGainRamp() {
+        h.removeCallbacks(gainRampTick);
+        rampStepsLeft = 0;
+    }
+
     private void startPositionTick() {
         h.removeCallbacks(positionTick);
         h.postDelayed(positionTick, 200);
@@ -121,6 +152,7 @@ public class PlayerEngine {
         lastUrl = url;
         return post(() -> {
             try {
+                cancelGainRamp();
                 stopPositionTick();
                 playing = false;
                 if (mp == null) initOnThread();
@@ -222,50 +254,92 @@ public class PlayerEngine {
         });
     }
 
-    /** 音量平衡：<=0 用系统音量衰减，>0 用 LoudnessEnhancer 硬件放大 */
+    /** 音量平衡：<=0 用系统纯音量衰减（0 DSP 染色）；>0 优先 DynamicsProcessing + 透明限幅器，低版本回退 LoudnessEnhancer */
     public boolean setGain(final float db) {
         gainDb = db;
-        return post(this::applyGainInternal);
+        return post(() -> applyGainInternal(true));
     }
 
-    private void applyGainInternal() {
+    private void disableEffectsInternal() {
+        if (enhancer != null) {
+            try { enhancer.setTargetGain(0); enhancer.setEnabled(false); } catch (Throwable ignored) { }
+        }
+        if (dynamics != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            DynamicsHelper.disable(dynamics);
+        }
+    }
+
+    private void applyGainInternal(boolean allowRamp) {
         try {
             if (mp == null) return;
+            cancelGainRamp();
             float db = gainDb;
             float duck = duckFactor;
             if (db <= 0f) {
+                disableEffectsInternal();
                 float linear = (float) Math.pow(10.0, db / 20.0);
-                if (linear < 0.05f) linear = 0.05f;
+                if (linear < 0.02f) linear = 0.02f;
                 if (linear > 1f) linear = 1f;
-                linear *= duck;
-                mp.setVolume(linear, linear);
-                if (enhancer != null) {
-                    try { enhancer.setTargetGain(0); enhancer.setEnabled(false); } catch (Throwable ignored) { }
+                float target = linear * duck;
+                if (allowRamp && playing && Math.abs(target - appliedLinear) > 0.03f) {
+                    rampTargetLinear = target;
+                    rampStepsLeft = 4;
+                    h.postDelayed(gainRampTick, 15);
+                } else {
+                    appliedLinear = target;
+                    mp.setVolume(target, target);
                 }
-            } else {
-                mp.setVolume(duck, duck);
-                if (enhancer == null) {
-                    enhancer = new android.media.audiofx.LoudnessEnhancer(mp.getAudioSessionId());
-                }
-                enhancer.setTargetGain(Math.round(db * 100f));
-                enhancer.setEnabled(true);
+                return;
             }
+
+            appliedLinear = duck;
+            mp.setVolume(duck, duck);
+            int sid = mp.getAudioSessionId();
+            if (sid <= 0) return;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !dynamicsUnavailable) {
+                try {
+                    dynamics = DynamicsHelper.apply(dynamics, sid, db);
+                    if (enhancer != null) {
+                        try { enhancer.setTargetGain(0); enhancer.setEnabled(false); } catch (Throwable ignored) { }
+                    }
+                    return;
+                } catch (Throwable t) {
+                    android.util.Log.w("MusicPlay", "DynamicsProcessing 初始化失败，回退 LoudnessEnhancer", t);
+                    DynamicsHelper.release(dynamics);
+                    dynamics = null;
+                    dynamicsUnavailable = true;
+                }
+            }
+
+            // API 24-27 或固件不支持 DynamicsProcessing 时的安全回退（限制过载避免破音）
+            float safeDb = Math.min(db, 8.0f);
+            if (enhancer == null) {
+                enhancer = new android.media.audiofx.LoudnessEnhancer(sid);
+            }
+            enhancer.setTargetGain(Math.round(safeDb * 100f));
+            enhancer.setEnabled(true);
         } catch (Throwable ignored) { }
     }
 
     private void applyVolumeInternal() {
-        try { applyGainInternal(); } catch (Throwable ignored) { }
+        try { applyGainInternal(false); } catch (Throwable ignored) { }
     }
 
     /** 被其它 App 抢占时的闪避（0.2 倍）与恢复 */
     public boolean setDucked(final boolean ducked) {
         duckFactor = ducked ? 0.2f : 1f;
-        return post(this::applyGainInternal);
+        return post(() -> applyGainInternal(false));
     }
 
     public void release() {
         post(() -> {
+            cancelGainRamp();
             stopPositionTick();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                DynamicsHelper.release(dynamics);
+            }
+            dynamics = null;
             try { if (enhancer != null) { enhancer.release(); enhancer = null; } } catch (Throwable ignored) { }
             try { if (mp != null) { mp.release(); mp = null; } } catch (Throwable ignored) { }
             playing = false;
@@ -273,6 +347,47 @@ public class PlayerEngine {
         });
         // 给队列一点时间执行完 release，再退出线程
         h.postDelayed(this::quitThread, 300);
+    }
+
+    /** 隔离 API 28+ DynamicsProcessing 类引用，避免 API 24-27 设备类校验失败 */
+    private static final class DynamicsHelper {
+        static Object apply(Object existing, int audioSessionId, float gainDb) {
+            DynamicsProcessing dp = (DynamicsProcessing) existing;
+            if (dp == null) {
+                DynamicsProcessing.Config cfg = new DynamicsProcessing.Config.Builder(
+                        DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                        2,
+                        false, 0,
+                        false, 0,
+                        false, 0,
+                        true
+                ).build();
+                dp = new DynamicsProcessing(0, audioSessionId, cfg);
+                // 透明防削波限幅器：1ms 起振 / 60ms 释放 / 10:1 / -1.0 dBFS 阈值 / 0 dB 后置增益
+                DynamicsProcessing.Limiter limiter = new DynamicsProcessing.Limiter(
+                        true, true, 0, 1.0f, 60.0f, 10.0f, -1.0f, 0.0f);
+                dp.setLimiterAllChannelsTo(limiter);
+            }
+            dp.setInputGainAllChannelsTo(gainDb);
+            dp.setEnabled(true);
+            return dp;
+        }
+
+        static void disable(Object existing) {
+            if (existing instanceof DynamicsProcessing) {
+                try {
+                    DynamicsProcessing dp = (DynamicsProcessing) existing;
+                    dp.setInputGainAllChannelsTo(0f);
+                    dp.setEnabled(false);
+                } catch (Throwable ignored) { }
+            }
+        }
+
+        static void release(Object existing) {
+            if (existing instanceof DynamicsProcessing) {
+                try { ((DynamicsProcessing) existing).release(); } catch (Throwable ignored) { }
+            }
+        }
     }
 
     private void quitThread() {

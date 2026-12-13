@@ -172,7 +172,8 @@ function sheetHtml() {
   if (sh.kind === 'npset') {
     const curPath = S.queuePaths[S.cur] || '';
     const t = curPath ? trackByPath(curPath) : null;
-    const { autoDb, manualDb, totalDb } = getCurrentTrackEffectiveGain();
+    const gainInfo = getCurrentTrackEffectiveGain();
+    const { manualDb } = gainInfo;
     const offSec = ((S.offset || 0) / 1000).toFixed(1);
     const floatShown = !!(A && A.overlayShown && A.overlayShown());
     const floatLocked = !!(A && A.overlayLocked && A.overlayLocked());
@@ -188,7 +189,7 @@ function sheetHtml() {
       <div class="npset-sec">
         <div class="npset-head">
           <span class="npset-title">${ico('wave', 'ico-xs')}<span>本曲音量平衡</span></span>
-          <span class="npset-sub" id="mobMiniGainInfo">自动 ${autoDb >= 0 ? '+' : ''}${autoDb.toFixed(1)}dB · 合成 ${totalDb >= 0 ? '+' : ''}${totalDb.toFixed(1)}dB</span>
+          <span class="npset-sub" id="mobMiniGainInfo">${formatGainInfoTextMobile(gainInfo)}</span>
         </div>
         <div class="npset-row">
           <span class="npset-lbl">单曲增益</span>

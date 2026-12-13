@@ -54,7 +54,12 @@ public class Bridge {
                 js(code);
             }
         });
-        this.loudness = new Mp3LoudnessEstimator(storage);
+        this.loudness = new Mp3LoudnessEstimator(act, storage, new BridgeNet.JsEval() {
+            @Override
+            public void eval(String code) {
+                js(code);
+            }
+        });
 
         PlaybackService.setListener(new PlaybackService.Listener() {
             @Override
@@ -89,6 +94,7 @@ public class Bridge {
         destroyed = true;
         PlaybackService.setListener(null);
         net.shutdown();
+        loudness.shutdown();
     }
 
     private PlaybackService svc() {
@@ -336,6 +342,12 @@ public class Bridge {
 
     // ---------------- 音量平衡与设备信息 ----------------
     @JavascriptInterface public float estimateGainDb(String path) { return loudness.estimateGainDb(path); }
+    @JavascriptInterface public String loudnessInfo(String path) { return loudness.loudnessInfoJson(path); }
+    @JavascriptInterface public void analyzeLoudnessAsync(String path) { loudness.analyzeAsync(path); }
+    @JavascriptInterface public String loudnessStats() { return loudness.statsJson(); }
+    @JavascriptInterface public void startLoudnessScan(String pathsJson) { loudness.startBatchScan(pathsJson); }
+    @JavascriptInterface public void stopLoudnessScan() { loudness.stopBatchScan(); }
+    @JavascriptInterface public void clearLoudnessCache() { loudness.clearCache(); }
 
     @JavascriptInterface
     public void setPlaybackGainDb(final float gainDb) {

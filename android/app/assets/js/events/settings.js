@@ -76,6 +76,34 @@ function handleSettingsClick(e) {
     if (inp) inp.value = dirPre.dataset.dirPreset || 'music-play';
     return true;
   }
+  if (e.target.closest('[data-set-analyzeloud]')) {
+    e.stopPropagation();
+    const paths = S.tracks.filter((t) => t && t.path && !t.loudnessMeasured).map((t) => t.path);
+    if (!paths.length) { toast('全部曲目已完成响度测算'); return true; }
+    if (A && typeof A.startLoudnessScan === 'function') {
+      startTask('loudness', '正在分析曲库响度', `准备测算 ${paths.length} 首音频…`, paths.length, false, '停止分析');
+      A.startLoudnessScan(JSON.stringify(paths));
+    } else {
+      toast('当前版本不支持后台响度扫描');
+    }
+    return true;
+  }
+  if (e.target.closest('[data-set-clearloud]')) {
+    e.stopPropagation();
+    if (A && typeof A.clearLoudnessCache === 'function') A.clearLoudnessCache();
+    for (let i = 0; i < S.tracks.length; i++) {
+      const tr = S.tracks[i];
+      if (!tr) continue;
+      tr.lufs = null;
+      tr.peakDb = null;
+      tr.gainDb = null;
+      tr.loudnessMeasured = false;
+    }
+    applyCurrentTrackGain();
+    render();
+    toast('已清除响度测算缓存');
+    return true;
+  }
   if (e.target.closest('[data-set-cleargains]')) {
     e.stopPropagation();
     clearAllUserTrackGains();
@@ -304,11 +332,11 @@ function bindInputAndKeyEvents() {
       const curPath = S.queuePaths[S.cur] || '';
       if (curPath) {
         setUserTrackGain(curPath, +e.target.value || 0);
-        const { autoDb, manualDb, totalDb } = applyCurrentTrackGain();
+        const g = applyCurrentTrackGain();
         const vEl = document.getElementById('mobMiniGainVal');
-        if (vEl) vEl.textContent = (manualDb > 0 ? '+' : '') + manualDb.toFixed(1) + 'dB';
+        if (vEl) vEl.textContent = (g.manualDb > 0 ? '+' : '') + g.manualDb.toFixed(1) + 'dB';
         const iEl = document.getElementById('mobMiniGainInfo');
-        if (iEl) iEl.textContent = `自动 ${autoDb >= 0 ? '+' : ''}${autoDb.toFixed(1)}dB · 合成 ${totalDb >= 0 ? '+' : ''}${totalDb.toFixed(1)}dB`;
+        if (iEl) iEl.textContent = formatGainInfoTextMobile(g);
       }
     } else if (e.target.id === 'mobMiniOffRange') {
       setOffset(+e.target.value || 0);

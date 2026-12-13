@@ -63,6 +63,7 @@ app.whenReady().then(() => {
 })
 
 app.on('will-quit', () => {
+  try { library.flushLoudnessCacheSync() } catch { }
   windows.shutdownWindows()
 })
 

@@ -45,48 +45,123 @@ function incPlayCount(path) {
   try { localStorage.setItem('mob:playCounts', JSON.stringify(m)); } catch (e) { }
 }
 
+const _pendingLoudness = new Set();
+let _loudPrefetchTimer = 0;
+
+function syncTrackLoudnessFromNative(t, triggerAnalyze) {
+  if (!t || !t.path) return false;
+  if (t.loudnessMeasured && typeof t.gainDb === 'number') return true;
+  if (A && typeof A.loudnessInfo === 'function') {
+    try {
+      const info = JSON.parse(A.loudnessInfo(t.path) || '{}');
+      if (info && info.measured) {
+        t.lufs = Number.isFinite(Number(info.lufs)) ? Number(info.lufs) : null;
+        t.peakDb = Number.isFinite(Number(info.peakDb)) ? Number(info.peakDb) : null;
+        t.gainDb = Number.isFinite(Number(info.gainDb)) ? Number(info.gainDb) : 0;
+        t.loudnessMeasured = true;
+        return true;
+      }
+    } catch (e) { }
+  }
+  if (triggerAnalyze && S.normEnabled && A && typeof A.analyzeLoudnessAsync === 'function' && !_pendingLoudness.has(t.path)) {
+    _pendingLoudness.add(t.path);
+    try {
+      A.analyzeLoudnessAsync(t.path);
+    } catch (e) {
+      _pendingLoudness.delete(t.path);
+    }
+  }
+  return false;
+}
+
 function getAutoGainForTrack(t) {
   if (!t || !t.path) return 0;
-  if (typeof t.gainDb === 'number') return t.gainDb;
-  let g = 0;
-  try {
-    if (A && typeof A.estimateGainDb === 'function') {
-      g = Math.round(Number(A.estimateGainDb(t.path) || 0) * 10) / 10;
-    }
-  } catch (e) { g = 0; }
-  t.gainDb = g;
-  return g;
+  if (syncTrackLoudnessFromNative(t, true)) return t.gainDb || 0;
+  return 0;
+}
+
+function formatGainInfoTextMobile(g) {
+  if (g && g.measured && g.lufs != null && Number.isFinite(Number(g.lufs))) {
+    return `响度 ${Number(g.lufs).toFixed(1)} LUFS · 自动 ${g.autoDb >= 0 ? '+' : ''}${g.autoDb.toFixed(1)}dB · 合成 ${g.totalDb >= 0 ? '+' : ''}${g.totalDb.toFixed(1)}dB`;
+  }
+  if (g && g.measured) {
+    return `自动 ${g.autoDb >= 0 ? '+' : ''}${g.autoDb.toFixed(1)}dB · 合成 ${g.totalDb >= 0 ? '+' : ''}${g.totalDb.toFixed(1)}dB`;
+  }
+  const tot = g ? g.totalDb : 0;
+  return `未测算 · 合成 ${tot >= 0 ? '+' : ''}${tot.toFixed(1)}dB`;
 }
 
 function getCurrentTrackEffectiveGain() {
+  if (S.previewPath) {
+    return { autoDb: 0, manualDb: 0, totalDb: 0, lufs: null, peakDb: null, measured: false };
+  }
   const curPath = S.queuePaths[S.cur] || '';
   const t = curPath ? trackByPath(curPath) : null;
-  if (!t) return { autoDb: 0, manualDb: 0, totalDb: 0 };
-  const autoDb = getAutoGainForTrack(t);
+  if (!t) return { autoDb: 0, manualDb: 0, totalDb: 0, lufs: null, peakDb: null, measured: false };
+  syncTrackLoudnessFromNative(t, true);
   const manualDb = getUserTrackGain(t.path);
+  const measured = !!(t.loudnessMeasured || (t.lufs != null && Number.isFinite(Number(t.lufs))));
+  if (typeof MusicPlayLufs !== 'undefined' && MusicPlayLufs.computeGainFromLoudness) {
+    return MusicPlayLufs.computeGainFromLoudness({
+      enabled: S.normEnabled,
+      preset: S.normPreset,
+      lufs: measured ? t.lufs : null,
+      peakDb: measured ? t.peakDb : null,
+      autoGainDb: measured && Number.isFinite(Number(t.gainDb)) ? Number(t.gainDb) : null,
+      userTrackGainDb: manualDb,
+    });
+  }
+  const autoDb = measured && Number.isFinite(Number(t.gainDb)) ? Number(t.gainDb) : 0;
   if (!S.normEnabled) {
     const tot = Math.max(-15, Math.min(15, Math.round(manualDb * 10) / 10));
-    return { autoDb, manualDb, totalDb: tot };
+    return { autoDb, manualDb, totalDb: tot, lufs: t.lufs ?? null, peakDb: t.peakDb ?? null, measured };
   }
   const presetOff = S.normPreset === 'night' ? -2.5 : S.normPreset === 'boost' ? 2.0 : 0;
   const tot = Math.max(-15, Math.min(15, Math.round((autoDb + presetOff + manualDb) * 10) / 10));
-  return { autoDb, manualDb, totalDb: tot };
+  return { autoDb, manualDb, totalDb: tot, lufs: t.lufs ?? null, peakDb: t.peakDb ?? null, measured };
 }
 
 function applyCurrentTrackGain() {
-  const { autoDb, manualDb, totalDb } = getCurrentTrackEffectiveGain();
+  const g = getCurrentTrackEffectiveGain();
+  const { manualDb, totalDb, measured } = g;
   try {
     if (A && typeof A.setPlaybackGainDb === 'function') {
       A.setPlaybackGainDb(totalDb);
     }
   } catch (e) { }
+  const curPath = S.queuePaths[S.cur] || '';
   const chip = document.getElementById('npGainChip');
   if (chip) {
     const sign = totalDb > 0 ? '+' : '';
-    chip.textContent = (S.normEnabled || manualDb !== 0) ? `均衡 ${sign}${totalDb.toFixed(1)}dB` : '均衡 关';
+    if (S.previewPath) {
+      chip.textContent = '均衡 试听';
+    } else if (S.normEnabled) {
+      chip.textContent = measured
+        ? `均衡 ${sign}${totalDb.toFixed(1)}dB`
+        : (_pendingLoudness.has(curPath) ? '均衡 测算中' : '均衡 待测');
+    } else if (manualDb !== 0) {
+      chip.textContent = `均衡 ${sign}${totalDb.toFixed(1)}dB`;
+    } else {
+      chip.textContent = '均衡 关';
+    }
     chip.style.color = manualDb !== 0 ? 'var(--red)' : '';
   }
-  return { autoDb, manualDb, totalDb };
+  const infoEl = document.getElementById('mobMiniGainInfo');
+  if (infoEl) infoEl.textContent = formatGainInfoTextMobile(g);
+  return g;
+}
+
+function prefetchNextTrackLoudnessMobile() {
+  clearTimeout(_loudPrefetchTimer);
+  if (!S.normEnabled || S.previewPath || !S.queuePaths || S.queuePaths.length < 2) return;
+  const nextIdx = (S.cur + 1) % S.queuePaths.length;
+  const nextPath = S.queuePaths[nextIdx];
+  if (!nextPath) return;
+  _loudPrefetchTimer = setTimeout(() => {
+    if (!S.normEnabled || S.previewPath) return;
+    const nt = trackByPath(nextPath);
+    if (nt && !nt.loudnessMeasured) syncTrackLoudnessFromNative(nt, true);
+  }, 2000);
 }
 
 /* ---------------- localStorage 配额治理 ---------------- */

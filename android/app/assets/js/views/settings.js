@@ -9,6 +9,13 @@ function viewSettings() {
   const curRoot = (function () { try { return (A && A.rootDir) ? A.rootDir() : '/storage/emulated/0/Music/music-play'; } catch (e) { return '/storage/emulated/0/Music/music-play'; } })();
   const gainMapCount = Object.keys(getTrackGainMap()).length;
   const playCountsCount = Object.keys(getPlayCounts()).length;
+  let cachedLoudCount = S.tracks.filter((x) => !!(x && x.loudnessMeasured)).length;
+  try {
+    if (A && typeof A.loudnessStats === 'function') {
+      const st = JSON.parse(A.loudnessStats() || '{}');
+      cachedLoudCount = Math.min(S.tracks.length, Math.max(cachedLoudCount, Number(st.cached) || 0));
+    }
+  } catch (e) { }
   const lrcColors = [
     ['#e53945', '绯红'],
     ['#4da3ff', '极光蓝'],
@@ -45,7 +52,7 @@ function viewSettings() {
         <span class="set-ico tone-blue">${ico('wave')}</span>
         <div class="set-card-meta">
           <div class="set-card-title">音量平衡</div>
-          <div class="set-card-desc">基于 MP3 帧增益分析 + 原生 LoudnessEnhancer，平滑消除音源响度跳变</div>
+          <div class="set-card-desc">基于 ITU-R BS.1770-4 (LUFS) 真响度测算 + 原生 DynamicsProcessing 透明限幅，支持全格式音频</div>
         </div>
       </div>
       <div class="set-row">
@@ -71,6 +78,16 @@ function viewSettings() {
             <button data-set-preset="night" class="${S.normPreset === 'night' ? 'on' : ''}">夜间</button>
             <button data-set-preset="boost" class="${S.normPreset === 'boost' ? 'on' : ''}">增强</button>
           </div>
+        </div>
+      </div>
+      <div class="set-row">
+        <div class="set-row-main">
+          <div class="set-row-label">曲库响度测算缓存</div>
+          <div class="set-row-sub" id="mobLoudnessStatsText">已精确测算 ${cachedLoudCount} / ${S.tracks.length} 首（支持 MP3/FLAC/M4A/OGG/WAV）</div>
+        </div>
+        <div class="set-row-ctrl">
+          <button class="hero-btn pri" data-set-analyzeloud="1">${ico('wave', 'ico-xs')}<span>分析未测曲目</span></button>
+          <button class="hero-btn" data-set-clearloud="1" ${cachedLoudCount ? '' : 'disabled'}>${ico('del', 'ico-xs')}<span>清除缓存</span></button>
         </div>
       </div>
       <div class="set-row">

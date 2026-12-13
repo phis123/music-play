@@ -173,7 +173,9 @@ function togglePlayPause() {
       const savedSec = S.pos || 0;
       S._restoredNeedsPlay = false;
       S.playing = true;
+      applyCurrentTrackGain();
       A.playEx(t.path, t.title || '', t.artist || '', t.cover || '');
+      prefetchNextTrackLoudnessMobile();
       if (savedSec > 1) {
         setTimeout(() => { try { A.seek(Math.round(savedSec * 1000)); } catch (e) { } }, 220);
       }

@@ -134,8 +134,9 @@ function playAt(list, i) {
   S.cur = i;
   S.playing = true;
   S._restoredNeedsPlay = false;
-  if (A) A.playEx(t.path, t.title || '', t.artist || '', t.cover || '');
   applyCurrentTrackGain();
+  if (A) A.playEx(t.path, t.title || '', t.artist || '', t.cover || '');
+  prefetchNextTrackLoudnessMobile();
   showMini(t);
   loadLyrics(t);
   paintPlayIcon();
@@ -167,8 +168,9 @@ function queueNext(delta, autoEnded) {
   S.cur = i;
   S.playing = true;
   S._restoredNeedsPlay = false;
-  if (A) A.playEx(t.path, t.title || '', t.artist || '', t.cover || '');
   applyCurrentTrackGain();
+  if (A) A.playEx(t.path, t.title || '', t.artist || '', t.cover || '');
+  prefetchNextTrackLoudnessMobile();
   showMini(t);
   loadLyrics(t);
   paintPlayIcon();

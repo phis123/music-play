@@ -348,6 +348,10 @@ export async function applySourceDialogCand(idx) {
     })
     t.duration = v.duration || t.duration
     if (r && r.br) t.bitrate = Math.round(r.br / 1000)
+    t.lufs = null
+    t.peakDb = null
+    t.gainDb = null
+    t.loudnessMeasured = false
     coverCache.delete(t.path)
     sw.busyId = ''
     sw.prevId = ''

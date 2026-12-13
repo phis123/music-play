@@ -32,6 +32,11 @@ export const SYNC_PAIRS = [
     dst: 'android/app/assets/js/lrc.js',
     why: 'LRC 解析桌面端 / Android 共用同一份 UMD 实现（多时间戳展开 + ±30ms 双语配对一致）',
   },
+  {
+    src: 'lib/lufs.js',
+    dst: 'android/app/assets/js/lufs.js',
+    why: 'ITU-R BS.1770-4 响度与峰值防削波增益计算桌面端 / Android 共享 UMD 实现',
+  },
 ]
 
 /** 需要校验本地引用（src/href）都存在的 assets 页面 */

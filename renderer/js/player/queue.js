@@ -9,7 +9,7 @@ import { toast } from '../core/ui.js'
 import { extractAmbientColor } from '../core/theme.js'
 import { loadCover, setCover } from '../library/cover.js'
 import { stopPreview } from '../library/search.js'
-import { applyCurrentTrackGain } from './audio.js'
+import { analyzeTrackLoudness, applyCurrentTrackGain, prefetchNextTrackLoudness } from './audio.js'
 import { measureLeadSilence, renderLpMiniPanel, renderLyrics, syncLyrics, updateOffsetChip } from './lyrics.js'
 import { renderSheetDialog } from '../views/sheet.js'
 import { pickNextShuffleIndex } from '../app.js'
@@ -251,15 +251,17 @@ export async function playTrack(t, i, opts = {}) {
 
   stopPreview()
   if (opts.autoPlay !== false) incPlayCount(t.path)
-  if (typeof t.gainDb !== 'number' && window.api && window.api.trackGain) {
-    window.api.trackGain(t.path).then((g) => {
-      t.gainDb = Number(g) || 0
+  let loudnessPromise = null
+  if (state.normEnabled && !t.loudnessMeasured) {
+    loudnessPromise = analyzeTrackLoudness(t).then(() => {
       if (myToken !== _playToken) return
       if (state.tracks[state.cur] === t) {
         applyCurrentTrackGain()
         if (state.lpMiniOpen) renderLpMiniPanel()
       }
     }).catch(() => {})
+    await Promise.race([loudnessPromise, new Promise((resolve) => setTimeout(resolve, 250))])
+    if (myToken !== _playToken) return
   }
   audio.src = toFileUrl(t.path) + (opts.bustCache ? `?t=${Date.now()}` : '')
   applyVolume(state.vol, state.muted)
@@ -284,6 +286,10 @@ export async function playTrack(t, i, opts = {}) {
   }
   if (opts.autoPlay !== false) {
     audio.play().catch((e) => console.warn('播放失败', e))
+    setTimeout(() => {
+      if (myToken !== _playToken) return
+      prefetchNextTrackLoudness()
+    }, 2000)
   }
   const favOn = isFav(t.path)
   $('#pbFav')?.classList.toggle('on', favOn)
@@ -295,6 +301,7 @@ export async function playTrack(t, i, opts = {}) {
   $('#lpTitle').textContent = title
   $('#lpArtist').textContent = t.artist || '未知艺人'
   $('#pbDur').textContent = fmt(t.duration || 0)
+  applyCurrentTrackGain()
   paintPlayMode()
   savePlayerSession()
 

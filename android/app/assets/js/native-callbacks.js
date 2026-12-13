@@ -110,6 +110,49 @@ window.onMediaNext = function () { queueNext(1); };
 
 window.onMediaPrev = function () { queueNext(-1); };
 
+window.onLoudnessReady = function (path, lufs, peakDb, gainDb) {
+  try {
+    if (typeof _pendingLoudness !== 'undefined') _pendingLoudness.delete(path);
+    const t = typeof trackByPath === 'function' ? trackByPath(path) : null;
+    if (t) {
+      t.lufs = Number.isFinite(Number(lufs)) ? Number(lufs) : null;
+      t.peakDb = Number.isFinite(Number(peakDb)) ? Number(peakDb) : null;
+      t.gainDb = Number.isFinite(Number(gainDb)) ? Number(gainDb) : 0;
+      t.loudnessMeasured = true;
+    }
+    if (!S.previewPath && (S.queuePaths[S.cur] || '') === path) {
+      applyCurrentTrackGain();
+      if (S.sheet && S.sheet.kind === 'npset') refreshOpenSheet();
+    }
+    const statEl = document.getElementById('mobLoudnessStatsText');
+    if (statEl && A && typeof A.loudnessStats === 'function') {
+      try {
+        const st = JSON.parse(A.loudnessStats() || '{}');
+        const c = Math.min(S.tracks.length, Number(st.cached) || 0);
+        statEl.textContent = `已精确测算 ${c} / ${S.tracks.length} 首（支持 MP3/FLAC/M4A/OGG/WAV）`;
+        const clearBtn = document.querySelector('[data-set-clearloud]');
+        if (clearBtn) clearBtn.disabled = c === 0;
+      } catch (e2) { }
+    }
+  } catch (e) { }
+};
+
+window.onLoudnessScanProgress = function (done, total, ok, fail) {
+  if (S.task && S.task.kind === 'loudness') {
+    if (total > 0) S.task.total = total;
+    stepTask(done, `已测算 ${done}/${total}（成功 ${ok} 首）`);
+  }
+};
+
+window.onLoudnessScanDone = function (done, total, ok, fail) {
+  if (S.task && S.task.kind === 'loudness') {
+    finishTask('响度分析完成', total > 0 ? `共处理 ${done} 首，成功 ${ok} 首` : '全部曲目已完成测算');
+  }
+  if (S.page && S.page.name === 'settings') {
+    try { render(); } catch (e) { }
+  }
+};
+
 window.onDownloadDone = function (ok, pathOrMsg) {
   const slot = typeof _activeDownload !== 'undefined' ? _activeDownload : null;
   if (slot && typeof _activeDownload !== 'undefined') _activeDownload = null;
