@@ -33,19 +33,46 @@ export function normKey(s) {
   return k.length >= 2 ? k : normKeyRaw(s)
 }
 
-export function isVariantTitle(vt, sn) {
-  const re = /伴奏|纯音乐|inst(rumental)?\b|off\s*vocal|karaoke|钢琴版|吉他版|八音盒|铃声|片段|试听|[×x]\s*0\.\d+|0\.\d+\s*[×x]|slowed|nightcore|倍速/i
-  return re.test(String(vt || '')) && !re.test(String(sn || ''))
+export function isVariantTitle(vt, sn, vMeta, sArtist) {
+  const titleRe = /纯伴|伴奏|消音|纯音乐|inst(rumental)?\b|off\s*vocal|karaoke|钢琴版|吉他版|八音盒|铃声|片段|试听|翻唱|\bcover(ed)?\b|\bremix\b|\bedit\b|dj版|降调|升调|[×x]\s*0\.\d+|0\.\d+\s*[×x]|slowed|nightcore|倍速|the\s+first\s+take|\bacoustic\b|\bpiano\b|\blive\b|生演奏|歌ってみた|one\s+chorus|tv\s*size/i
+  if (titleRe.test(String(vt || '')) && !titleRe.test(String(sn || ''))) return true
+  const radioRe = /翻唱|伴奏|纯伴|消音|\bcover(ed)?\b|歌ってみた|生演奏|\bacoustic\b|\blive\b|the\s+first\s+take|钢琴版|吉他版|八音盒|tv\s*size|nightcore|slowed|倍速/i
+  return !!(vMeta && radioRe.test(String(vMeta)) && !radioRe.test(String(sn || '')) && !radioRe.test(String(sArtist || '')))
+}
+
+function splitArtistTokens(a) {
+  const out = []
+  const seen = new Set()
+  String(a || '').split(/[\/、,&]|feat\.?\s*/i).forEach((part) => {
+    const clean = part.trim().replace(/\s*[（(【\[].*?[）)】\]]\s*/g, ' ').trim() || part.trim()
+    const k = normKeyRaw(clean)
+    if (k.length >= 2 && !seen.has(k)) { seen.add(k); out.push(k) }
+  })
+  return out
+}
+
+function extractFeatTokens(s) {
+  const out = []
+  const re = /(?:feat\.?|ft\.?)\s*([^)\]）】]+)/gi
+  let m
+  while ((m = re.exec(String(s || ''))) !== null) {
+    String(m[1] || '').split(/[\/、,&]/).forEach((part) => {
+      const k = normKeyRaw(part)
+      if (k.length >= 2) out.push(k)
+    })
+  }
+  return out
 }
 
 export function scoreVoiceCand(song, v) {
   const sName = String((song && song.name) || '')
+  const sArtist = String((song && song.artist) || '')
   const vTitle = String((v && v.title) || '').replace(/^声音[:：]?\s*/, '').trim()
   const nsRaw = normKeyRaw(sName)
   const nsLoose = normKey(sName)
   const nvRaw = normKeyRaw(vTitle)
   const nvLoose = normKey(vTitle)
-  const fa = normKeyRaw(firstArtistClean((song && song.artist) || ''))
+  const fa = normKeyRaw(firstArtistClean(sArtist))
 
   let tScore = 0
   if (!nsRaw && sName.trim()) {
@@ -54,6 +81,14 @@ export function scoreVoiceCand(song, v) {
       tScore = (fa && nvRaw.includes(fa)) ? 60 : 40
     }
   } else {
+    if (nsRaw && nvRaw === nsRaw) tScore = 72
+    else if (nsRaw.length >= 4 && nvRaw.includes(nsRaw)) tScore = 64
+    if (song && Array.isArray(song.alias)) {
+      song.alias.forEach((al) => {
+        const ka = normKeyRaw(al)
+        if (ka && (nvRaw === ka || nvLoose === ka)) tScore = Math.max(tScore, 62)
+      })
+    }
     const candsS = [nsRaw, nsLoose]
     if (song && Array.isArray(song.alias)) {
       song.alias.forEach((al) => { const k = normKeyRaw(al); if (k) candsS.push(k) })
@@ -62,18 +97,31 @@ export function scoreVoiceCand(song, v) {
     for (const ks of candsS) {
       for (const kv of candsV) {
         if (!ks || !kv) continue
-        if (kv === ks) tScore = Math.max(tScore, 60)
+        if (kv === ks) tScore = Math.max(tScore, 56)
         else if (kv.includes(ks)) tScore = Math.max(tScore, 48)
         else if (ks.includes(kv) && kv.length >= Math.max(2, Math.floor(ks.length * 0.45))) tScore = Math.max(tScore, 40)
       }
     }
   }
-  if (fa && fa.length >= 2 && (nvRaw.includes(fa) || normKeyRaw(v.dj || '').includes(fa) || normKeyRaw(v.radio || '').includes(fa))) {
-    tScore += 8
+  const artistTokens = splitArtistTokens(sArtist)
+  const vMetaHay = `${nvRaw} ${normKeyRaw((v && v.dj) || '')} ${normKeyRaw((v && v.radio) || '')}`
+  let matchedArtists = 0
+  artistTokens.forEach((tk) => {
+    if (vMetaHay.includes(tk)) matchedArtists++
+  })
+  if (matchedArtists > 0) {
+    tScore += Math.min(18, 10 + (matchedArtists - 1) * 6)
+  }
+  const sArtistNorm = normKeyRaw(sArtist)
+  const sFeats = extractFeatTokens(sName)
+  if (sArtist || sFeats.length) {
+    const vFeats = extractFeatTokens(vTitle)
+    const hasConflictFeat = vFeats.some((ft) => ft.length >= 2 && !nsRaw.includes(ft) && !sArtistNorm.includes(ft))
+    if (hasConflictFeat) tScore -= 20
   }
 
-  const a = +((song && song.duration) || 0), b = +((v && v.duration) || 0)
-  const gap = (a && b) ? (b - a) : null
+  const a = Math.round(+((song && song.duration) || 0)), b = Math.round(+((v && v.duration) || 0))
+  const gap = (a > 0 && b > 0) ? (b - a) : null
   let dScore = 0
   if (gap != null) {
     const ad = Math.abs(gap)
@@ -82,8 +130,8 @@ export function scoreVoiceCand(song, v) {
     else if (ad <= 15) dScore = 15
     else if (ad > 28) dScore = -30
   }
-  const isVar = isVariantTitle(vTitle, sName)
-  if (isVar) dScore -= 30
+  const isVar = isVariantTitle(vTitle, sName, `${(v && v.radio) || ''} ${(v && v.dj) || ''}`, sArtist)
+  if (isVar) dScore -= 45
 
   const bad = tScore < 30 || isVar || (gap != null && Math.abs(gap) > 28)
   const why = tScore < 30 ? '标题可能不符' : isVar ? '疑似非原曲版本' : (gap != null && Math.abs(gap) > 28 ? `时长差 ${fmt(Math.abs(gap))}` : '')
@@ -143,7 +191,7 @@ export function sheetDialogHtml() {
                 ? `<span class="src-tag warn">${esc(c.why || '时长不符')}</span>`
                 : gapAbs <= 3
                   ? '<span class="src-tag">时长一致 · 推荐</span>'
-                  : `<span class="src-tag">差 ${fmt(gapAbs)}</span>`
+                  : `<span class="src-tag">差 ${(c.gap > 0 ? '+' : '-') + fmt(gapAbs)}</span>`
               const safeCov = safeCssUrl(v.cover)
               return `<div class="src-item${i === 0 && !c.bad ? ' best' : ''}">
                 <div class="src-cover"${safeCov ? ` style="background-image:url('${esc(safeCov)}')"` : ''}></div>
@@ -162,11 +210,16 @@ export function sheetDialogHtml() {
                 </div>
               </div>`
             }).join('')
+    const refDur = +(sw.refDur || t.metaDuration || 0)
+    const fileDur = +(t.duration || 0)
+    const durDesc = (refDur > 0 && fileDur > 0 && Math.abs(Math.round(refDur) - Math.round(fileDur)) > 3)
+      ? `原曲 ${fmt(refDur)} · 当前文件 ${curDur}`
+      : `当前时长 ${curDur}`
     return `<div class="sheet-panel">
       <div class="sheet-head-row">
         <div>
           <div class="sheet-title">更换声源</div>
-          <div class="sheet-sub" style="margin-top:2px">${esc(cleanTitle(t.title || '未知歌曲'))} — ${esc(t.artist || '未知艺人')}（当前时长 ${curDur}）</div>
+          <div class="sheet-sub" style="margin-top:2px">${esc(cleanTitle(t.title || '未知歌曲'))} — ${esc(t.artist || '未知艺人')}（${durDesc}）</div>
         </div>
         ${sw.prevId ? '<button class="sheet-sub-btn" data-src-restore="1">恢复原曲</button>' : ''}
       </div>
@@ -239,10 +292,13 @@ export function openQueueDialog() {
 export async function openSourceDialog() {
   const t = state.tracks[state.cur]
   if (!t) { toast('请先播放一首本地歌曲'); return }
-  const kw = [cleanTitle(t.title), t.artist].filter(Boolean).join(' ').trim()
+  const fa = firstArtistClean(t.artist)
+  const kw = [cleanTitle(t.title), fa].filter(Boolean).join(' ').trim()
   state.srcSwitch = {
     track: t,
     kw,
+    refDur: 0,
+    refDurSource: 'file',
     loading: true,
     cands: [],
     err: '',
@@ -267,14 +323,51 @@ export async function searchSourceDialogCands(kw, initialSmart) {
   sw.err = ''
   renderSheetDialog()
   try {
+    if (!(sw.refDur > 0)) {
+      let refDur = 0
+      let refSrc = 'file'
+      if (+(t.metaDuration || 0) > 0) {
+        refDur = Math.round(+t.metaDuration)
+        refSrc = 'meta'
+      } else if (cleanTitle(t.title) && t.artist && window.api && typeof window.api.searchSongs === 'function') {
+        try {
+          const fa = firstArtistClean(t.artist)
+          const songs = await window.api.searchSongs([cleanTitle(t.title), fa].filter(Boolean).join(' ').trim())
+          const nsRaw = normKeyRaw(cleanTitle(t.title)), ns = normKey(cleanTitle(t.title))
+          const faNorm = normKeyRaw(fa)
+          const hit = (songs || []).find((s) => {
+            const snRaw = normKeyRaw(s && s.name), sn = normKey(s && s.name)
+            const saRaw = normKeyRaw((s && s.artist) || '')
+            const titleOk = (nsRaw && snRaw === nsRaw) || (ns && sn && sn === ns)
+            const artistOk = !faNorm || faNorm.length < 2 || saRaw.includes(faNorm) || faNorm.includes(saRaw)
+            return titleOk && artistOk && +((s && s.duration) || 0) > 0
+          })
+          if (hit) {
+            refDur = Math.round(+hit.duration)
+            refSrc = 'online'
+          }
+        } catch { }
+      }
+      sw.refDur = refDur > 0 ? refDur : Math.round(+(t.duration || 0))
+      sw.refDurSource = refDur > 0 ? refSrc : 'file'
+    }
     let raw = []
     if (initialSmart) {
-      raw = await window.api.searchVoices({ name: cleanTitle(t.title), artist: t.artist, duration: t.duration })
+      raw = await window.api.searchVoices({ name: cleanTitle(t.title), artist: t.artist, duration: sw.refDur })
     } else {
       raw = await window.api.searchVoices(kw || cleanTitle(t.title))
     }
-    const songObj = { name: cleanTitle(t.title) || kw, duration: t.duration || 0 }
-    sw.cands = (raw || []).map((v) => scoreVoiceCand(songObj, v)).sort((a, b) => b.score - a.score)
+    const songObj = {
+      name: cleanTitle(t.title) || kw,
+      artist: t.artist || '',
+      alias: Array.isArray(t.alias) ? t.alias : [],
+      duration: sw.refDur || 0,
+    }
+    sw.cands = (raw || []).map((v) => scoreVoiceCand(songObj, v)).sort((a, b) => {
+      if (!a.bad && b.bad) return -1
+      if (a.bad && !b.bad) return 1
+      return b.score - a.score
+    })
     sw.loading = false
   } catch (e) {
     sw.loading = false

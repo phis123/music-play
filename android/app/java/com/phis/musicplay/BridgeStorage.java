@@ -427,6 +427,42 @@ final class BridgeStorage {
         }
     }
 
+    /** 清理 App 私有目录中与该曲目关联的缓存歌词（绝不触碰公共曲库目录） */
+    boolean deletePrivateLyric(String audioPath) {
+        if (audioPath == null || audioPath.isEmpty()) return false;
+        try {
+            File dir = new File(act.getExternalFilesDir(null), "lyrics");
+            if (!dir.exists()) return true;
+            String key = Integer.toHexString(audioPath.hashCode());
+            SharedPreferences.Editor ed = sp.edit();
+            File exact = new File(dir, key + ".lrc");
+            if (exact.exists()) exact.delete();
+            ed.remove("lrcpath:" + exact.getName());
+
+            int slash = audioPath.lastIndexOf('/');
+            String fileName = slash >= 0 ? audioPath.substring(slash + 1) : audioPath;
+            String base = fileName.replaceAll("\\.[^.]+$", "");
+            File[] files = dir.listFiles();
+            if (files != null && !base.isEmpty()) {
+                for (File f : files) {
+                    String saved = sp.getString("lrcpath:" + f.getName(), "");
+                    if (saved.isEmpty()) continue;
+                    int sSlash = saved.lastIndexOf('/');
+                    String sf = sSlash >= 0 ? saved.substring(sSlash + 1) : saved;
+                    String sb = sf.replaceAll("\\.[^.]+$", "");
+                    if (sb.equals(base)) {
+                        f.delete();
+                        ed.remove("lrcpath:" + f.getName());
+                    }
+                }
+            }
+            ed.apply();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private static final class AudioCount {
         int n;
         boolean listable;

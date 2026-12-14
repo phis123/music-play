@@ -69,6 +69,10 @@ function loadLibrary() {
             if (!t.cover && m.cover && isAuthLocal) t.cover = m.cover;
           }
           if (m.hasLrc) t.hasLrc = true;
+          if (!(t.metaDuration > 0) && +(m.duration || 0) > 0 && (isAuthLocal || !nativeHasMeta)) {
+            t.metaDuration = Math.round(+(m.duration));
+          }
+          if (!t.songId && m.songId) t.songId = m.songId;
           if (!t.alias || !t.alias.length) {
             if (m.alias && allowOverwriteCore) t.alias = String(m.alias).split('|').filter(Boolean);
           } else if (typeof t.alias === 'string') {

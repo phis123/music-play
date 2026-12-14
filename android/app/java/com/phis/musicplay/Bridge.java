@@ -132,6 +132,7 @@ public class Bridge {
     @JavascriptInterface public boolean saveLyric(String audioPath, String text) { return storage.saveLyric(audioPath, text); }
     @JavascriptInterface public String loadLyricByBase(String audioPath) { return storage.loadLyricByBase(audioPath); }
     @JavascriptInterface public String loadLyric(String audioPath) { return storage.loadLyric(audioPath); }
+    @JavascriptInterface public boolean deletePrivateLyric(String audioPath) { return storage.deletePrivateLyric(audioPath); }
     @JavascriptInterface public String storageInfo() { return storage.storageInfo(); }
     @JavascriptInterface public boolean hasAllFiles() { return storage.hasAllFiles(); }
     @JavascriptInterface public boolean openAllFilesSettings() { return storage.openAllFilesSettings(); }

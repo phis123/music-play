@@ -6,14 +6,64 @@
 window.MP = window.MP || {};
 
 /* ---------------- 播放页直接「更换声源」 ---------------- */
+function readCachedTrackMeta(path) {
+  try { return JSON.parse(localStorage.getItem('meta:' + path) || 'null') || {}; } catch (e) { return {}; }
+}
+
+async function resolveAuthoritativeDuration(t) {
+  if (!t) return { dur: 0, source: 'file' };
+  const nativeMetaDur = Math.round(+(t.metaDuration || 0));
+  if (nativeMetaDur > 0) return { dur: nativeMetaDur, source: 'meta' };
+  const oldMeta = readCachedTrackMeta(t.path);
+  const cachedDur = Math.round(+(oldMeta.duration || 0));
+  if (cachedDur > 0) return { dur: cachedDur, source: 'meta' };
+
+  if (window.neta) {
+    try {
+      const sid = +(t.songId || oldMeta.songId || 0);
+      if (sid > 0 && typeof window.neta.songDetail === 'function') {
+        const list = await window.neta.songDetail(sid);
+        const hit = Array.isArray(list) ? list[0] : null;
+        const sd = Math.round(+((hit && hit.duration) || 0));
+        if (sd > 0) {
+          t.metaDuration = sd;
+          return { dur: sd, source: 'online' };
+        }
+      }
+      if (t.title && t.artist && typeof window.neta.searchSongs === 'function') {
+        const q = [t.title, firstArtistClean(t.artist)].filter(Boolean).join(' ').trim();
+        const songs = await window.neta.searchSongs(q, 5);
+        const nsRaw = normNameRaw(t.title), ns = normName(t.title);
+        const fa = normNameRaw(firstArtistClean(t.artist));
+        const match = (songs || []).find((s) => {
+          const snRaw = normNameRaw(s && s.name), sn = normName(s && s.name);
+          const saRaw = normNameRaw((s && s.artist) || '');
+          const titleOk = (nsRaw && snRaw === nsRaw) || (ns && sn && sn === ns);
+          const artistOk = !fa || fa.length < 2 || saRaw.indexOf(fa) >= 0 || fa.indexOf(saRaw) >= 0;
+          return titleOk && artistOk && +((s && s.duration) || 0) > 0;
+        });
+        if (match) {
+          const md = Math.round(+match.duration);
+          t.metaDuration = md;
+          return { dur: md, source: 'online' };
+        }
+      }
+    } catch (e) { }
+  }
+  return { dur: Math.round(+(t.duration || 0)), source: 'file' };
+}
+
 async function openSourceSwitcher() {
   const curPath = S.queuePaths[S.cur];
   const t = curPath ? trackByPath(curPath) : null;
   if (!t) { toast('请先播放一首本地歌曲'); return; }
-  const kw = (String(t.title || '') + ' ' + String(t.artist || '')).trim();
+  const fa = typeof firstArtistClean === 'function' ? firstArtistClean(t.artist) : String(t.artist || '');
+  const kw = [t.title, fa].filter(Boolean).join(' ').trim();
   S.srcSwitch = {
     track: t,
     kw: kw,
+    refDur: 0,
+    refDurSource: 'file',
     loading: true,
     cands: [],
     err: '',
@@ -36,14 +86,31 @@ async function searchSourceCands(kw) {
   refreshOpenSheet();
   try {
     if (!window.neta) throw new Error('离线模式不可用');
-    let raw = await voiceSearchCached(kw || t.title, 14);
+    if (!(sw.refDur > 0)) {
+      const ref = await resolveAuthoritativeDuration(t);
+      sw.refDur = ref.dur;
+      sw.refDurSource = ref.source;
+    }
+    let raw = await voiceSearchCached(kw || t.title, 20, true);
     const seen = new Set((raw || []).map((v) => String(v.mainTrackId)));
-    const targetDur = +(t.duration || 0);
-    const songObj = { name: t.title || kw, duration: targetDur };
-    const goodCount = (raw || []).filter((v) => !scoreVoice(songObj, v).bad).length;
-    if (goodCount < 3 && t.title && kw !== t.title) {
+    const targetDur = +(sw.refDur || t.duration || 0);
+    const songObj = {
+      name: t.title || kw,
+      artist: t.artist || '',
+      alias: typeof trackAliases === 'function' ? trackAliases(t) : [],
+      duration: targetDur,
+    };
+    const countGood = () => (raw || []).filter((v) => !scoreVoice(songObj, v).bad).length;
+    const extraQueries = [];
+    if (t.title && t.title !== kw) extraQueries.push(t.title);
+    if (typeof looseSongName === 'function' && t.title) {
+      const loose = looseSongName(t.title);
+      if (loose && loose !== t.title && loose !== kw) extraQueries.push(loose);
+    }
+    for (const eq of extraQueries) {
+      if (countGood() >= 5) break;
       try {
-        const more = await voiceSearchCached(t.title, 12);
+        const more = await voiceSearchCached(eq, 20, true);
         (more || []).forEach((v) => {
           if (!seen.has(String(v.mainTrackId))) { raw.push(v); seen.add(String(v.mainTrackId)); }
         });
@@ -52,7 +119,11 @@ async function searchSourceCands(kw) {
     const scored = (raw || []).map((v) => {
       const s = scoreVoice(songObj, v);
       return { v: v, score: s.score, gap: s.gap, bad: s.bad, badKind: s.badKind, why: s.why };
-    }).sort((a, b) => b.score - a.score);
+    }).sort((a, b) => {
+      if (!a.bad && b.bad) return -1;
+      if (a.bad && !b.bad) return 1;
+      return b.score - a.score;
+    });
     sw.cands = scored;
     sw.loading = false;
   } catch (e) {
@@ -140,14 +211,17 @@ async function applySourceCand(idx) {
     const fileName = String(oldPath).split('/').pop() || (String(t.title || '未知歌曲').replace(/[\\/:*?"<>|]/g, '_') + '.mp3');
     let oldMeta = {};
     try { oldMeta = JSON.parse(localStorage.getItem('meta:' + oldPath) || '{}') || {}; } catch (e) { oldMeta = {}; }
+    const authDur = +(sw.refDurSource && sw.refDurSource !== 'file' ? sw.refDur : 0)
+      || +(t.metaDuration || oldMeta.duration || 0)
+      || +(v.duration || t.duration || 0);
     const dlCtx = {
       song: {
-        id: oldMeta.songId || 0,
+        id: t.songId || oldMeta.songId || 0,
         name: t.title || oldMeta.title || '',
         artist: t.artist || oldMeta.artist || '',
         album: t.album || oldMeta.album || '',
         cover: t.cover || oldMeta.cover || v.cover || '',
-        duration: v.duration || t.duration || oldMeta.duration || 0,
+        duration: authDur,
         alias: t.alias || (oldMeta.alias ? String(oldMeta.alias).split('|') : []),
       },
       voice: v,
@@ -163,8 +237,9 @@ async function applySourceCand(idx) {
       hasLrc: !!(t.hasLrc || oldMeta.hasLrc),
       title: t.title || oldMeta.title || '',
       alias: Array.isArray(t.alias) ? t.alias.join('|') : (oldMeta.alias || ''),
-      songId: oldMeta.songId || 0,
-      duration: v.duration || t.duration || oldMeta.duration || 0,
+      songId: t.songId || oldMeta.songId || 0,
+      lrcSongId: oldMeta.lrcSongId || 0,
+      duration: authDur,
       voiceId: v.voiceId || v.mainTrackId,
       mainTrackId: v.mainTrackId,
       voiceTitle: v.title || '',
@@ -178,6 +253,7 @@ async function applySourceCand(idx) {
     if (typeof writeMetaSidecar === 'function') writeMetaSidecar(newPath, updatedMeta);
     S._libDirty = true;
     t.duration = v.duration || t.duration;
+    if (authDur > 0) t.metaDuration = authDur;
     if (newPath !== oldPath) {
       S.queuePaths = S.queuePaths.map((p) => p === oldPath ? newPath : p);
       if (S.favs.has(oldPath)) { S.favs.delete(oldPath); S.favs.add(newPath); saveFavs(); }
@@ -188,6 +264,7 @@ async function applySourceCand(idx) {
     loadLibrary();
     const fresh = trackByPath(newPath) || t;
     fresh.duration = v.duration || fresh.duration;
+    if (authDur > 0) fresh.metaDuration = authDur;
     fresh.lufs = null;
     fresh.peakDb = null;
     fresh.gainDb = null;

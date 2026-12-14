@@ -449,20 +449,26 @@ function _ensureVsKeyQueue() {
   return _vsKeyQueue;
 }
 
-/** 声音搜索带本地缓存：同一个关键词只打一次接口（内存队列淘汰，不再每次写都全扫 localStorage） */
-async function voiceSearchCached(kw, n) {
+const VOICE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+/** 声音搜索带本地缓存：10 分钟 TTL 过期自动刷新，forceFresh 可强制绕过缓存直查 */
+async function voiceSearchCached(kw, n, forceFresh) {
   const key = 'vs:' + n + ':' + kw;
-  try {
-    const c = localStorage.getItem(key);
-    if (c) {
-      const o = JSON.parse(c);
-      if (o && Array.isArray(o.v)) return o.v;
-    }
-  } catch (e) { }
+  if (!forceFresh) {
+    try {
+      const c = localStorage.getItem(key);
+      if (c) {
+        const o = JSON.parse(c);
+        if (o && Array.isArray(o.v) && typeof o.t === 'number' && (Date.now() - o.t) < VOICE_CACHE_TTL_MS) {
+          return o.v;
+        }
+      }
+    } catch (e) { }
+  }
   const v = await window.neta.searchVoices(kw, n);
   try {
     const slim = (v || []).map(function (x) {
-      return { mainTrackId: x.mainTrackId, title: x.title, duration: x.duration, cover: x.cover, radio: x.radio, artist: x.artist, dj: x.dj };
+      return { voiceId: x.voiceId, mainTrackId: x.mainTrackId, title: x.title, duration: x.duration, cover: x.cover, radio: x.radio, artist: x.artist, dj: x.dj };
     });
     const q = _ensureVsKeyQueue();
     const pos = q.indexOf(key);
@@ -478,10 +484,8 @@ async function voiceSearchCached(kw, n) {
 }
 
 /** 多查询组合智能搜索声音（保留词内括号、精简歌手括号、按时长误差决定是否继续搜纯歌名） */
-
-/** 多查询组合智能搜索声音（保留词内括号、精简歌手括号、按时长误差决定是否继续搜纯歌名） */
-async function voiceSearchSmart(song, limit) {
-  const n = limit || 16;
+async function voiceSearchSmart(song, limit, forceFresh) {
+  const n = limit || 20;
   const raw = unwrapSongQuotes(song.name || '');
   const clean = looseSongName(song.name || '');
   const fa = firstArtistClean(song.artist || '');
@@ -507,7 +511,7 @@ async function voiceSearchSmart(song, limit) {
   for (let qi = 0; qi < queries.length; qi++) {
     const kw = queries[qi];
     let list = [];
-    try { list = await voiceSearchCached(kw, n); } catch (e) { list = []; }
+    try { list = await voiceSearchCached(kw, n, !!forceFresh); } catch (e) { list = []; }
     for (let j = 0; j < list.length; j++) {
       const v = list[j];
       const key = String(v.mainTrackId || v.voiceId || '');
@@ -522,10 +526,15 @@ async function voiceSearchSmart(song, limit) {
     });
     if (hasStrong && out.length >= 4) break;
   }
-  out.sort(function (a, b) {
-    return scoreVoice(song, b).score - scoreVoice(song, a).score;
+  return out.map(function (v) {
+    return { v: v, sc: scoreVoice(song, v) };
+  }).sort(function (a, b) {
+    if (!a.sc.bad && b.sc.bad) return -1;
+    if (a.sc.bad && !b.sc.bad) return 1;
+    return b.sc.score - a.sc.score;
+  }).map(function (x) {
+    return x.v;
   });
-  return out;
 }
 
 function refreshOpenMobileImpPanel(i) {
@@ -546,11 +555,17 @@ async function mobileInlineImpSearch(i, kw, useSmart) {
   try {
     let list = [];
     if (useSmart || !cleanKw) {
-      list = await voiceSearchSmart(it.song, 18);
+      list = await voiceSearchSmart(it.song, 20, true);
     } else {
-      list = await voiceSearchCached(cleanKw, 18);
-      list = (list || []).slice().sort(function (a, b) {
-        return scoreVoice(it.song, b).score - scoreVoice(it.song, a).score;
+      list = await voiceSearchCached(cleanKw, 20, true);
+      list = (list || []).map(function (v) {
+        return { v: v, sc: scoreVoice(it.song, v) };
+      }).sort(function (a, b) {
+        if (!a.sc.bad && b.sc.bad) return -1;
+        if (a.sc.bad && !b.sc.bad) return 1;
+        return b.sc.score - a.sc.score;
+      }).map(function (x) {
+        return x.v;
       });
     }
     it.cands = list || [];
@@ -595,7 +610,7 @@ async function matchImport(rematchPending) {
     it.err = '';
     updateSingleImpRow(i);
     try {
-      it.cands = await voiceSearchSmart(it.song, 14);
+      it.cands = await voiceSearchSmart(it.song, 20, !!rematchPending);
     } catch (e) {
       it.cands = [];
       it.err = '搜索失败：' + (e.message || e);
@@ -630,9 +645,10 @@ async function matchImport(rematchPending) {
   if (S.page.name === 'import') render();
 }
 
-/** 用分享链接里的权威歌曲元数据校准单首本地曲目（同步写 localStorage + 侧车 .meta.json） */
-function applyAuthoritativeTrackMeta(oldTrack, song) {
+/** 用分享链接里的权威歌曲元数据校准单首本地曲目（同步写 localStorage + 侧车 .meta.json，并按真实歌词情况纠正 hasLrc） */
+function applyAuthoritativeTrackMeta(oldTrack, song, opts) {
   if (!oldTrack || !oldTrack.path || !song) return { updated: false, artistChanged: false };
+  opts = opts || {};
   const prevArtist = String(oldTrack.artist || '').trim();
   const nextArtist = String(song.artist || '').trim();
   const artistChanged = !!(nextArtist && prevArtist && prevArtist.toLowerCase() !== nextArtist.toLowerCase());
@@ -640,12 +656,20 @@ function applyAuthoritativeTrackMeta(oldTrack, song) {
   try { oldMeta = JSON.parse(localStorage.getItem('meta:' + oldTrack.path) || '{}') || {}; } catch (e) { oldMeta = {}; }
   const coverUrl = String(song.cover || '').replace(/^http:/, 'https:') || oldMeta.cover || oldTrack.cover || '';
   const aliasArr = Array.isArray(song.alias) ? song.alias : (song.alias ? String(song.alias).split('|').filter(Boolean) : []);
+  const hasPublicLrc = !!(A && typeof A.lrcExists === 'function' && A.lrcExists(oldTrack.path));
+  const hasPrivateLrc = !hasPublicLrc && !!(A && typeof A.loadLyric === 'function' && A.loadLyric(oldTrack.path));
+  const hasExplicitLrc = Object.prototype.hasOwnProperty.call(opts, 'resolvedHasLrc');
+  const nextHasLrc = hasExplicitLrc ? !!opts.resolvedHasLrc : (hasPublicLrc || hasPrivateLrc);
+  const nextLrcSongId = Object.prototype.hasOwnProperty.call(opts, 'lrcSongId')
+    ? (opts.lrcSongId || 0)
+    : (oldMeta.lrcSongId || 0);
   const metaObj = {
     title: song.name || oldTrack.title || '',
     artist: nextArtist || prevArtist || '',
     album: song.album || oldTrack.album || '',
     cover: coverUrl,
-    hasLrc: !!(oldTrack.hasLrc || oldMeta.hasLrc),
+    hasLrc: nextHasLrc,
+    lrcSongId: nextLrcSongId,
     alias: aliasArr.join('|'),
     songId: song.id || oldMeta.songId || 0,
     duration: song.duration || Math.round(oldTrack.duration || 0),
@@ -658,6 +682,8 @@ function applyAuthoritativeTrackMeta(oldTrack, song) {
   const alreadySynced = !!oldTrack.hasMeta
     && oldMeta.source === 'import'
     && +(oldMeta.v || 0) >= 3
+    && !!oldMeta.hasLrc === metaObj.hasLrc
+    && (!hasExplicitLrc || String(oldMeta.lrcSongId || 0) === String(metaObj.lrcSongId || 0))
     && String(oldMeta.title || '') === String(metaObj.title || '')
     && String(oldMeta.artist || '') === String(metaObj.artist || '')
     && String(oldMeta.album || '') === String(metaObj.album || '')
@@ -669,6 +695,7 @@ function applyAuthoritativeTrackMeta(oldTrack, song) {
   if (metaObj.title) oldTrack.title = metaObj.title;
   if (metaObj.artist) oldTrack.artist = metaObj.artist;
   if (metaObj.album) oldTrack.album = metaObj.album;
+  oldTrack.hasLrc = metaObj.hasLrc;
   if (metaObj.cover) {
     oldTrack.cover = metaObj.cover;
     if (typeof setCoverCache === 'function') setCoverCache(oldTrack.path, metaObj.cover);
@@ -685,7 +712,7 @@ function applyAuthoritativeTrackMeta(oldTrack, song) {
   return { updated: true, artistChanged: artistChanged, alreadySynced: false };
 }
 
-/** 仅用已解析的分享链接曲目表校准本地曲库元数据（异步分批防卡顿，一键修复《月光》等同名误配） */
+/** 仅用已解析的分享链接曲目表校准本地曲库元数据（异步分批防卡顿，联动清理/核对历史误配歌词） */
 async function syncImportMetadataOnly() {
   if (imp._syncingMeta) {
     toast('正在校准元数据，请稍候…');
@@ -717,7 +744,9 @@ async function syncImportMetadataOnly() {
         byNorm.get(nt).push(t);
       }
     }
-    let synced = 0, unchanged = 0, fixedArtist = 0, skippedDur = 0;
+    let synced = 0, unchanged = 0, fixedArtist = 0, fixedLrc = 0, skippedDur = 0;
+    let curPlayingUpdated = false;
+    const curPath = S.queuePaths[S.cur] || '';
     const touched = new Set();
     const BATCH_YIELD = 20;
     for (let i = 0; i < total; i++) {
@@ -749,9 +778,59 @@ async function syncImportMetadataOnly() {
       if (!best) { skippedDur++; continue; }
       if (touched.has(best.path)) continue;
       touched.add(best.path);
-      const r = applyAuthoritativeTrackMeta(best, sg);
-      if (r.updated) synced++;
-      else if (r.alreadySynced) unchanged++;
+
+      let oldMeta = {};
+      try { oldMeta = JSON.parse(localStorage.getItem('meta:' + best.path) || '{}') || {}; } catch (e) { oldMeta = {}; }
+      const hasPublicLrc = !!(A && typeof A.lrcExists === 'function' && A.lrcExists(best.path));
+      const hasPrivateLrc = !hasPublicLrc && !!(A && typeof A.loadLyric === 'function' && A.loadLyric(best.path));
+      const prevArtist = String(best.artist || '').trim();
+      const nextArtist = String(sg.artist || '').trim();
+      const willChangeArtist = !!(nextArtist && prevArtist && prevArtist.toLowerCase() !== nextArtist.toLowerCase());
+      const oldSongId = String(oldMeta.songId || 0);
+      const newSongId = String(sg.id || 0);
+      const songIdChanged = !!(sg.id && oldSongId !== '0' && oldSongId !== newSongId);
+      const oldLrcSongId = String(oldMeta.lrcSongId || 0);
+      const needsLyricVerify = !!(sg.id && (
+        willChangeArtist
+        || songIdChanged
+        || (!hasPublicLrc && (hasPrivateLrc || !!best.hasLrc || !!oldMeta.hasLrc) && oldLrcSongId !== newSongId)
+      ));
+
+      let metaOpts = undefined;
+      if (needsLyricVerify) {
+        let resolvedHasLrc = hasPublicLrc;
+        let lyricVerified = hasPublicLrc;
+        if (!hasPublicLrc) {
+          if (A && typeof A.deletePrivateLyric === 'function') {
+            try { A.deletePrivateLyric(best.path); } catch (e) { }
+          }
+          if (window.neta && typeof window.neta.lyric === 'function') {
+            try {
+              const ly = await window.neta.lyric(sg.id);
+              lyricVerified = true;
+              const mergedLrc = ly
+                ? (window.neta.mergeLrc ? window.neta.mergeLrc(ly.lrc || '', ly.tlyric || '') : (ly.lrc || ''))
+                : '';
+              const validLrc = typeof isMeaningfulLrc === 'function'
+                ? isMeaningfulLrc(mergedLrc)
+                : (mergedLrc && mergedLrc.length > 30);
+              if (validLrc && A && typeof A.saveLyric === 'function' && A.saveLyric(best.path, mergedLrc)) {
+                resolvedHasLrc = true;
+              }
+            } catch (e) { }
+          }
+          if (hasPrivateLrc || resolvedHasLrc !== !!best.hasLrc) fixedLrc++;
+        }
+        metaOpts = { resolvedHasLrc: resolvedHasLrc, lrcSongId: lyricVerified ? sg.id : 0 };
+      }
+
+      const r = applyAuthoritativeTrackMeta(best, sg, metaOpts);
+      if (r.updated) {
+        synced++;
+        if (curPath && best.path === curPath) curPlayingUpdated = true;
+      } else if (r.alreadySynced) {
+        unchanged++;
+      }
       if (r.artistChanged) fixedArtist++;
     }
     if (synced > 0) {
@@ -759,10 +838,14 @@ async function syncImportMetadataOnly() {
       await new Promise((r) => setTimeout(r, 0));
       S._libDirty = true;
       loadLibrary();
+      if (curPlayingUpdated && curPath && typeof loadLyrics === 'function') {
+        const freshCur = trackByPath(curPath);
+        if (freshCur) loadLyrics(freshCur);
+      }
       render();
     }
     const msg = synced
-      ? `已校准 ${synced} 首曲目元数据${fixedArtist ? `（修复 ${fixedArtist} 首歌手误配）` : ''}${unchanged ? ` · ${unchanged} 首已是最新` : ''}${skippedDur ? ` · ${skippedDur} 首时长不符已跳过` : ''}`
+      ? `已校准 ${synced} 首曲目元数据${fixedArtist ? `（修复 ${fixedArtist} 首歌手误配）` : ''}${fixedLrc ? ` · 校准歌词 ${fixedLrc} 首` : ''}${unchanged ? ` · ${unchanged} 首已是最新` : ''}${skippedDur ? ` · ${skippedDur} 首时长不符已跳过` : ''}`
       : unchanged
         ? `已核对 ${unchanged} 首曲目，元数据均已是最新${skippedDur ? ` · ${skippedDur} 首时长不符已跳过` : ''}`
         : (skippedDur ? `找到同名曲目但有 ${skippedDur} 首时长相差超过 15 秒，未覆盖` : '本地曲库中未找到与该分享链接匹配的曲目');

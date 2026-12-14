@@ -113,11 +113,16 @@ function sheetHtml() {
         </div>`;
       }).join('');
     }
+    const refDur = +(sw.refDur || t.metaDuration || 0);
+    const fileDur = +(t.duration || 0);
+    const durDesc = (refDur > 0 && fileDur > 0 && Math.abs(Math.round(refDur) - Math.round(fileDur)) > 3)
+      ? `原曲 ${fmt(refDur)} · 当前文件 ${fmt(fileDur)}`
+      : `当前 ${fmt(refDur || fileDur)}`;
     return `<div class="sheet">
       <div class="sheet-head-row">
         <div>
           <div class="sheet-title">更换声源</div>
-          <div class="sheet-dim">${esc(t.title || '未知')} — ${esc(t.artist || '未知艺人')}（当前 ${fmt(t.duration)}${esc(curVoiceTxt)}）</div>
+          <div class="sheet-dim">${esc(t.title || '未知')} — ${esc(t.artist || '未知艺人')}（${durDesc}${esc(curVoiceTxt)}）</div>
         </div>
       </div>
       <div class="src-search">

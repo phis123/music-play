@@ -13,7 +13,16 @@ async function openVoices(songId) {
   S.page = { name: 'voices', arg: songId };
   render();
   try {
-    const list = await window.neta.searchVoices(song.name + ' ' + (song.artist || ''), 20);
+    const fa = typeof firstArtistClean === 'function' ? firstArtistClean(song.artist) : (song.artist || '');
+    const q = [song.name, fa].filter(Boolean).join(' ').trim();
+    let list = await window.neta.searchVoices(q || song.name, 20);
+    if (typeof scoreVoice === 'function' && Array.isArray(list) && list.length > 1) {
+      list = list.map((v) => ({ v: v, sc: scoreVoice(song, v) })).sort((a, b) => {
+        if (!a.sc.bad && b.sc.bad) return -1;
+        if (a.sc.bad && !b.sc.bad) return 1;
+        return b.sc.score - a.sc.score;
+      }).map((x) => x.v);
+    }
     S.voices.list = list;
     S.voices.loading = false;
   } catch (e) {

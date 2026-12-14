@@ -675,14 +675,47 @@ function normKeyLoose(s) {
   return k.length >= 2 ? k : normKeyRaw(s)
 }
 
-function isVariantVoice(voiceTitle, songName) {
-  const vt = String(voiceTitle || '')
+const VAR_TITLE_RE = /纯伴|伴奏|消音|纯音乐|inst(rumental)?\b|off\s*vocal|karaoke|钢琴版|吉他版|八音盒|铃声|片段|试听|翻唱|\bcover(ed)?\b|\bremix\b|\bedit\b|dj版|降调|升调|[×x]\s*0\.\d+|0\.\d+\s*[×x]|slowed|nightcore|倍速|the\s+first\s+take|\bacoustic\b|\bpiano\b|\blive\b|生演奏|歌ってみた|one\s+chorus|tv\s*size/i
+const VAR_RADIO_RE = /翻唱|伴奏|纯伴|消音|\bcover(ed)?\b|歌ってみた|生演奏|\bacoustic\b|\blive\b|the\s+first\s+take|钢琴版|吉他版|八音盒|tv\s*size|nightcore|slowed|倍速/i
+
+function isVariantVoice(vOrTitle, songName, songArtist) {
   const sn = String(songName || '')
-  const re = /伴奏|纯音乐|inst(rumental)?\b|off\s*vocal|karaoke|钢琴版|吉他版|八音盒|铃声|片段|试听|[×x]\s*0\.\d+|0\.\d+\s*[×x]|slowed|nightcore|倍速/i
-  return re.test(vt) && !re.test(sn)
+  const vt = (vOrTitle && typeof vOrTitle === 'object') ? String(vOrTitle.title || '') : String(vOrTitle || '')
+  if (VAR_TITLE_RE.test(vt) && !VAR_TITLE_RE.test(sn)) return true
+  if (vOrTitle && typeof vOrTitle === 'object') {
+    const vMeta = `${vOrTitle.radio || ''} ${vOrTitle.dj || ''}`
+    const sa = String(songArtist || '')
+    if (VAR_RADIO_RE.test(vMeta) && !VAR_RADIO_RE.test(sn) && !VAR_RADIO_RE.test(sa)) return true
+  }
+  return false
 }
 
-function scoreCandidate(v, rawName, cleanName, fa, duration) {
+function splitArtistTokens(a) {
+  const out = []
+  const seen = new Set()
+  String(a || '').split(/[\/、,&]|feat\.?\s*/i).forEach((part) => {
+    const clean = part.trim().replace(/\s*[（(【\[].*?[）)】\]]\s*/g, ' ').trim() || part.trim()
+    const k = normKeyRaw(clean)
+    if (k.length >= 2 && !seen.has(k)) { seen.add(k); out.push(k) }
+  })
+  return out
+}
+
+function extractFeatTokens(s) {
+  const out = []
+  const re = /(?:feat\.?|ft\.?)\s*([^)\]）】]+)/gi
+  let m
+  while ((m = re.exec(String(s || ''))) !== null) {
+    String(m[1] || '').split(/[\/、,&]/).forEach((part) => {
+      const k = normKeyRaw(part)
+      if (k.length >= 2) out.push(k)
+    })
+  }
+  return out
+}
+
+function scoreCandidate(v, rawName, cleanName, fa, duration, fullArtist) {
+  const sArtist = String(fullArtist || fa || '')
   const vt = String(v.title || '').replace(/^声音[:：]?\s*/, '').trim()
   const krSong = normKeyRaw(rawName)
   const klSong = normKeyLoose(cleanName)
@@ -698,6 +731,8 @@ function scoreCandidate(v, rawName, cleanName, fa, duration) {
       tScore = (kArtist && krVoice.includes(kArtist)) ? 60 : 35
     }
   } else {
+    if (krSong && krVoice === krSong) tScore = 72
+    else if (krSong.length >= 4 && krVoice.includes(krSong)) tScore = 64
     const pairs = [
       [krSong, krVoice],
       [klSong, klVoice],
@@ -707,22 +742,35 @@ function scoreCandidate(v, rawName, cleanName, fa, duration) {
     for (const [ks, kv] of pairs) {
       if (!ks || !kv) continue
       if (kv === ks) {
-        tScore = Math.max(tScore, 65)
+        tScore = Math.max(tScore, 56)
       } else if (kv.includes(ks)) {
-        tScore = Math.max(tScore, 50)
+        tScore = Math.max(tScore, 48)
       } else if (ks.includes(kv) && kv.length >= Math.max(3, Math.floor(ks.length * 0.5))) {
-        tScore = Math.max(tScore, 38)
+        tScore = Math.max(tScore, 40)
       }
     }
   }
 
-  if (kArtist && kArtist.length >= 2 && (krVoice.includes(kArtist) || normKeyRaw(v.dj || '').includes(kArtist) || normKeyRaw(v.radio || '').includes(kArtist))) {
-    tScore += 8
+  const artistTokens = splitArtistTokens(sArtist)
+  const vMetaHay = `${krVoice} ${normKeyRaw(v.dj || '')} ${normKeyRaw(v.radio || '')}`
+  let matchedArtists = 0
+  artistTokens.forEach((tk) => {
+    if (vMetaHay.includes(tk)) matchedArtists++
+  })
+  if (matchedArtists > 0) {
+    tScore += Math.min(18, 10 + (matchedArtists - 1) * 6)
+  }
+  const sArtistNorm = normKeyRaw(sArtist)
+  const sFeats = extractFeatTokens(rawName)
+  if (sArtist || sFeats.length) {
+    const vFeats = extractFeatTokens(vt)
+    const hasConflictFeat = vFeats.some((ft) => ft.length >= 2 && !krSong.includes(ft) && !sArtistNorm.includes(ft))
+    if (hasConflictFeat) tScore -= 20
   }
 
   let dScore = 0
-  const vDur = +(v.duration || 0)
-  const sDur = +(duration || 0)
+  const vDur = Math.round(+(v.duration || 0))
+  const sDur = Math.round(+(duration || 0))
   const gap = (sDur > 0 && vDur > 0) ? Math.abs(vDur - sDur) : null
   if (gap != null) {
     if (gap <= 2) dScore = 55
@@ -733,14 +781,16 @@ function scoreCandidate(v, rawName, cleanName, fa, duration) {
     else dScore = -45
   }
 
-  let penalty = 0
-  if (isVariantVoice(vt, rawName)) penalty = 35
+  const isVar = isVariantVoice(v, rawName, sArtist)
+  const penalty = isVar ? 45 : 0
+  const bad = tScore < 30 || isVar || (gap != null && gap > 28)
 
-  const strong = (tScore >= 45) && !penalty && (gap == null || gap <= 6)
+  const strong = (tScore >= 45) && !bad && (gap == null || gap <= 6)
   return {
     total: tScore + dScore - penalty,
     tScore,
     gap: gap == null ? 9999 : gap,
+    bad,
     strong,
   }
 }
@@ -753,7 +803,7 @@ function scoreCandidate(v, rawName, cleanName, fa, duration) {
  * 4) 符号歌名（如 "-"）兜底搜歌手名
  * 只有当已经找到「标题命中 + 时长误差 ≤ 6s + 非片段/变速版」的高置信结果时才提前结束请求。
  */
-async function searchVoicesSmart(name, artist, duration = 0, limit = 25) {
+async function searchVoicesSmart(name, artist, duration = 0, limit = 20) {
   const raw = unwrapQuotes(name)
   const clean = looseName(name)
   const fa = firstArtist(artist)
@@ -790,23 +840,25 @@ async function searchVoicesSmart(name, artist, duration = 0, limit = 25) {
       }
     }
     // 只有当已经拿到「标题匹配 + 时长一致(≤6s) + 非变速/片段」的优质声源时才提前收工
-    const hasStrong = out.some((v) => scoreCandidate(v, raw, clean, fa, duration).strong)
+    const hasStrong = out.some((v) => scoreCandidate(v, raw, clean, fa, duration, artist).strong)
     if (hasStrong && out.length >= 4) break
   }
 
-  return rankVoices(out, raw, clean, fa, duration)
+  return rankVoices(out, raw, clean, fa, duration, artist)
 }
 
 /**
- * 排序：综合评分（标题命中 + 时长接近 + 歌手匹配 - 片段/倍速扣分）> 播放量
+ * 排序：非 bad 优先 > 综合评分（标题命中 + 时长接近 + 歌手匹配 - 片段/倍速扣分）> 时长差 > 播放量
  * 保留全部候选（不再丢弃低分项），方便用户在「换源」界面人工挑选
  */
-function rankVoices(list, raw, clean, fa, duration) {
+function rankVoices(list, raw, clean, fa, duration, fullArtist) {
   const scored = list.map((v) => {
-    const sc = scoreCandidate(v, raw, clean, fa, duration)
+    const sc = scoreCandidate(v, raw, clean, fa, duration, fullArtist)
     return { v, sc }
   })
   scored.sort((a, b) => {
+    if (!a.sc.bad && b.sc.bad) return -1
+    if (a.sc.bad && !b.sc.bad) return 1
     if (b.sc.total !== a.sc.total) return b.sc.total - a.sc.total
     if (a.sc.gap !== b.sc.gap) return a.sc.gap - b.sc.gap
     return (b.v.plays || 0) - (a.v.plays || 0)

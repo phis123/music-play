@@ -599,9 +599,10 @@ public class AudioStore {
                 Object sid = meta.opt("songId");
                 if (sid != null && sid != JSONObject.NULL) o.put("songId", sid);
             }
-            if (o.optDouble("duration", 0) <= 0) {
-                double md = meta.optDouble("duration", 0);
-                if (md > 0) o.put("duration", md);
+            double md = meta.optDouble("duration", 0);
+            if (md > 0) {
+                o.put("metaDuration", md);
+                if (o.optDouble("duration", 0) <= 0) o.put("duration", md);
             }
         } catch (Exception ignored) { }
     }
