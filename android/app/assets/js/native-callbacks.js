@@ -110,6 +110,45 @@ window.onMediaNext = function () { queueNext(1); };
 
 window.onMediaPrev = function () { queueNext(-1); };
 
+window.onMediaToggleLike = function () {
+  if (S.previewPath) {
+    try { if (A && typeof A.setNotificationLike === 'function') A.setNotificationLike(false); } catch (e) { }
+    return;
+  }
+  const curPath = S.queuePaths[S.cur] || '';
+  if (!curPath) return;
+  const nowOn = !S.favs.has(curPath);
+  if (nowOn) S.favs.add(curPath); else S.favs.delete(curPath);
+  saveFavs();
+  paintNpFav();
+  const t = typeof trackByPath === 'function' ? trackByPath(curPath) : null;
+  if (t && t._idx != null) {
+    document.querySelectorAll(`[data-fav="${t._idx}"]`).forEach((btn) => {
+      btn.classList.toggle('on', nowOn);
+      const useEl = btn.querySelector('use');
+      if (useEl) useEl.setAttribute('href', nowOn ? '#ico-heart-fill' : '#ico-heart');
+    });
+  }
+  if (S.page && S.page.name === 'liked') {
+    try { render(); } catch (e) { }
+  }
+};
+
+window.onMediaToggleLyrics = function (enabled, locked) {
+  S.overlayShown = !!enabled;
+  S.overlayLocked = !!(enabled && locked);
+  if (enabled) {
+    try { if (typeof pushOverlayStyle === 'function') pushOverlayStyle(); } catch (e) { }
+    try { if (typeof pushOverlay === 'function') pushOverlay(); } catch (e) { }
+  }
+  if (S.page && S.page.name === 'settings') {
+    try { render(); } catch (e) { }
+  }
+  if (S.sheet && S.sheet.kind === 'npset') {
+    try { if (typeof refreshOpenSheet === 'function') refreshOpenSheet(); } catch (e) { }
+  }
+};
+
 window.onLoudnessReady = function (path, lufs, peakDb, gainDb) {
   try {
     if (typeof _pendingLoudness !== 'undefined') _pendingLoudness.delete(path);
@@ -130,6 +169,8 @@ window.onLoudnessReady = function (path, lufs, peakDb, gainDb) {
         const st = JSON.parse(A.loudnessStats() || '{}');
         const c = Math.min(S.tracks.length, Number(st.cached) || 0);
         statEl.textContent = `已精确测算 ${c} / ${S.tracks.length} 首（支持 MP3/FLAC/M4A/OGG/WAV）`;
+        const barEl = document.getElementById('mobLoudnessMeterBar');
+        if (barEl && S.tracks.length) barEl.style.width = Math.round((c / S.tracks.length) * 100) + '%';
         const clearBtn = document.querySelector('[data-set-clearloud]');
         if (clearBtn) clearBtn.disabled = c === 0;
       } catch (e2) { }
@@ -256,8 +297,9 @@ window.onAndroidBack = function () {
   if (S.sheet && S.sheet.kind) { closeSheet(); return true; }   // 弹层最优先
   const npB = $('#np');
   if (!npB.classList.contains('hidden')) {
-    if (npB.classList.contains('mode-lyrics')) { npB.classList.remove('mode-lyrics'); return true; }
+    if (npB.classList.contains('mode-lyrics')) { npB.classList.remove('mode-lyrics'); if (typeof syncNpModeUi === 'function') syncNpModeUi(); return true; }
     npB.classList.add('hidden');
+    if (typeof syncSystemBars === 'function') syncSystemBars();
     return true;
   }
   if (S.page.name !== 'home' && S.page.name !== 'me') { goBack(); return true; }

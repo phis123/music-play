@@ -3,16 +3,23 @@ package com.phis.musicplay;
 import android.Manifest;
 import android.app.Activity;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.DisplayCutout;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.webkit.JavascriptInterface;
 import android.widget.FrameLayout;
+
+import java.util.Locale;
 
 public class MainActivity extends Activity {
 
@@ -22,18 +29,21 @@ public class MainActivity extends Activity {
     private Bridge bridge;
     private boolean isDebuggable = false;
     private volatile boolean destroyed = false;
+    private volatile float safeTopCss = 0f;
+    private volatile float safeBottomCss = 0f;
+    private volatile boolean pageReady = false;
+    private volatile boolean lastDarkBg = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // 状态栏与导航栏跟随当前主题（浅色 Studio Paper / 深色 Obsidian Vinyl）
-        Window w = getWindow();
-        w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        // Edge-to-edge 透明状态栏与导航栏，图标极性跟随主题与 #np 深色舞台
         boolean sysDark = (getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-        applySystemBars(sysDark);
+        lastDarkBg = sysDark;
+        setupEdgeToEdge(sysDark);
 
         isDebuggable = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0;
         if (isDebuggable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
@@ -79,6 +89,17 @@ public class MainActivity extends Activity {
                 return !allowUrl(url);
             }
 
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                pageReady = true;
+                injectSafeAreaInsets();
+                applySystemBars(lastDarkBg);
+                if (view != null) {
+                    view.requestApplyInsets();
+                }
+            }
+
             /** 开发期覆盖：外部目录 files/dev/ 下存在同名文件时优先使用它。
              *  这样改 JS/CSS 只要 adb push + 重启 App，不必重新安装（vivo 装包必须人工点确认）。
              *  正式使用时该目录不存在，行为与纯 assets 完全一致。 */
@@ -118,23 +139,109 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        web.setBackgroundColor(sysDark ? 0xFF0E0F13 : 0xFFF6F7F9);
+        web.setBackgroundColor(sysDark ? 0xFF0C1018 : 0xFFF5F5F8);
 
         bridge = new Bridge(this, web);
         web.addJavascriptInterface(bridge, "Android");
         web.addJavascriptInterface(new UiBridge(this), "AndroidUi");
 
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(sysDark ? 0xFF0E0F13 : 0xFFF6F7F9);
+        root.setBackgroundColor(sysDark ? 0xFF0C1018 : 0xFFF5F5F8);
         root.addView(web, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         setContentView(root);
+        attachSafeAreaInsetsListener(root);
 
         requestAudioPermission();
         webView = web;
         current = this;
         PlaybackService.start(this);
         web.loadUrl("file:///android_asset/index.html");
+    }
+
+    private void setupEdgeToEdge(boolean initialDarkBg) {
+        try {
+            Window w = getWindow();
+            if (w == null) return;
+            w.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                    | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            w.setStatusBarColor(Color.TRANSPARENT);
+            w.setNavigationBarColor(Color.TRANSPARENT);
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                WindowManager.LayoutParams lp = w.getAttributes();
+                lp.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                w.setAttributes(lp);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                w.setStatusBarContrastEnforced(false);
+                w.setNavigationBarContrastEnforced(false);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                w.setDecorFitsSystemWindows(false);
+            } else {
+                View decor = w.getDecorView();
+                int flags = decor.getSystemUiVisibility();
+                flags |= View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+                decor.setSystemUiVisibility(flags);
+            }
+            applySystemBars(initialDarkBg);
+        } catch (Throwable ignored) { }
+    }
+
+    private void attachSafeAreaInsetsListener(final View targetView) {
+        if (targetView == null) return;
+        targetView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int topPx;
+                int bottomPx;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Insets sys = insets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    topPx = sys.top;
+                    bottomPx = sys.bottom;
+                } else {
+                    topPx = insets.getSystemWindowInsetTop();
+                    bottomPx = insets.getSystemWindowInsetBottom();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        DisplayCutout cutout = insets.getDisplayCutout();
+                        if (cutout != null) {
+                            topPx = Math.max(topPx, cutout.getSafeInsetTop());
+                            bottomPx = Math.max(bottomPx, cutout.getSafeInsetBottom());
+                        }
+                    }
+                }
+                float density = getResources().getDisplayMetrics().density;
+                if (density <= 0f) density = 1f;
+                safeTopCss = topPx / density;
+                safeBottomCss = bottomPx / density;
+                injectSafeAreaInsets();
+                return insets;
+            }
+        });
+        targetView.requestApplyInsets();
+    }
+
+    public void injectSafeAreaInsets() {
+        if (!pageReady || destroyed || web == null) return;
+        final String js = String.format(
+                Locale.US,
+                "(function(){var s=document.documentElement.style;"
+                        + "s.setProperty('--safe-top','%.2fpx');"
+                        + "s.setProperty('--safe-t','%.2fpx');"
+                        + "s.setProperty('--safe-bottom','%.2fpx');"
+                        + "s.setProperty('--safe-b','%.2fpx');})();",
+                safeTopCss, safeTopCss, safeBottomCss, safeBottomCss);
+        runOnUiThread(() -> {
+            if (!destroyed && !isDestroyed() && web != null) {
+                web.evaluateJavascript(js, null);
+            }
+        });
     }
 
     private void requestAudioPermission() {
@@ -229,24 +336,52 @@ public class MainActivity extends Activity {
                 });
     }
 
-    public void applySystemBars(boolean dark) {
-        try {
-            Window w = getWindow();
-            int bg = dark ? 0xFF0E0F13 : 0xFFF6F7F9;
-            w.setStatusBarColor(bg);
-            w.setNavigationBarColor(bg);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                int flags = 0;
-                if (!dark) {
-                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+    /**
+     * 切换透明状态栏与导航栏图标极性：
+     * dark == true  (深色主题或 #np 播放页展开) -> 白色图标
+     * dark == false (浅色主题且 #np 关闭)      -> 深色图标
+     */
+    public void applySystemBars(final boolean dark) {
+        lastDarkBg = dark;
+        runOnUiThread(() -> {
+            try {
+                Window w = getWindow();
+                if (w == null) return;
+                w.setStatusBarColor(Color.TRANSPARENT);
+                w.setNavigationBarColor(Color.TRANSPARENT);
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowInsetsController ctrl = w.getInsetsController();
+                    if (ctrl != null) {
+                        int lightMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                        ctrl.setSystemBarsAppearance(dark ? 0 : lightMask, lightMask);
                     }
+                } else {
+                    View decor = w.getDecorView();
+                    int flags = decor.getSystemUiVisibility();
+                    flags |= View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+                    if (dark) {
+                        flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                        }
+                    } else {
+                        flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                        }
+                    }
+                    decor.setSystemUiVisibility(flags);
                 }
-                w.getDecorView().setSystemUiVisibility(flags);
-            }
-            if (web != null) web.setBackgroundColor(bg);
-        } catch (Throwable ignored) { }
+
+                if (web != null) {
+                    web.setBackgroundColor(dark ? 0xFF0C1018 : 0xFFF5F5F8);
+                }
+            } catch (Throwable ignored) { }
+        });
     }
 
     private static final class UiBridge {
@@ -254,7 +389,7 @@ public class MainActivity extends Activity {
         UiBridge(MainActivity act) { this.act = act; }
         @JavascriptInterface
         public void setDarkBars(final boolean dark) {
-            act.runOnUiThread(() -> act.applySystemBars(dark));
+            act.applySystemBars(dark);
         }
     }
 

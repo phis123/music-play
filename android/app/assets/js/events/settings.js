@@ -11,6 +11,14 @@ function handleSettingsClick(e) {
     cycleTheme();
     return true;
   }
+  if (e.target.closest('[data-quick-theme]')) {
+    e.stopPropagation();
+    const next = S.theme === 'ryo' ? 'ryo-dark' : 'ryo';
+    applyTheme(next);
+    render();
+    toast(next === 'ryo' ? '已切换：山田凉·晴' : '已切换：山田凉·夜');
+    return true;
+  }
   const themeBtn = e.target.closest('[data-theme-set]');
   if (themeBtn) {
     e.stopPropagation();
@@ -185,19 +193,28 @@ function handleSettingsClick(e) {
       }
       if (A.overlayShown && A.overlayShown()) {
         A.hideOverlay();
+        S.overlayShown = false;
+        S.overlayLocked = false;
         toast('悬浮歌词已关闭');
       } else {
         A.showOverlay();
+        S.overlayShown = true;
+        S.overlayLocked = false;
         pushOverlayStyle();
         pushOverlay();
         toast('悬浮歌词已开启');
       }
       refreshOpenSheet();
+      if (S.page && S.page.name === 'settings') render();
     } else if (act === 'lock') {
       if (!A || !A.overlayShown || !A.overlayShown()) { toast('请先开启悬浮歌词'); return true; }
-      const now = !(A.overlayLocked && A.overlayLocked());
-      if (A.overlayLock) A.overlayLock(now);
+      const curLocked = !!(A.isOverlayLocked ? A.isOverlayLocked() : (A.overlayLocked && A.overlayLocked()));
+      const now = !curLocked;
+      if (A.setOverlayLocked) A.setOverlayLocked(now);
+      else if (A.overlayLock) A.overlayLock(now);
+      S.overlayLocked = now;
       refreshOpenSheet();
+      if (S.page && S.page.name === 'settings') render();
       toast(now ? '已锁定触摸穿透' : '已解锁');
     }
     return true;
@@ -352,6 +369,50 @@ function bindInputAndKeyEvents() {
       const vEl = document.getElementById('mobMiniFloatBgVal');
       if (vEl) vEl.textContent = S.floatBgOpacity + '%';
       pushOverlayStyle(false);
+    }
+  });
+
+  document.addEventListener('change', (e) => {
+    if (e.target && e.target.matches && e.target.matches('input[data-set-norm-switch]')) {
+      S.normEnabled = !!e.target.checked;
+      try { localStorage.setItem('mob:normEnabled', S.normEnabled ? '1' : '0'); } catch (err) { }
+      applyCurrentTrackGain();
+      toast(S.normEnabled ? '已开启全局音量平衡' : '已关闭全局音量平衡');
+    } else if (e.target && e.target.matches && e.target.matches('input[data-set-overlay-switch]')) {
+      const wantOn = !!e.target.checked;
+      if (wantOn) {
+        if (!A || !A.overlayAllowed || !A.overlayAllowed()) {
+          e.target.checked = false;
+          toast('请先允许「显示在其他应用上层」');
+          if (A && A.overlaySettings) A.overlaySettings();
+          return;
+        }
+        if (A.showOverlay) A.showOverlay();
+        S.overlayShown = true;
+        S.overlayLocked = false;
+        pushOverlayStyle();
+        pushOverlay();
+        render();
+        toast('桌面歌词已开启，可拖动位置');
+      } else {
+        if (A && A.hideOverlay) A.hideOverlay();
+        S.overlayShown = false;
+        S.overlayLocked = false;
+        render();
+        toast('桌面歌词已关闭');
+      }
+    } else if (e.target && e.target.matches && e.target.matches('input[data-set-overlay-lock-switch]')) {
+      if (!A || !A.overlayShown || !A.overlayShown()) {
+        e.target.checked = false;
+        toast('请先开启桌面悬浮歌词');
+        return;
+      }
+      const lock = !!e.target.checked;
+      if (A.setOverlayLocked) A.setOverlayLocked(lock);
+      else if (A.overlayLock) A.overlayLock(lock);
+      S.overlayLocked = lock;
+      if (S.sheet && S.sheet.kind === 'npset') refreshOpenSheet();
+      toast(lock ? '桌面歌词已锁定穿透，可在通知栏解锁' : '桌面歌词已解锁，可拖动位置');
     }
   });
 }

@@ -1,15 +1,21 @@
 /**
  * core/theme.js — 主题解析与应用、封面取色氛围背景
- * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $ } from './dom.js'
 import { state } from './state.js'
 import { toast } from './ui.js'
 
+/* ---------------- 主题与封面氛围色引擎 ---------------- */
+const THEME_LABELS = {
+  light: '浅色',
+  dark: '深色',
+  ryo: '山田凉',
+  'ryo-dark': '山田凉·夜',
+  auto: '跟随系统',
+}
 
-/* ---------------- 主题与封面氛围色引擎 (Phase 2) ---------------- */
 export function resolveTheme(mode) {
-  if (mode === 'dark' || mode === 'light') return mode
+  if (mode === 'dark' || mode === 'light' || mode === 'ryo' || mode === 'ryo-dark') return mode
   try {
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
   } catch { return 'light' }
@@ -20,18 +26,26 @@ export function applyTheme(mode) {
   try { localStorage.setItem('desk:theme', state.theme) } catch { }
   const eff = resolveTheme(state.theme)
   document.documentElement.dataset.theme = eff
+  const label = THEME_LABELS[state.theme] || '浅色'
   const lbl = $('#themeLabel')
-  if (lbl) {
-    lbl.textContent = '外观：' + (state.theme === 'dark' ? '深色' : state.theme === 'light' ? '浅色' : '跟随系统')
+  if (lbl) lbl.textContent = '外观：' + label
+  const btn = $('#btnTheme')
+  if (btn) {
+    btn.title = '切换外观主题（当前：' + label + '）'
+    const useEl = btn.querySelector('use')
+    if (useEl) {
+      useEl.setAttribute('href', (eff === 'ryo' || eff === 'ryo-dark') ? '#ico-sparkle' : eff === 'dark' ? '#ico-moon' : '#ico-sun')
+    }
   }
 }
 
 export function cycleTheme() {
-  const next = state.theme === 'auto' ? 'dark' : state.theme === 'dark' ? 'light' : 'auto'
+  const order = ['light', 'dark', 'ryo', 'ryo-dark']
+  const idx = order.indexOf(state.theme)
+  const next = order[(idx + 1) % order.length]
   applyTheme(next)
-  toast('已切换外观：' + (next === 'dark' ? '深色模式' : next === 'light' ? '浅色模式' : '跟随系统'))
+  toast('已切换外观：' + (THEME_LABELS[next] || next))
 }
-
 
 export const _ambientCache = new Map()
 const AMBIENT_CACHE_MAX = 100
@@ -50,10 +64,9 @@ function setAmbientCache(k, rgb) {
 export function extractAmbientColor(url, cacheKey) {
   const reqId = ++_ambientReqId
   if (!url) {
-    document.documentElement.style.setProperty('--ambient-rgb', '236, 65, 65')
+    document.documentElement.style.setProperty('--ambient-rgb', '217, 27, 72')
     return
   }
-  // 以短路径为缓存键，避免把几百 KB 的 Base64 data: URL 长期钉在 Map 键里
   const key = cacheKey || (url.length <= 256 ? url : `len:${url.length}:${url.slice(0, 64)}:${url.slice(-32)}`)
   if (_ambientCache.has(key)) {
     const rgb = _ambientCache.get(key)
@@ -82,7 +95,7 @@ export function extractAmbientColor(url, cacheKey) {
           const w = 1 + sat * 3
           rSum += r * w; gSum += g * w; bSum += b * w; wSum += w
         }
-        let rgb = '236, 65, 65'
+        let rgb = '217, 27, 72'
         if (wSum > 0) {
           rgb = `${Math.round(rSum / wSum)}, ${Math.round(gSum / wSum)}, ${Math.round(bSum / wSum)}`
         }

@@ -31,7 +31,9 @@ function handleTopLevelClick(e) {
     return true;
   }
   if (e.target.closest('[data-np]') && !e.target.closest('#miniPlay') && !e.target.closest('#miniNext') && !e.target.closest('#miniQueue')) {
-    document.getElementById('np').classList.remove('hidden');
+    if (typeof openNpSheet === 'function') openNpSheet();
+    else document.getElementById('np').classList.remove('hidden');
+    if (typeof syncNpModeUi === 'function') syncNpModeUi();
     return true;
   }
   const tabBtn = e.target.closest('[data-tab]');
@@ -61,8 +63,8 @@ function handleTopLevelClick(e) {
     } else {
       document.querySelectorAll(`[data-fav="${favIdx}"]`).forEach((btn) => {
         btn.classList.toggle('on', nowOn);
-        const svg = btn.querySelector('svg');
-        if (svg) svg.setAttribute('fill', nowOn ? 'currentColor' : 'none');
+        const useEl = btn.querySelector('use');
+        if (useEl) useEl.setAttribute('href', nowOn ? '#ico-heart-fill' : '#ico-heart');
       });
     }
     return true;

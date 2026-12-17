@@ -206,6 +206,10 @@ public class Bridge {
     @JavascriptInterface public void seek(int ms) { PlaybackService s = svc(); if (s != null) s.seek(ms); }
     @JavascriptInterface public int position() { PlaybackService s = svc(); return s != null ? s.positionSec() : 0; }
     @JavascriptInterface public boolean isPlaying() { PlaybackService s = svc(); return s != null && s.isPlaying(); }
+    @JavascriptInterface public void setNotificationLike(boolean liked) {
+        PlaybackService s = PlaybackService.instance;
+        if (s != null) s.updateLiked(liked);
+    }
 
     // ---------------- 诊断 ----------------
     @JavascriptInterface
@@ -310,11 +314,29 @@ public class Bridge {
         }
     }
 
-    @JavascriptInterface public void showOverlay() { LyricsOverlay.get(act).show(); }
-    @JavascriptInterface public void hideOverlay() { LyricsOverlay.get(act).hide(); }
+    @JavascriptInterface public void showOverlay() {
+        LyricsOverlay.get(act).show();
+        PlaybackService s = PlaybackService.instance;
+        if (s != null) s.refresh();
+    }
+    @JavascriptInterface public void hideOverlay() {
+        LyricsOverlay.get(act).hide();
+        PlaybackService s = PlaybackService.instance;
+        if (s != null) s.refresh();
+    }
     @JavascriptInterface public boolean overlayShown() { return LyricsOverlay.get(act).isShowing(); }
-    @JavascriptInterface public void overlayLock(boolean v) { LyricsOverlay.get(act).setLocked(v); }
+    @JavascriptInterface public void overlayLock(boolean v) {
+        LyricsOverlay.get(act).setLocked(v, false);
+        PlaybackService s = PlaybackService.instance;
+        if (s != null) s.refresh();
+    }
     @JavascriptInterface public boolean overlayLocked() { return LyricsOverlay.get(act).isLocked(); }
+    @JavascriptInterface public boolean isOverlayLocked() { return LyricsOverlay.get(act).isLocked(); }
+    @JavascriptInterface public void setOverlayLocked(boolean locked) {
+        LyricsOverlay.get(act).setLocked(locked, false);
+        PlaybackService s = PlaybackService.instance;
+        if (s != null) s.refresh();
+    }
 
     @JavascriptInterface
     public void overlayColor(String hex) {
@@ -356,6 +378,18 @@ public class Bridge {
             PlaybackService s = svc();
             if (s != null) s.setGainDb(gainDb);
         });
+    }
+
+    /**
+     * 切换透明状态栏与导航栏图标极性（window.Android.setSystemBars）。
+     * darkBackground == true  -> 白色图标（深色主题或 #np 播放页展开）
+     * darkBackground == false -> 深色图标（浅色主题且 #np 收起）
+     */
+    @JavascriptInterface
+    public void setSystemBars(final boolean darkBackground) {
+        if (act instanceof MainActivity) {
+            ((MainActivity) act).applySystemBars(darkBackground);
+        }
     }
 
     @JavascriptInterface public String buildTag() { return PlaybackService.buildTagText; }

@@ -6,16 +6,43 @@
 window.MP = window.MP || {};
 
 function handleLibraryAndTrackClick(e) {
-  /* ---- 行内动作（必须排在 data-song 之前，否则会被当成播放） ---- */
+  /* ---- 行内动作与底部操作面板（必须排在 data-song 之前，否则会被当成播放） ---- */
+  const moreBtn = e.target.closest('[data-more]');
+  if (moreBtn) {
+    e.stopPropagation();
+    const mIdx = +moreBtn.dataset.more;
+    const t = S.tracks[mIdx];
+    if (t) openSheet('trackact', { track: t, idx: mIdx, plId: moreBtn.dataset.morePl || '' });
+    return true;
+  }
+  const srcTrackBtn = e.target.closest('[data-track-source]');
+  if (srcTrackBtn) {
+    e.stopPropagation();
+    const t = S.tracks[+srcTrackBtn.dataset.trackSource];
+    if (t) {
+      closeSheet();
+      openSourceSwitcher(t);
+    }
+    return true;
+  }
+  const infoTrackBtn = e.target.closest('[data-track-info]');
+  if (infoTrackBtn) {
+    e.stopPropagation();
+    const t = S.tracks[+infoTrackBtn.dataset.trackInfo];
+    if (t) openSheet('trackinfo', t);
+    return true;
+  }
   const qNextBtn = e.target.closest('[data-qnext]');
   if (qNextBtn) {
     e.stopPropagation();
     playNextInsert(S.tracks[+qNextBtn.dataset.qnext]);
+    if (qNextBtn.closest('#sheetDlg')) closeSheet();
     return true;
   }
   const plRm = e.target.closest('[data-plrm]');
   if (plRm) {
     e.stopPropagation();
+    if (plRm.closest('#sheetDlg')) closeSheet();
     removeFromPlaylist(S.playlists.find((x) => x.id === plRm.dataset.plrm), plRm.dataset.path);
     return true;
   }

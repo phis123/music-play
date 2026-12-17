@@ -50,6 +50,10 @@ function openNpSheet() {
   const npEl = document.getElementById('np');
   if (!npEl) return;
   npEl.classList.remove('hidden');
+  npEl.classList.toggle('playing', !!S.playing);
+  const stageEl = npEl.querySelector('.np-stage');
+  if (stageEl) stageEl.classList.toggle('playing', !!S.playing);
+  if (typeof syncSystemBars === 'function') syncSystemBars();
   const sec = S.pos || 0;
   const pct = S.dur ? Math.min(100, (sec / S.dur) * 100) : 0;
   const curEl = document.getElementById('npCur');
@@ -61,6 +65,7 @@ function openNpSheet() {
   }
   S.lyricIdx = -2;
   syncLyric(sec);
+  if (typeof refreshMarquees === 'function') refreshMarquees();
 }
 
 // mini 播放条 & 播放页控制

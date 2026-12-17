@@ -16,7 +16,7 @@ function applyStyle(save) {
     S.bgOpacity > 0 ? `rgba(18, 19, 24, ${(S.bgOpacity / 100).toFixed(2)})` : 'transparent'
   )
   $('#szVal').textContent = S.size
-  $$('.sw').forEach((el) => el.classList.toggle('on', el.dataset.c === S.color))
+  $$('.sw').forEach((el) => el.classList.toggle('on', el.dataset.c.toLowerCase() === S.color.toLowerCase()))
   if (save) {
     localStorage.setItem('lyColor', S.color)
     localStorage.setItem('lySize', String(S.size))
@@ -25,14 +25,17 @@ function applyStyle(save) {
   resize()
 }
 
-// 固定窗口高度：不再按内容动态改高度（会导致字幕抖动）
 function resize() {}
+
+function setLockIcon(locked) {
+  const useEl = $('#bLock use')
+  if (useEl) useEl.setAttribute('href', locked ? '#ico-lock' : '#ico-unlock')
+}
 
 let lastKey = ''
 let unlockLabel = 'Ctrl+Alt+L'
 let toastTimer = null
 
-// 锁定提示：出现 4 秒后自动消失
 function toast(msg, ms = 4000) {
   const h = $('#hint')
   if (!h) return
@@ -47,7 +50,7 @@ function apply(payload) {
   if (!payload) return
   const t = [payload.title, payload.artist].filter(Boolean).join(' · ')
   const key = t + '\u0001' + (payload.en || '') + '\u0001' + (payload.zh || '')
-  if (key === lastKey) return          // 内容没变就不动 DOM，避免重绘抖动
+  if (key === lastKey) return
   lastKey = key
   $('#title').textContent = t
   $('#en').textContent = payload.en || ''
@@ -65,6 +68,7 @@ window.api?.onFloatStyle?.((st) => {
 })
 window.api?.onFloatLocked?.((locked) => {
   document.body.classList.toggle('locked', !!locked)
+  setLockIcon(!!locked)
   if (locked) toast(`已锁定 · ${unlockLabel} 解锁`, 4000)
   else toast('已解锁，可拖动 / 点击', 1600)
 })
@@ -72,6 +76,7 @@ window.api?.onFloatKeyinfo?.((p) => {
   if (p && p.key) unlockLabel = p.key
   if (p && typeof p.locked === 'boolean' && p.locked) {
     document.body.classList.add('locked')
+    setLockIcon(true)
     toast(`已锁定 · ${unlockLabel} 解锁`, 4000)
   }
 })
@@ -81,6 +86,7 @@ $('#bNext')?.addEventListener('click', () => window.api.floatCmd('next'))
 $('#bClose')?.addEventListener('click', () => window.api.floatClose())
 $('#bLock')?.addEventListener('click', () => {
   document.body.classList.add('locked')
+  setLockIcon(true)
   toast(`已锁定 · ${unlockLabel} 解锁`, 4000)
   window.api.floatLock(true)
 })
@@ -90,7 +96,7 @@ $('#bStyle')?.addEventListener('click', (e) => {
   $('#panel').classList.toggle('hidden')
 })
 document.addEventListener('click', (e) => {
-  if (!$('#panel').contains(e.target) && e.target.id !== 'bStyle') $('#panel').classList.add('hidden')
+  if (!$('#panel').contains(e.target) && !e.target.closest('#bStyle')) $('#panel').classList.add('hidden')
 })
 
 $$('.sw').forEach((el) => el.addEventListener('click', () => {

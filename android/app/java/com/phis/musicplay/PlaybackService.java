@@ -17,11 +17,15 @@ import android.media.MediaMetadata;
 import android.media.MediaMetadataRetriever;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.Settings;
+import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -44,6 +48,8 @@ public class PlaybackService extends Service {
 
     public static final String CH_ID = "mp_playback";
     public static final int NOTI_ID = 1001;
+    public static final String ACTION_TOGGLE_LIKE = "ACTION_TOGGLE_LIKE";
+    public static final String ACTION_TOGGLE_LYRICS = "ACTION_TOGGLE_LYRICS";
     private static final int COVER_MAX_DIM = 512;
     private static final int MAX_COVER_DOWNLOAD_BYTES = 15 * 1024 * 1024;
 
@@ -79,6 +85,7 @@ public class PlaybackService extends Service {
                 }
             };
     private volatile boolean playing = false;
+    private volatile boolean curLiked = false;
     private volatile boolean preparing = false;
     private volatile boolean pendingFocusPause = false;
     private volatile boolean fgStarted = false;
@@ -90,7 +97,7 @@ public class PlaybackService extends Service {
     private String bgTaskTitle = "", bgTaskSub = "";
     private PowerManager.WakeLock bgWakeLock = null;
 
-    public static volatile String buildTagText = "2026-12-14.21:40-v1.0.15";
+    public static volatile String buildTagText = "2026-12-17.17:30-v1.0.16";
 
     /** 播放状态回调（Bridge 实现，用来推给网页） */
     public interface Listener {
@@ -237,7 +244,14 @@ public class PlaybackService extends Service {
             @Override public void onSkipToNext() { js("window.onMediaNext&&window.onMediaNext()"); }
             @Override public void onSkipToPrevious() { js("window.onMediaPrev&&window.onMediaPrev()"); }
             @Override public void onSeekTo(long pos) { seek((int) pos); }
-            @Override public void onPlayFromMediaId(String id, android.os.Bundle extras) { }
+            @Override public void onPlayFromMediaId(String id, Bundle extras) { }
+            @Override public void onCustomAction(String action, Bundle extras) {
+                if (ACTION_TOGGLE_LIKE.equals(action)) {
+                    handleToggleLike();
+                } else if (ACTION_TOGGLE_LYRICS.equals(action)) {
+                    handleToggleLyrics();
+                }
+            }
         });
         session.setActive(true);
         updateSession();
@@ -263,12 +277,35 @@ public class PlaybackService extends Service {
     /** 只刷新播放状态与位置（tick 每秒调用，开销很小；bitmap metadata 只在换曲时重建） */
     private void updatePlaybackStateOnly() {
         if (session == null) return;
+        boolean lyricsOn = false;
+        boolean lyricsLocked = false;
+        try {
+            LyricsOverlay ov = LyricsOverlay.get(this);
+            lyricsOn = ov.isShowing();
+            lyricsLocked = lyricsOn && ov.isLocked();
+        } catch (Throwable ignored) { }
+        int lyricsIcon = !lyricsOn
+                ? R.drawable.ic_notif_lyrics_off
+                : (lyricsLocked ? R.drawable.ic_notif_lyrics_locked : R.drawable.ic_notif_lyrics_on);
+        String lyricsLabel = !lyricsOn
+                ? "桌面歌词"
+                : (lyricsLocked ? "解锁/关闭" : "锁定歌词");
         PlaybackState.Builder st = new PlaybackState.Builder()
                 .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE |
                         PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SKIP_TO_NEXT |
                         PlaybackState.ACTION_SKIP_TO_PREVIOUS | PlaybackState.ACTION_SEEK_TO)
                 .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED,
-                        Math.max(0, lastPosMs), playing ? 1f : 0f);
+                        Math.max(0, lastPosMs), playing ? 1f : 0f)
+                .addCustomAction(new PlaybackState.CustomAction.Builder(
+                        ACTION_TOGGLE_LIKE,
+                        curLiked ? "取消喜欢" : "喜欢",
+                        curLiked ? R.drawable.ic_notif_heart_on : R.drawable.ic_notif_heart_off
+                ).build())
+                .addCustomAction(new PlaybackState.CustomAction.Builder(
+                        ACTION_TOGGLE_LYRICS,
+                        lyricsLabel,
+                        lyricsIcon
+                ).build());
         try { session.setPlaybackState(st.build()); } catch (Throwable ignored) { }
     }
 
@@ -441,6 +478,23 @@ public class PlaybackService extends Service {
         // 通知构建只使用已缓存的封面，绝不在主线程解码
         if (coverBmp != null) b.setLargeIcon(coverBmp);
 
+        boolean lyricsOn = false;
+        boolean lyricsLocked = false;
+        try {
+            LyricsOverlay ov = LyricsOverlay.get(this);
+            lyricsOn = ov.isShowing();
+            lyricsLocked = lyricsOn && ov.isLocked();
+        } catch (Throwable ignored) { }
+        int lyricsIcon = !lyricsOn
+                ? R.drawable.ic_notif_lyrics_off
+                : (lyricsLocked ? R.drawable.ic_notif_lyrics_locked : R.drawable.ic_notif_lyrics_on);
+        String lyricsLabel = !lyricsOn
+                ? "桌面歌词"
+                : (lyricsLocked ? "解锁/关闭" : "锁定歌词");
+        b.addAction(new Notification.Action.Builder(
+                curLiked ? R.drawable.ic_notif_heart_on : R.drawable.ic_notif_heart_off,
+                curLiked ? "取消喜欢" : "喜欢",
+                serviceIntent(ACTION_TOGGLE_LIKE)).build());
         b.addAction(new Notification.Action.Builder(
                 android.R.drawable.ic_media_previous, "上一首",
                 serviceIntent("PREV")).build());
@@ -450,16 +504,15 @@ public class PlaybackService extends Service {
         b.addAction(new Notification.Action.Builder(
                 android.R.drawable.ic_media_next, "下一首",
                 serviceIntent("NEXT")).build());
-        if (LyricsOverlay.get(this).isShowing() && LyricsOverlay.get(this).isLocked()) {
-            b.addAction(new Notification.Action.Builder(
-                    android.R.drawable.ic_lock_lock, "解锁歌词",
-                    serviceIntent("UNLOCK_LYRICS")).build());
-        }
+        b.addAction(new Notification.Action.Builder(
+                lyricsIcon,
+                lyricsLabel,
+                serviceIntent(ACTION_TOGGLE_LYRICS)).build());
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             b.setStyle(new Notification.MediaStyle()
                     .setMediaSession(session.getSessionToken())
-                    .setShowActionsInCompactView(0, 1, 2));
+                    .setShowActionsInCompactView(1, 2, 3));
         }
         return b.build();
     }
@@ -528,7 +581,73 @@ public class PlaybackService extends Service {
         return PendingIntent.getService(this, action.hashCode(), i, flags);
     }
 
-    public void refresh() { refreshNotification(); }
+    public void refresh() {
+        ui.post(() -> {
+            updatePlaybackStateOnly();
+            refreshNotification();
+        });
+    }
+
+    public void updateLiked(boolean liked) {
+        curLiked = liked;
+        ui.post(() -> {
+            updatePlaybackStateOnly();
+            refreshNotification();
+        });
+    }
+
+    private void handleToggleLike() {
+        curLiked = !curLiked;
+        ui.post(() -> {
+            updatePlaybackStateOnly();
+            refreshNotification();
+        });
+        js("window.onMediaToggleLike&&window.onMediaToggleLike()");
+    }
+
+    private void handleToggleLyrics() {
+        ui.post(() -> {
+            try {
+                LyricsOverlay ov = LyricsOverlay.get(this);
+                boolean enabled;
+                boolean locked;
+                if (!ov.isShowing()) {
+                    if (!LyricsOverlay.canDraw(this)) {
+                        Toast.makeText(this, "请先授予悬浮窗权限以开启桌面歌词", Toast.LENGTH_SHORT).show();
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            Intent perm = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:" + getPackageName()));
+                            perm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(perm);
+                        }
+                        return;
+                    }
+                    ov.show();
+                    enabled = true;
+                    locked = false;
+                    Toast.makeText(this, "桌面歌词已开启，可拖动位置", Toast.LENGTH_SHORT).show();
+                } else if (!ov.isLocked()) {
+                    ov.setLocked(true, false);
+                    enabled = true;
+                    locked = true;
+                    Toast.makeText(this, "桌面歌词已锁定穿透，再点一次关闭", Toast.LENGTH_SHORT).show();
+                } else {
+                    ov.hide();
+                    enabled = false;
+                    locked = false;
+                    Toast.makeText(this, "桌面歌词已关闭", Toast.LENGTH_SHORT).show();
+                }
+                ui.post(() -> {
+                    updatePlaybackStateOnly();
+                    refreshNotification();
+                });
+                js("window.onMediaToggleLyrics&&window.onMediaToggleLyrics("
+                        + (enabled ? "true" : "false") + "," + (locked ? "true" : "false") + ")");
+            } catch (Throwable t) {
+                Diag.write(TAG, "handleToggleLyrics 异常: " + t);
+            }
+        });
+    }
 
     private void refreshNotification() {
         try {
@@ -771,7 +890,11 @@ public class PlaybackService extends Service {
         String act = intent != null ? intent.getAction() : null;
         if ("UNLOCK_LYRICS".equals(act)) {
             LyricsOverlay.get(this).setLocked(false);
-            refreshNotification();
+            refresh();
+        } else if (ACTION_TOGGLE_LIKE.equals(act)) {
+            handleToggleLike();
+        } else if (ACTION_TOGGLE_LYRICS.equals(act)) {
+            handleToggleLyrics();
         } else if ("TOGGLE".equals(act)) {
             toggle();
         } else if ("NEXT".equals(act)) {

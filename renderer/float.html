@@ -1,22 +1,53 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: file: https: http:; media-src 'self' file: blob: data: https: http:; connect-src 'self' file:; font-src 'self' data:; object-src 'none'; base-uri 'self'">
 <title>悬浮歌词</title>
+<link rel="stylesheet" href="css/tokens.css">
 <link rel="stylesheet" href="css/float.css">
 </head>
-<body>
-  <div id="wrap">
+<body class="float-body">
+  <svg id="svgSprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" hidden>
+    <symbol id="ico-prev" viewBox="0 0 24 24" fill="currentColor" stroke="none">
+      <rect x="4.75" y="5.5" width="2.5" height="13" rx="1.25"/>
+      <path d="M18.1 5.95c.78-.48 1.78.08 1.78 1v10.1c0 .92-1 1.48-1.78 1l-8.38-5.05a1.17 1.17 0 0 1 0-2l8.38-5.05Z"/>
+    </symbol>
+    <symbol id="ico-next" viewBox="0 0 24 24" fill="currentColor" stroke="none">
+      <rect x="16.75" y="5.5" width="2.5" height="13" rx="1.25"/>
+      <path d="M5.9 5.95c-.78-.48-1.78.08-1.78 1v10.1c0 .92 1 1.48 1.78 1l8.38-5.05a1.17 1.17 0 0 0 0-2L5.9 5.95Z"/>
+    </symbol>
+    <symbol id="ico-palette" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 3.5a8.5 8.5 0 0 0 0 17h1.4a2.1 2.1 0 0 0 1.48-3.58 1.5 1.5 0 0 1 1.06-2.57H17.5a3 3 0 0 0 3-3A8.5 8.5 0 0 0 12 3.5Z"/>
+      <circle cx="8.25" cy="10.25" r="1" fill="currentColor" stroke="none"/>
+      <circle cx="11.75" cy="7.75" r="1" fill="currentColor" stroke="none"/>
+      <circle cx="15.75" cy="10" r="1" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="ico-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="5" y="11" width="14" height="9.5" rx="2.5"/>
+      <path d="M8.25 11V8a3.75 3.75 0 0 1 7.5 0v3"/>
+    </symbol>
+    <symbol id="ico-unlock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="5" y="11" width="14" height="9.5" rx="2.5"/>
+      <path d="M8.25 11V8a3.75 3.75 0 0 1 7.1-1.65"/>
+    </symbol>
+    <symbol id="ico-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m6.5 6.5 11 11"/>
+      <path d="m17.5 6.5-11 11"/>
+    </symbol>
+  </svg>
+
+  <div id="wrap" class="float-shell">
     <div class="drag" title="按住拖动"></div>
     <div class="bar">
       <span id="title"></span>
       <div class="ctrl">
-        <button id="bPrev" title="上一曲">⏮</button>
-        <button id="bNext" title="下一曲">⏭</button>
-        <button id="bStyle" title="颜色 / 字号">🎨</button>
-        <button id="bLock" title="锁定（鼠标穿透）">🔓</button>
-        <button id="bClose" title="关闭悬浮歌词">✕</button>
+        <button id="bPrev" type="button" title="上一曲" aria-label="上一曲"><svg class="ic ic--sm ic--solid"><use href="#ico-prev"/></svg></button>
+        <button id="bNext" type="button" title="下一曲" aria-label="下一曲"><svg class="ic ic--sm ic--solid"><use href="#ico-next"/></svg></button>
+        <span class="fl-sep" aria-hidden="true"></span>
+        <button id="bStyle" type="button" title="颜色 / 字号" aria-label="颜色与字号"><svg class="ic ic--sm"><use href="#ico-palette"/></svg></button>
+        <button id="bLock" type="button" title="锁定（鼠标穿透）" aria-label="锁定穿透"><svg class="ic ic--sm"><use href="#ico-unlock"/></svg></button>
+        <button id="bClose" type="button" class="fl-btn--close" title="关闭悬浮歌词" aria-label="关闭悬浮歌词"><svg class="ic ic--sm"><use href="#ico-close"/></svg></button>
       </div>
     </div>
 
@@ -31,9 +62,9 @@
         <div class="swatches">
           <i class="sw on" data-c="#ffffff" style="--c:#ffffff"></i>
           <i class="sw" data-c="#111114" style="--c:#111114"></i>
-          <i class="sw" data-c="#ec4141" style="--c:#ec4141"></i>
-          <i class="sw" data-c="#4da3ff" style="--c:#4da3ff"></i>
-          <i class="sw" data-c="#ffd54a" style="--c:#ffd54a"></i>
+          <i class="sw" data-c="#ff456e" style="--c:#ff456e"></i>
+          <i class="sw" data-c="#38bdf8" style="--c:#38bdf8"></i>
+          <i class="sw" data-c="#fde047" style="--c:#fde047"></i>
           <i class="sw" data-c="#4ade80" style="--c:#4ade80"></i>
           <i class="sw" data-c="#ff8ad4" style="--c:#ff8ad4"></i>
           <i class="sw" data-c="#c084fc" style="--c:#c084fc"></i>
@@ -41,9 +72,9 @@
       </div>
       <div class="row">
         <span class="lbl">字号</span>
-        <button id="szDown">A−</button>
-        <span id="szVal">22</span>
-        <button id="szUp">A＋</button>
+        <button id="szDown" type="button">A-</button>
+        <span id="szVal" class="tnum">22</span>
+        <button id="szUp" type="button">A+</button>
       </div>
     </div>
 

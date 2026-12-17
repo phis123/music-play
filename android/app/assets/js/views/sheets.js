@@ -1,5 +1,5 @@
 /*
- * views/sheets.js — 底部 <dialog> 弹层（操作面板/歌单/队列/调音抽屉，v2 统一 SVG 图标）。
+ * views/sheets.js — 底部 <dialog> 弹层（歌曲操作/歌曲信息/歌单/队列/更换声源/调音抽屉）。
  * 依赖：window.MP（本文件自行初始化）；无打包器，按 index.html 顺序加载。
  */
 'use strict';
@@ -12,6 +12,7 @@ function openSheet(kind, arg) {
   const dlg = sheetDlg();
   if (!dlg) { render(); return; }
   dlg.innerHTML = sheetHtml();
+  if (typeof paintCovers === 'function') paintCovers(dlg);
   if (!dlg.open) dlg.showModal();
   requestAnimationFrame(function () { dlg.classList.add('open'); });
   const inp = dlg.querySelector('#sheetInput');
@@ -37,6 +38,101 @@ function closeSheet() {
 function sheetHtml() {
   const sh = S.sheet;
   if (!sh || !sh.kind) return '';
+
+  /* ---- 歌曲行「···」操作面板 ---- */
+  if (sh.kind === 'trackact') {
+    const info = sh.arg || {};
+    const t = info.track;
+    const idx = info.idx != null ? info.idx : (t ? S.tracks.indexOf(t) : -1);
+    const plId = info.plId || '';
+    if (!t || idx < 0) return '';
+    const metaBits = [
+      esc(t.artist || '未知艺人'),
+      fmt(t.duration),
+      t.kbps ? (t.kbps + 'k') : '',
+      (t.loudnessMeasured && Number.isFinite(t.lufs)) ? (t.lufs.toFixed(1) + ' LUFS') : '',
+    ].filter(Boolean).join(' · ');
+    const plRmItem = plId
+      ? `<button class="sheet-act-item" type="button" data-plrm="${esc(plId)}" data-path="${esc(t.path)}">
+          <span class="sheet-act-ico">${ico('plrm', 'ico-sm')}</span>
+          <span class="sheet-act-lbl">移出当前歌单</span>
+        </button>`
+      : '';
+    return `<div class="sheet">
+      <div class="sheet-track-head">
+        <div class="sheet-track-cover" data-cover="${idx}"></div>
+        <div class="sheet-track-meta">
+          <div class="sheet-track-title">${esc(t.title || '未知标题')}</div>
+          <div class="sheet-track-sub">${metaBits}</div>
+        </div>
+      </div>
+      <div class="sheet-act-list">
+        <button class="sheet-act-item" type="button" data-qnext="${idx}">
+          <span class="sheet-act-ico">${ico('qnext', 'ico-sm')}</span>
+          <span class="sheet-act-lbl">下一首播放</span>
+        </button>
+        <button class="sheet-act-item" type="button" data-pladd="${idx}">
+          <span class="sheet-act-ico">${ico('pladd', 'ico-sm')}</span>
+          <span class="sheet-act-lbl">加入歌单</span>
+        </button>
+        ${plRmItem}
+        <button class="sheet-act-item" type="button" data-track-source="${idx}">
+          <span class="sheet-act-ico">${ico('swap', 'ico-sm')}</span>
+          <span class="sheet-act-lbl">一键更换声源</span>
+        </button>
+        <button class="sheet-act-item" type="button" data-track-info="${idx}">
+          <span class="sheet-act-ico">${ico('info', 'ico-sm')}</span>
+          <span class="sheet-act-lbl">歌曲信息与响度</span>
+        </button>
+        <div class="sheet-divider"></div>
+        <button class="sheet-act-item danger" type="button" data-del="${idx}">
+          <span class="sheet-act-ico">${ico('del', 'ico-sm')}</span>
+          <span class="sheet-act-lbl">从设备删除</span>
+        </button>
+      </div>
+      <div class="sheet-acts">
+        <button class="sheet-btn ghost" type="button" data-sheet-close="1">取消</button>
+      </div>
+    </div>`;
+  }
+
+  /* ---- 歌曲详情与响度遥测 ---- */
+  if (sh.kind === 'trackinfo') {
+    const t = sh.arg || {};
+    const userGain = typeof getUserTrackGain === 'function' ? getUserTrackGain(t.path || '') : 0;
+    const lufsTxt = (t.loudnessMeasured && Number.isFinite(t.lufs))
+      ? `${t.lufs.toFixed(1)} LUFS${Number.isFinite(t.peakDb) ? `（峰值 ${t.peakDb.toFixed(1)} dB）` : ''}`
+      : '尚未测算（可在设置中批量分析）';
+    const gainTxt = (t.loudnessMeasured && Number.isFinite(t.gainDb))
+      ? `自动 ${t.gainDb >= 0 ? '+' : ''}${t.gainDb.toFixed(1)} dB · 单曲微调 ${userGain >= 0 ? '+' : ''}${userGain.toFixed(1)} dB`
+      : `单曲微调 ${userGain >= 0 ? '+' : ''}${userGain.toFixed(1)} dB`;
+    const rows = [
+      ['歌名', t.title || '未知标题'],
+      ['歌手', t.artist || '未知艺人'],
+      ['专辑', t.album || '—'],
+      ['时长', fmt(t.duration)],
+      ['音质', t.kbps ? `${t.kbps} kbps` : '未知'],
+      ['实测响度', lufsTxt],
+      ['音量增益', gainTxt],
+      ['歌词状态', t.hasLrc ? '已匹配本地歌词' : '暂无本地歌词'],
+      ['文件路径', t.path || '—'],
+    ];
+    return `<div class="sheet">
+      <div class="sheet-head-row">
+        <div>
+          <div class="sheet-title">歌曲信息与响度</div>
+          <div class="sheet-dim">${esc(t.title || '未知标题')}</div>
+        </div>
+      </div>
+      <div class="info-kv-list">
+        ${rows.map(([k, v]) => `<div class="info-kv"><span class="info-k">${esc(k)}</span><span class="info-v">${esc(v)}</span></div>`).join('')}
+      </div>
+      <div class="sheet-acts">
+        <button class="sheet-btn ghost" type="button" data-sheet-close="1">关闭</button>
+      </div>
+    </div>`;
+  }
+
   if (sh.kind === 'queue') {
     const modeIcon = S.mode === 'shuffle' ? ico('shuffle', 'ico-xs') : ico('repeat', 'ico-xs');
     const modeText = S.mode === 'shuffle' ? '随机播放' : S.mode === 'one' ? '单曲循环' : '顺序循环';
@@ -51,20 +147,20 @@ function sheetHtml() {
           <div class="q-item-title">${esc(t.title || '未知标题')}</div>
           <div class="q-item-sub">${esc(t.artist || '未知艺人')} · ${fmt(t.duration)}</div>
         </div>
-        <button class="q-item-rm" data-q-rm="${i}" aria-label="从队列移除">${ico('close', 'ico-xs')}</button>
+        <button class="q-item-rm" type="button" data-q-rm="${i}" aria-label="从队列移除">${ico('close', 'ico-xs')}</button>
       </div>`;
     }).join('');
     return `<div class="sheet">
       <div class="sheet-head-row">
         <div class="sheet-title">播放队列 · ${S.queuePaths.length}</div>
         <div class="sheet-head-acts">
-          <button class="sheet-sub-btn" data-q-mode="1">${modeIcon}<span>${modeText}</span></button>
-          ${S.queuePaths.length ? '<button class="sheet-sub-btn danger" data-q-clear="1">清空</button>' : ''}
+          <button class="sheet-sub-btn" type="button" data-q-mode="1">${modeIcon}<span>${modeText}</span></button>
+          ${S.queuePaths.length ? '<button class="sheet-sub-btn danger" type="button" data-q-clear="1">清空</button>' : ''}
         </div>
       </div>
       <div class="q-list" id="qListBox">${items || '<div class="sheet-dim sheet-empty">队列还是空的，去选一首歌吧</div>'}</div>
       <div class="sheet-acts">
-        <button class="sheet-btn ghost" data-sheet-close="1">关闭</button>
+        <button class="sheet-btn ghost" type="button" data-sheet-close="1">关闭</button>
       </div>
     </div>`;
   }
@@ -107,8 +203,8 @@ function sheetHtml() {
             </div>
           </div>
           <div class="src-acts">
-            <button class="src-pv${isPv ? ' on' : ''}" data-src-pv="${idx}" ${sw.busyId ? 'disabled' : ''}>${ico(isPv ? 'pause' : 'play', 'ico-xs')}<span>${isPv ? '停止' : '试听'}</span></button>
-            <button class="src-use" data-src-use="${idx}" ${sw.busyId ? 'disabled' : ''}>${isBusy ? '替换中…' : '替换'}</button>
+            <button class="src-pv${isPv ? ' on' : ''}" type="button" data-src-pv="${idx}" ${sw.busyId ? 'disabled' : ''}>${ico(isPv ? 'pause' : 'play', 'ico-xs')}<span>${isPv ? '停止' : '试听'}</span></button>
+            <button class="src-use" type="button" data-src-use="${idx}" ${sw.busyId ? 'disabled' : ''}>${isBusy ? '替换中…' : '替换'}</button>
           </div>
         </div>`;
       }).join('');
@@ -127,7 +223,7 @@ function sheetHtml() {
       </div>
       <div class="src-search">
         <input id="srcKwInput" placeholder="输入歌名 / 歌手搜索声源" value="${esc(sw.kw)}">
-        <button class="dl-btn" id="srcKwGo" ${sw.loading || sw.busyId ? 'disabled' : ''}>搜索</button>
+        <button class="dl-btn" id="srcKwGo" type="button" ${sw.loading || sw.busyId ? 'disabled' : ''}>搜索</button>
       </div>
       <div id="srcDlBox" class="imp-q" style="${sw.busyId || sw.dlErr ? 'margin:0 0 8px' : 'display:none'}">
         <div class="imp-q-track"><div class="imp-q-bar" id="srcDlBar" style="width:${sw.dlPct || 0}%"></div></div>
@@ -135,8 +231,8 @@ function sheetHtml() {
       </div>
       <div class="src-list">${listHtml}</div>
       <div class="sheet-acts">
-        ${sw.prevId ? '<button class="sheet-btn ghost" data-src-restore="1">恢复原曲播放</button>' : ''}
-        <button class="sheet-btn ghost" data-sheet-close="1">关闭</button>
+        ${sw.prevId ? '<button class="sheet-btn ghost" type="button" data-src-restore="1">恢复原曲播放</button>' : ''}
+        <button class="sheet-btn ghost" type="button" data-sheet-close="1">关闭</button>
       </div>
     </div>`;
   }
@@ -156,7 +252,7 @@ function sheetHtml() {
       </div>
       <div class="err-list">${rows || '<div class="sheet-dim sheet-empty">暂无报错记录</div>'}</div>
       <div class="sheet-acts">
-        <button class="sheet-btn ghost" data-sheet-close="1">关闭</button>
+        <button class="sheet-btn ghost" type="button" data-sheet-close="1">关闭</button>
       </div>
     </div>`;
   }
@@ -170,7 +266,7 @@ function sheetHtml() {
       </div>
       <pre class="diag-pre">${esc(S.diagSnapshotText || '')}</pre>
       <div class="sheet-acts">
-        <button class="sheet-btn ghost" data-sheet-close="1">关闭</button>
+        <button class="sheet-btn ghost" type="button" data-sheet-close="1">关闭</button>
       </div>
     </div>`;
   }
@@ -181,7 +277,7 @@ function sheetHtml() {
     const { manualDb } = gainInfo;
     const offSec = ((S.offset || 0) / 1000).toFixed(1);
     const floatShown = !!(A && A.overlayShown && A.overlayShown());
-    const floatLocked = !!(A && A.overlayLocked && A.overlayLocked());
+    const floatLocked = floatShown && !!(A && ((A.isOverlayLocked && A.isOverlayLocked()) || (A.overlayLocked && A.overlayLocked())));
     const floatSwatches = ['#ffffff', '#e53945', '#4da3ff', '#ffd54a', '#4ade80', '#ff8ad4', '#c084fc'];
     return `<div class="sheet">
       <div class="sheet-head-row">
@@ -202,12 +298,12 @@ function sheetHtml() {
           <span id="mobMiniGainVal" class="npset-val">${manualDb > 0 ? '+' : ''}${manualDb.toFixed(1)}dB</span>
         </div>
         <div class="npset-chips">
-          <button class="npset-chip" data-npset-gain="-1.5">-1.5dB</button>
-          <button class="npset-chip" data-npset-gain="-0.5">-0.5dB</button>
-          <button class="npset-chip${manualDb === 0 ? ' on' : ''}" data-npset-gain="reset">归零</button>
-          <button class="npset-chip" data-npset-gain="0.5">+0.5dB</button>
-          <button class="npset-chip" data-npset-gain="1.5">+1.5dB</button>
-          <button class="npset-chip npset-chip-right${S.normEnabled ? ' on' : ''}" data-npset-normtoggle="1">${S.normEnabled ? '全局均衡:开' : '全局均衡:关'}</button>
+          <button class="npset-chip" type="button" data-npset-gain="-1.5">-1.5dB</button>
+          <button class="npset-chip" type="button" data-npset-gain="-0.5">-0.5dB</button>
+          <button class="npset-chip${manualDb === 0 ? ' on' : ''}" type="button" data-npset-gain="reset">归零</button>
+          <button class="npset-chip" type="button" data-npset-gain="0.5">+0.5dB</button>
+          <button class="npset-chip" type="button" data-npset-gain="1.5">+1.5dB</button>
+          <button class="npset-chip npset-chip-right${S.normEnabled ? ' on' : ''}" type="button" data-npset-normtoggle="1">${S.normEnabled ? '全局均衡:开' : '全局均衡:关'}</button>
         </div>
       </div>
 
@@ -221,11 +317,11 @@ function sheetHtml() {
           <input type="range" id="mobMiniOffRange" min="-5000" max="5000" step="100" value="${Math.max(-5000, Math.min(5000, S.offset || 0))}">
         </div>
         <div class="npset-chips">
-          <button class="npset-chip" data-npset-off="-500">-0.5s</button>
-          <button class="npset-chip" data-npset-off="-100">提前 0.1s</button>
-          <button class="npset-chip${!S.offset ? ' on' : ''}" data-npset-off="reset">重置</button>
-          <button class="npset-chip" data-npset-off="100">延后 0.1s</button>
-          <button class="npset-chip" data-npset-off="500">+0.5s</button>
+          <button class="npset-chip" type="button" data-npset-off="-500">-0.5s</button>
+          <button class="npset-chip" type="button" data-npset-off="-100">提前 0.1s</button>
+          <button class="npset-chip${!S.offset ? ' on' : ''}" type="button" data-npset-off="reset">重置</button>
+          <button class="npset-chip" type="button" data-npset-off="100">延后 0.1s</button>
+          <button class="npset-chip" type="button" data-npset-off="500">+0.5s</button>
         </div>
       </div>
 
@@ -233,8 +329,8 @@ function sheetHtml() {
         <div class="npset-head">
           <span class="npset-title">${ico('float', 'ico-xs')}<span>悬浮歌词</span></span>
           <div class="sheet-head-acts">
-            <button class="npset-chip${floatShown ? ' on' : ''}" data-npset-float="toggle">${floatShown ? '已开启' : '开启悬浮词'}</button>
-            <button class="npset-chip${floatLocked ? ' on' : ''}" data-npset-float="lock">${floatLocked ? '解锁穿透' : '锁定穿透'}</button>
+            <button class="npset-chip${floatShown ? ' on' : ''}" type="button" data-npset-float="toggle">${floatShown ? '已开启' : '开启悬浮词'}</button>
+            <button class="npset-chip${floatLocked ? ' on' : ''}" type="button" data-npset-float="lock">${floatLocked ? '解锁穿透' : '锁定穿透'}</button>
           </div>
         </div>
         <div class="npset-row">
@@ -256,7 +352,7 @@ function sheetHtml() {
       </div>
 
       <div class="sheet-acts">
-        <button class="sheet-btn ghost" data-sheet-close="1">完成</button>
+        <button class="sheet-btn ghost" type="button" data-sheet-close="1">完成</button>
       </div>
     </div>`;
   }
@@ -266,14 +362,14 @@ function sheetHtml() {
       <div class="sheet-title">调整曲库与下载目录</div>
       <div class="sheet-line">选择预设目录或在下方输入 <code>/sdcard/Music/</code> 下的子文件夹名：</div>
       <div class="npset-chips" style="margin:10px 0 12px">
-        <button class="npset-chip" data-dir-preset="music-play">默认 (Music/music-play)</button>
-        <button class="npset-chip" data-dir-preset="/storage/emulated/0/Music">系统 Music 根目录</button>
-        <button class="npset-chip" data-dir-preset="music-play-podcast">Music/music-play-podcast</button>
+        <button class="npset-chip" type="button" data-dir-preset="music-play">默认 (Music/music-play)</button>
+        <button class="npset-chip" type="button" data-dir-preset="/storage/emulated/0/Music">系统 Music 根目录</button>
+        <button class="npset-chip" type="button" data-dir-preset="music-play-podcast">Music/music-play-podcast</button>
       </div>
       <input id="sheetInput" class="sheet-input" placeholder="输入目录路径或子文件夹名" value="${esc(curRoot)}">
       <div class="sheet-acts">
-        <button class="sheet-btn ghost" data-sheet-close="1">取消</button>
-        <button class="sheet-btn" data-sheet-ok="1">保存并重新扫描</button>
+        <button class="sheet-btn ghost" type="button" data-sheet-close="1">取消</button>
+        <button class="sheet-btn" type="button" data-sheet-ok="1">保存并重新扫描</button>
       </div>
     </div>`;
   }
@@ -300,7 +396,7 @@ function sheetHtml() {
     okText = '去授权';
   } else if (sh.kind === 'addpl') {
     title = '加入歌单';
-    const rows = S.playlists.map((p) => `<button class="sheet-item" data-sheet-pl="${esc(p.id)}">
+    const rows = S.playlists.map((p) => `<button class="sheet-item" type="button" data-sheet-pl="${esc(p.id)}">
         <span class="sheet-item-t">${esc(p.name)}</span>
         <span class="sheet-item-s">${p.tracks.length} 首</span></button>`).join('');
     body = `<div class="sheet-list">${rows || '<div class="sheet-dim sheet-empty">还没有歌单</div>'}</div>`;
@@ -310,8 +406,8 @@ function sheetHtml() {
       <div class="sheet-title">${esc(title)}</div>
       ${body}
       <div class="sheet-acts">
-        <button class="sheet-btn ghost" data-sheet-close="1">取消</button>
-        <button class="sheet-btn" data-sheet-ok="1">${esc(okText)}</button>
+        <button class="sheet-btn ghost" type="button" data-sheet-close="1">取消</button>
+        <button class="sheet-btn" type="button" data-sheet-ok="1">${esc(okText)}</button>
       </div>
     </div>`;
 }

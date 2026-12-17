@@ -53,9 +53,9 @@ async function resolveAuthoritativeDuration(t) {
   return { dur: Math.round(+(t.duration || 0)), source: 'file' };
 }
 
-async function openSourceSwitcher() {
+async function openSourceSwitcher(targetTrack) {
   const curPath = S.queuePaths[S.cur];
-  const t = curPath ? trackByPath(curPath) : null;
+  const t = targetTrack || (curPath ? trackByPath(curPath) : null);
   if (!t) { toast('请先播放一首本地歌曲'); return; }
   const fa = typeof firstArtistClean === 'function' ? firstArtistClean(t.artist) : String(t.artist || '');
   const kw = [t.title, fa].filter(Boolean).join(' ').trim();

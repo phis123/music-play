@@ -6,11 +6,33 @@
 window.MP = window.MP || {};
 
 /* ---------------- 主题与封面氛围色引擎 ---------------- */
+const THEME_LABELS = {
+  light: '浅色',
+  dark: '深色',
+  ryo: '山田凉',
+  'ryo-dark': '山田凉·夜',
+  auto: '跟随系统',
+};
+
 function resolveTheme(mode) {
-  if (mode === 'dark' || mode === 'light') return mode;
+  if (mode === 'dark' || mode === 'light' || mode === 'ryo' || mode === 'ryo-dark') return mode;
   try {
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   } catch (e) { return 'light'; }
+}
+
+function syncSystemBars() {
+  const npEl = document.getElementById('np');
+  const isNpOpen = !!(npEl && !npEl.classList.contains('hidden'));
+  const eff = document.documentElement.dataset.theme || resolveTheme(S.theme);
+  const darkBg = isNpOpen || eff === 'dark' || eff === 'ryo-dark';
+  try {
+    if (window.Android && typeof window.Android.setSystemBars === 'function') {
+      window.Android.setSystemBars(darkBg);
+    } else if (window.AndroidUi && typeof window.AndroidUi.setDarkBars === 'function') {
+      window.AndroidUi.setDarkBars(darkBg);
+    }
+  } catch (e) { }
 }
 
 function applyTheme(mode) {
@@ -19,23 +41,24 @@ function applyTheme(mode) {
   const eff = resolveTheme(S.theme);
   document.documentElement.dataset.theme = eff;
   const meta = document.getElementById('metaThemeColor');
-  if (meta) meta.setAttribute('content', eff === 'dark' ? '#0e0f13' : '#f6f7f9');
-  try {
-    if (window.AndroidUi && typeof window.AndroidUi.setDarkBars === 'function') {
-      window.AndroidUi.setDarkBars(eff === 'dark');
-    }
-  } catch (e) { }
+  if (meta) {
+    const colorMap = { dark: '#0d0e12', light: '#f5f5f8', ryo: '#EFF5FC', 'ryo-dark': '#0D1522' };
+    meta.setAttribute('content', colorMap[eff] || '#f5f5f8');
+  }
+  syncSystemBars();
   const lbl = document.getElementById('railThemeLabel');
   if (lbl) {
-    lbl.textContent = '外观：' + (S.theme === 'dark' ? '深色' : S.theme === 'light' ? '浅色' : '跟随系统');
+    lbl.textContent = '外观：' + (THEME_LABELS[S.theme] || '浅色');
   }
 }
 
 function cycleTheme() {
-  const next = S.theme === 'auto' ? 'dark' : S.theme === 'dark' ? 'light' : 'auto';
+  const order = ['light', 'dark', 'ryo', 'ryo-dark'];
+  const idx = order.indexOf(S.theme);
+  const next = order[(idx + 1) % order.length];
   applyTheme(next);
-  if (S.page.name === 'me' || S.tab === 'me') render();
-  toast('已切换为：' + (next === 'dark' ? '深色模式' : next === 'light' ? '浅色模式' : '跟随系统'));
+  if (S.page.name === 'me' || S.tab === 'me' || S.page.name === 'settings' || S.page.name === 'home') render();
+  toast('已切换外观：' + (THEME_LABELS[next] || next));
 }
 
 const _ambientCache = new Map();
@@ -53,7 +76,7 @@ function _setAmbientCache(key, rgb) {
 
 function extractAmbientColor(url, cacheKey) {
   if (!url) {
-    document.documentElement.style.setProperty('--ambient-rgb', '236, 65, 65');
+    document.documentElement.style.setProperty('--ambient-rgb', '217, 27, 72');
     return;
   }
   const key = cacheKey || (url.length > 256 ? (url.slice(0, 96) + '#' + url.length) : url);
@@ -84,7 +107,7 @@ function extractAmbientColor(url, cacheKey) {
           const w = 1 + sat * 3;
           rSum += r * w; gSum += g * w; bSum += b * w; wSum += w;
         }
-        let rgb = '236, 65, 65';
+        let rgb = '217, 27, 72';
         if (wSum > 0) {
           const rr = Math.round(rSum / wSum), gg = Math.round(gSum / wSum), bb = Math.round(bSum / wSum);
           rgb = `${rr}, ${gg}, ${bb}`;

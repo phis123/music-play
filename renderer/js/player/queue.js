@@ -1,8 +1,7 @@
 /**
  * player/queue.js — 播放队列、三种播放模式、播放/切歌/会话恢复
- * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
-import { $, $$, ICON_PAUSE, ICON_PLAY, MODE_ICONS, audio, cleanTitle, fmt, toFileUrl } from '../core/dom.js'
+import { $, $$, ICON_PAUSE, ICON_PLAY, MODE_ICONS, audio, cleanTitle, fmt, safeCssUrl, toFileUrl } from '../core/dom.js'
 import { getTrackByPath, getTrackIndex, state } from '../core/state.js'
 import { getOffset, getRecent, incPlayCount, isFav, pushRecent, setOffset } from '../core/store.js'
 import { toast } from '../core/ui.js'
@@ -35,7 +34,12 @@ export function paintPlayMode() {
     btn.classList.toggle('on', state.mode !== 'loop')
     btn.title = '播放模式：' + mName
   }
-  if (ic) ic.innerHTML = MODE_ICONS[state.mode] || MODE_ICONS.loop
+  if (ic) {
+    const use = ic.querySelector('use')
+    const href = MODE_ICONS[state.mode] || MODE_ICONS.loop
+    if (use) use.setAttribute('href', href)
+    else ic.innerHTML = `<use href="${href}"/>`
+  }
   const qc = $('#pbQueueCount')
   if (qc) qc.textContent = state.queuePaths.length ? String(state.queuePaths.length) : ''
   const sub = $('#lpHeadSub')
@@ -72,11 +76,18 @@ export function applyVolume(v, muted) {
   try { localStorage.setItem('desk:vol', String(state.vol)) } catch { }
   const pct = state.muted ? 0 : Math.round(state.vol * 100)
   const r = $('#volRange')
-  if (r) r.value = String(pct)
+  if (r) {
+    r.value = String(pct)
+    r.style.setProperty('--pct', pct + '%')
+  }
   const p = $('#volPct')
   if (p) p.textContent = pct + '%'
   const b = $('#pbVol')
-  if (b) b.textContent = (state.muted || pct === 0) ? '🔇' : pct < 45 ? '🔉' : '🔊'
+  if (b) {
+    const href = (state.muted || pct === 0) ? '#ico-volume-x' : pct < 45 ? '#ico-volume-1' : '#ico-volume-2'
+    const use = b.querySelector('use')
+    if (use) use.setAttribute('href', href)
+  }
 }
 
 
@@ -144,7 +155,6 @@ export async function restorePlayerSession() {
 
 
 export function captureVisibleQueue(targetPath) {
-  // 优先直接读当前列表视图维护的 JS 数组，避免每次点歌遍历 738+ DOM 节点
   let paths = []
   if (Array.isArray(state.shownTracks) && state.shownTracks.length) {
     const hitInShown = state.shownTracks.findIndex((t) => t && t.path === targetPath)
@@ -235,6 +245,14 @@ export function play(i) {
 }
 
 
+function syncFavIcon(el, on) {
+  if (!el) return
+  el.classList.toggle('on', !!on)
+  const use = el.querySelector('use')
+  if (use) use.setAttribute('href', on ? '#ico-heart-fill' : '#ico-heart')
+}
+
+
 let _playToken = 0
 let _pendingMetaHandler = null
 
@@ -292,8 +310,8 @@ export async function playTrack(t, i, opts = {}) {
     }, 2000)
   }
   const favOn = isFav(t.path)
-  $('#pbFav')?.classList.toggle('on', favOn)
-  $('#lpFav')?.classList.toggle('on', favOn)
+  syncFavIcon($('#pbFav'), favOn)
+  syncFavIcon($('#lpFav'), favOn)
 
   const title = cleanTitle(t.title)
   $('#pbTitle').textContent = title
@@ -307,10 +325,13 @@ export async function playTrack(t, i, opts = {}) {
 
   setCover($('#pbCover'), '')
   setCover($('#lpCover'), '')
+  document.documentElement.style.setProperty('--cover-url', 'none')
   loadCover(t.path, (url) => {
     if (myToken !== _playToken) return
     setCover($('#pbCover'), url)
     setCover($('#lpCover'), url)
+    const safe = safeCssUrl(url)
+    document.documentElement.style.setProperty('--cover-url', safe ? `url("${safe}")` : 'none')
     if (typeof extractAmbientColor === 'function') extractAmbientColor(url, t.path)
   })
 
@@ -361,7 +382,6 @@ export function renderActiveRowInView() {
   const curTrack = state.tracks[state.cur]
   const curPath = curTrack ? curTrack.path : ''
   const paused = !audio || audio.paused
-  // O(1) 局部切换：只清除旧 active 行与点亮新 active 行，不遍历全列表 738+ 行
   $$('#view .track-row.active').forEach((el) => {
     const p = el.dataset.path || (el.dataset.i != null && state.tracks[+el.dataset.i] ? state.tracks[+el.dataset.i].path : '')
     if (!curPath || p !== curPath) {

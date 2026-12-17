@@ -18,14 +18,19 @@ function setCoverCache(key, val) {
 }
 
 let _jniCoverQueue = [];
-
 let _jniCoverRaf = 0;
 /** 本次会话内已确认取不到封面的曲目（不再反复排队；「重建歌手/封面」会清空） */
 const _coverMiss = new Set();
 
-function applyCoverBg(el, rawUrl) {
+function applyCoverBg(el, rawUrl, cacheKey) {
   const safe = typeof safeCssUrl === 'function' ? safeCssUrl(rawUrl) : String(rawUrl || '');
-  if (safe) el.style.backgroundImage = `url("${safe}")`;
+  if (safe) {
+    el.style.backgroundImage = `url("${safe}")`;
+    if (el.id === 'npCover') {
+      document.documentElement.style.setProperty('--cover-url', `url("${safe}")`);
+      if (typeof extractAmbientColor === 'function') extractAmbientColor(rawUrl, cacheKey);
+    }
+  }
 }
 
 function pumpJniCoverQueue() {
@@ -39,14 +44,14 @@ function pumpJniCoverQueue() {
     if (S.covers.has(key)) {
       const v = S.covers.get(key);
       setCoverCache(key, v);
-      if (v) applyCoverBg(item.el, v);
+      if (v) applyCoverBg(item.el, v, key);
       continue;
     }
     let data = '';
     try { data = A && A.cover ? A.cover(key) : ''; } catch (e) { data = ''; }
     if (data) {
       setCoverCache(key, data);
-      applyCoverBg(item.el, data);
+      applyCoverBg(item.el, data, key);
     } else {
       // 取不到就先记下来，不写进 S.covers（避免空串把「以后可能成功」永久锁死）
       _coverMiss.add(key);
@@ -64,12 +69,12 @@ function coverFor(t, el) {
   if (S.covers.has(key)) {
     const v = S.covers.get(key);
     setCoverCache(key, v);
-    if (v) applyCoverBg(el, v);
+    if (v) applyCoverBg(el, v, key);
     return;
   }
   if (t.cover) {
     setCoverCache(key, t.cover);
-    applyCoverBg(el, t.cover);
+    applyCoverBg(el, t.cover, key);
     return;
   }
   if (_coverMiss.has(key)) return;

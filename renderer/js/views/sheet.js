@@ -1,8 +1,7 @@
 /**
  * views/sheet.js — 播放队列抽屉与换声源弹窗
- * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
-import { $, audio, cleanTitle, esc, fmt, fmtPlays, safeCssUrl } from '../core/dom.js'
+import { $, audio, cleanTitle, esc, fmt, fmtPlays, ico, safeCssUrl } from '../core/dom.js'
 import { state } from '../core/state.js'
 import { toast } from '../core/ui.js'
 import { coverCache } from '../library/cover.js'
@@ -11,7 +10,7 @@ import { firstArtistClean } from '../library/import.js'
 import { playTrack, trackByPath } from '../player/queue.js'
 
 
-/* ---------------- 播放队列抽屉 & 播放页「更换声源」模态框 ---------------- */
+/* ---------------- 评分纯函数（保持与单元测试契约一致） ---------------- */
 export function normKeyRaw(s) {
   return String(s || '')
     .toLowerCase()
@@ -141,7 +140,8 @@ export function scoreVoiceCand(song, v) {
 
 export function sheetDialogHtml() {
   if (state.sheetKind === 'queue') {
-    const modeLabel = state.mode === 'shuffle' ? '🔀 随机播放' : state.mode === 'one' ? '🔂 单曲循环' : '🔁 顺序循环'
+    const modeIcon = state.mode === 'shuffle' ? 'shuffle' : state.mode === 'one' ? 'repeat-one' : 'repeat'
+    const modeText = state.mode === 'shuffle' ? '随机播放' : state.mode === 'one' ? '单曲循环' : '顺序循环'
     const paused = !audio || audio.paused
     const items = state.queuePaths.map((p, i) => {
       const t = trackByPath(p)
@@ -150,25 +150,23 @@ export function sheetDialogHtml() {
       const eq = isCur ? `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>` : ''
       return `<div class="q-item${isCur ? ' cur' : ''}" data-q-jump="${i}">
         <div class="q-item-main">
-          <div class="q-item-title">${eq}${i + 1}. ${esc(cleanTitle(t.title))}</div>
-          <div class="q-item-sub">${esc(t.artist || '未知艺人')} · ${fmt(t.duration || 0)}</div>
+          <div class="q-item-title">${eq}<span class="tnum">${i + 1}.</span> ${esc(cleanTitle(t.title))}</div>
+          <div class="q-item-sub">${esc(t.artist || '未知艺人')} · <span class="tnum">${fmt(t.duration || 0)}</span></div>
         </div>
-        <button class="q-item-rm" data-q-rm="${i}" title="从队列移除">✕</button>
+        <button class="q-item-rm" data-q-rm="${i}" title="从队列移除">${ico('close', 'ic--xs')}</button>
       </div>`
     }).join('')
     return `<div class="sheet-panel">
       <div class="sheet-head-row">
-        <div class="sheet-title">播放队列 (${state.queuePaths.length})</div>
-        <div style="display:flex;gap:8px">
-          <button class="sheet-sub-btn" data-q-mode="1">${modeLabel}</button>
+        <div class="sheet-title">播放队列 <span class="tnum">(${state.queuePaths.length})</span></div>
+        <div class="sheet-head-acts">
+          <button class="sheet-sub-btn" data-q-mode="1">${ico(modeIcon, 'ic--xs')}<span>${modeText}</span></button>
           <button class="sheet-sub-btn danger" data-q-clear="1">清空</button>
+          <button class="sheet-close-btn" data-sheet-close="1" title="关闭">${ico('close', 'ic--sm')}</button>
         </div>
       </div>
       <div class="q-list" id="qListBox">
         ${items || '<div class="search-hint">播放队列为空</div>'}
-      </div>
-      <div style="display:flex;justify-content:flex-end">
-        <button class="ask-btn ghost" data-sheet-close="1">关闭</button>
       </div>
     </div>`
   }
@@ -179,7 +177,7 @@ export function sheetDialogHtml() {
     const listHtml = sw.loading
       ? '<div class="search-hint">正在搜索匹配播客声源…</div>'
       : sw.err
-        ? `<div class="search-hint" style="color:var(--red)">${esc(sw.err)}</div>`
+        ? `<div class="search-hint" style="color:var(--accent)">${esc(sw.err)}</div>`
         : !sw.cands.length
           ? '<div class="search-hint">未找到可用声源，可修改上方关键词重试</div>'
           : sw.cands.map((c, i) => {
@@ -191,21 +189,21 @@ export function sheetDialogHtml() {
                 ? `<span class="src-tag warn">${esc(c.why || '时长不符')}</span>`
                 : gapAbs <= 3
                   ? '<span class="src-tag">时长一致 · 推荐</span>'
-                  : `<span class="src-tag">差 ${(c.gap > 0 ? '+' : '-') + fmt(gapAbs)}</span>`
+                  : `<span class="src-tag tnum">差 ${(c.gap > 0 ? '+' : '-') + fmt(gapAbs)}</span>`
               const safeCov = safeCssUrl(v.cover)
               return `<div class="src-item${i === 0 && !c.bad ? ' best' : ''}">
-                <div class="src-cover"${safeCov ? ` style="background-image:url('${esc(safeCov)}')"` : ''}></div>
+                <div class="src-cover cover-box"${safeCov ? ` style="background-image:url('${esc(safeCov)}')"` : ''}></div>
                 <div class="src-main">
                   <div class="src-title">${esc(String(v.title || '未命名声源').replace(/^声音[:：]?\s*/, ''))}</div>
                   <div class="src-sub">
                     <span>${esc([v.dj ? 'by ' + v.dj : '', v.radio || '未知电台'].filter(Boolean).join(' · '))}</span>
-                    <span>· ${fmt(v.duration)}</span>
-                    <span>· ${fmtPlays(v.plays)}播放</span>
+                    <span class="tnum">· ${fmt(v.duration)}</span>
+                    <span class="tnum">· ${fmtPlays(v.plays)}播放</span>
                     ${tagHtml}
                   </div>
                 </div>
                 <div class="src-acts">
-                  <button class="src-pv${isPv ? ' on' : ''}" data-src-pv="${i}">${isPv ? '❚❚ 停止' : '▶ 试听'}</button>
+                  <button class="src-pv${isPv ? ' on' : ''}" data-src-pv="${i}">${ico(isPv ? 'pause' : 'play', 'ic--xs ic--solid')}<span>${isPv ? '停止' : '试听'}</span></button>
                   <button class="src-use" data-src-use="${i}" ${busy ? 'disabled' : ''}>${busy ? '替换中…' : '选用替换'}</button>
                 </div>
               </div>`
@@ -219,9 +217,12 @@ export function sheetDialogHtml() {
       <div class="sheet-head-row">
         <div>
           <div class="sheet-title">更换声源</div>
-          <div class="sheet-sub" style="margin-top:2px">${esc(cleanTitle(t.title || '未知歌曲'))} — ${esc(t.artist || '未知艺人')}（${durDesc}）</div>
+          <div class="sheet-sub">${esc(cleanTitle(t.title || '未知歌曲'))} — ${esc(t.artist || '未知艺人')}（${durDesc}）</div>
         </div>
-        ${sw.prevId ? '<button class="sheet-sub-btn" data-src-restore="1">恢复原曲</button>' : ''}
+        <div class="sheet-head-acts">
+          ${sw.prevId ? '<button class="sheet-sub-btn" data-src-restore="1">恢复原曲</button>' : ''}
+          <button class="sheet-close-btn" data-sheet-close="1" title="关闭">${ico('close', 'ic--sm')}</button>
+        </div>
       </div>
       <div class="src-search">
         <input id="srcKwInput" type="search" value="${esc(sw.kw || '')}" placeholder="输入歌名 / 歌手重新搜索声源">
@@ -229,10 +230,10 @@ export function sheetDialogHtml() {
       </div>
       <div id="srcDlBox" class="imp-q" style="${sw.busyId || sw.dlErr ? 'margin:0 0 8px' : 'display:none'}">
         <div class="imp-q-track"><div class="imp-q-bar" id="srcDlBar" style="width:${sw.dlPct || 40}%"></div></div>
-        <div class="imp-q-text" id="srcDlText" style="${sw.dlErr ? 'color:var(--red)' : ''}">${esc(sw.dlErr || sw.dlText || '正在下载高音质声源并替换本地音频…')}</div>
+        <div class="imp-q-text" id="srcDlText" style="${sw.dlErr ? 'color:var(--accent)' : ''}">${esc(sw.dlErr || sw.dlText || '正在下载高音质声源并替换本地音频…')}</div>
       </div>
       <div class="src-list">${listHtml}</div>
-      <div style="display:flex;justify-content:flex-end">
+      <div class="sheet-foot">
         <button class="ask-btn ghost" data-sheet-close="1">关闭</button>
       </div>
     </div>`
@@ -241,18 +242,19 @@ export function sheetDialogHtml() {
     const errs = (state.task && state.task.errors) || []
     const rows = errs.map((er, i) => `
       <div class="err-item">
-        <div class="err-item-t">${i + 1}. ${esc(er.name)}</div>
+        <div class="err-item-t"><span class="tnum">${i + 1}.</span> ${esc(er.name)}</div>
         <div class="err-item-s">${esc(er.reason)}</div>
       </div>`).join('')
     return `<div class="sheet-panel">
       <div class="sheet-head-row">
         <div>
-          <div class="sheet-title">任务报错与异常详情 (${errs.length})</div>
-          <div class="sheet-sub" style="margin-top:2px">${esc(state.task.title || '')}</div>
+          <div class="sheet-title">任务报错与异常详情 <span class="tnum">(${errs.length})</span></div>
+          <div class="sheet-sub">${esc(state.task.title || '')}</div>
         </div>
+        <button class="sheet-close-btn" data-sheet-close="1" title="关闭">${ico('close', 'ic--sm')}</button>
       </div>
       <div class="err-list">${rows || '<div class="search-hint">暂无报错记录</div>'}</div>
-      <div style="display:flex;justify-content:flex-end">
+      <div class="sheet-foot">
         <button class="ask-btn ghost" data-sheet-close="1">关闭</button>
       </div>
     </div>`
@@ -264,6 +266,8 @@ export function sheetDialogHtml() {
 export function renderSheetDialog() {
   const dlg = $('#sheetDlg')
   if (!dlg || !state.sheetKind) return
+  dlg.classList.toggle('is-drawer', state.sheetKind === 'queue')
+  dlg.classList.toggle('is-modal', state.sheetKind !== 'queue')
   dlg.innerHTML = sheetDialogHtml()
   if (!dlg.open) dlg.showModal()
 }

@@ -6,7 +6,7 @@
  * 只能通过本模块导出的函数操作窗口，不再直接持有 win / floatWin 引用。
  * verifyIpc 放在这里是因为它需要当前窗口引用与两个页面路径（index.html / float.html）。
  */
-const { BrowserWindow, screen, globalShortcut, Tray, Menu, nativeImage, shell, app } = require('electron')
+const { BrowserWindow, screen, globalShortcut, Tray, Menu, nativeImage, nativeTheme, shell, app } = require('electron')
 const path = require('path')
 const fs = require('fs')
 const {
@@ -78,7 +78,7 @@ function createMainWindow() {
     width: 1200, height: 780,
     minWidth: 960, minHeight: 620,
     frame: false,
-    backgroundColor: '#ffffff',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#0D0E12' : '#F5F5F8',
     show: false,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {

@@ -1,8 +1,7 @@
 /**
  * views/lists.js — 列表类视图（歌单/喜欢/最近/本地）与行渲染、行内动作
- * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
-import { $, $$, audio, cleanTitle, esc, fmt } from '../core/dom.js'
+import { $, $$, audio, cleanTitle, esc, fmt, ico } from '../core/dom.js'
 import { getTrackByPath, getTrackIndex, setTracks, state } from '../core/state.js'
 import { FAV_DIR, favSet, getPlaylists, getRecent, isFav, saveFavSet, savePlaylists } from '../core/store.js'
 import { askConfirm, askText, toast } from '../core/ui.js'
@@ -16,8 +15,8 @@ export function renderSidebar() {
   const el = document.getElementById('plList')
   if (!el) return
   el.innerHTML = getPlaylists().map((p) =>
-    `<a class="nav-item" data-route="#/playlist/${p.id}"><span class="ico">▸</span>` +
-    `<span class="pl-name">${esc(p.name)}</span><span class="pl-n">${p.tracks.length}</span></a>`
+    `<a class="nav-item" data-route="#/playlist/${p.id}" data-tooltip="${esc(p.name)}">${ico('playlist', 'ic--sm')}` +
+    `<span class="pl-name">${esc(p.name)}</span><span class="pl-n tnum">${p.tracks.length}</span></a>`
   ).join('')
   el.querySelectorAll('.nav-item').forEach((a) => {
     a.addEventListener('click', () => { location.hash = a.dataset.route })
@@ -37,8 +36,8 @@ export function openAddMenu(t, anchor) {
   menu.id = 'addMenu'
   menu.className = 'add-menu'
   menu.innerHTML = '<div class="am-title">加入歌单</div>' +
-    list.map((p) => `<button data-pl="${p.id}">${esc(p.name)}<span class="am-n">${p.tracks.length}</span></button>`).join('') +
-    '<button data-pl-new="1" class="am-new">＋ 新建歌单</button>'
+    list.map((p) => `<button data-pl="${p.id}"><span>${esc(p.name)}</span><span class="am-n tnum">${p.tracks.length}</span></button>`).join('') +
+    `<button data-pl-new="1" class="am-new">${ico('plus', 'ic--xs')}<span>新建歌单</span></button>`
   document.body.appendChild(menu)
   const r = anchor.getBoundingClientRect()
   menu.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 230)) + 'px'
@@ -72,7 +71,6 @@ export function openAddMenu(t, anchor) {
 }
 
 
-/* ---------------- Hero 顶栏 + 列表页内筛选排序 + 曲库体检 (Phase 2 & 3) ---------------- */
 export function totalDurStr(list) {
   const sec = (list || []).reduce((acc, t) => acc + (+(t && t.duration) || 0), 0)
   const mins = Math.round(sec / 60)
@@ -101,7 +99,7 @@ export function filterAndSortTracks(list) {
 export function heroCardHtml({ title, sub, firstTrack, actsHtml }) {
   const covIdx = firstTrack ? getTrackIndex(firstTrack.path) : -1
   return `<div class="hero-card">
-    <div class="hero-cover" ${covIdx >= 0 ? `data-rowcov="${covIdx}"` : ''}>${covIdx < 0 ? '♪' : ''}</div>
+    <div class="hero-cover cover-box" ${covIdx >= 0 ? `data-rowcov="${covIdx}"` : ''}>${covIdx < 0 ? ico('disc', 'ic--lg') : ''}</div>
     <div class="hero-main">
       <div class="hero-title">${esc(title)}</div>
       <div class="hero-sub">${esc(sub)}</div>
@@ -122,7 +120,7 @@ export function listToolbarHtml() {
   ]
   return `<div class="list-toolbar">
     <div class="list-filter">
-      <span>🔍</span>
+      ${ico('search', 'ic--sm')}
       <input id="listFilterInput" type="search" placeholder="在当前列表中筛选歌名/歌手…" value="${esc(state.listFilter)}">
     </div>
     <div class="list-sorts">
@@ -159,14 +157,14 @@ function renderListSliceHtml(slice, startOffset, isPlaylist) {
       const isCur = idx >= 0 && state.cur === idx
       const eq = isCur ? `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>` : ''
       return `<div class="track-row${isCur ? ' active' : ''}" data-path="${esc(t.path)}" ${idx >= 0 ? `data-i="${idx}"` : ''}>
-        <div class="idx">${startOffset + k + 1}</div>
-        <div class="cov" ${idx >= 0 ? `data-rowcov="${idx}"` : ''}></div>
-        <div class="tt">${eq}${esc(cleanTitle(t.title))}</div>
+        <div class="idx"><span class="idx-num tnum">${startOffset + k + 1}</span><span class="idx-play">${ico('play', 'ic--xs ic--solid')}</span></div>
+        <div class="cov cover-box" ${idx >= 0 ? `data-rowcov="${idx}"` : ''}></div>
+        <div class="tt">${eq}<span class="tt-text">${esc(cleanTitle(t.title))}</span></div>
         <div class="ar">${esc(t.artist || '未知艺人')}</div>
-        <div class="du">${fmt(t.duration || 0)}</div>
+        <div class="du tnum">${fmt(t.duration || 0)}</div>
         <div class="row-acts">
-          ${idx >= 0 ? `<button class="act" data-qnext="${idx}" title="下一首播放">↷</button>` : ''}
-          <button class="act" data-plrm-path="${esc(t.path)}" title="移出歌单">✕</button>
+          ${idx >= 0 ? `<button class="act" data-qnext="${idx}" title="下一首播放">${ico('qnext', 'ic--sm')}</button>` : ''}
+          <button class="act del" data-plrm-path="${esc(t.path)}" title="移出歌单">${ico('close', 'ic--sm')}</button>
         </div>
       </div>`
     }).join('')
@@ -175,11 +173,11 @@ function renderListSliceHtml(slice, startOffset, isPlaylist) {
     const idx = getTrackIndex(t.path)
     if (idx >= 0) return trackRowHtml(state.tracks[idx], idx, startOffset + k + 1)
     return `<div class="track-row" data-path="${esc(t.path)}">
-      <div class="idx">${startOffset + k + 1}</div>
-      <div class="cov"></div>
-      <div class="tt">${esc(cleanTitle(t.title))}</div>
+      <div class="idx"><span class="idx-num tnum">${startOffset + k + 1}</span><span class="idx-play">${ico('play', 'ic--xs ic--solid')}</span></div>
+      <div class="cov cover-box"></div>
+      <div class="tt"><span class="tt-text">${esc(cleanTitle(t.title))}</span></div>
       <div class="ar">${esc(t.artist || '未知艺人')}</div>
-      <div class="du">${fmt(t.duration || 0)}</div>
+      <div class="du tnum">${fmt(t.duration || 0)}</div>
       <div class="row-acts"></div>
     </div>`
   }).join('')
@@ -250,15 +248,27 @@ export function viewPlaylist(id) {
     sub: `共 ${pl.tracks.length} 首${totalDurStr(base)}`,
     firstTrack: base[0],
     actsHtml: `
-      <button class="btn-sm primary" data-list-playall="1">▶ 播放全部</button>
-      <button class="btn-sm" data-list-shuffle="1">🔀 随机播放</button>
+      <button class="btn-sm primary" data-list-playall="1">${ico('play', 'ic--xs ic--solid')}<span>播放全部</span></button>
+      <button class="btn-sm" data-list-shuffle="1">${ico('shuffle', 'ic--xs')}<span>随机播放</span></button>
       <button class="btn-sm" id="plRename">重命名</button>
       <button class="btn-sm" id="plDel">删除歌单</button>`,
   })
   if (!pl.tracks.length) {
-    return hero + `<div class="empty-note"><div class="big">这个歌单还没有歌曲</div><div>点歌曲右边的 ＋ 加入歌单</div></div>`
+    return hero + `<div class="empty-state">
+      <div class="empty-medallion">${ico('playlist', 'ic--lg')}</div>
+      <div class="empty-title">这个歌单还没有歌曲</div>
+      <div class="empty-desc">点击歌曲行右侧的加号按钮即可添加到此歌单</div>
+    </div>`
   }
   return hero + listToolbarHtml() + `<div id="listBody">${renderCurrentListRowsHtml()}</div>`
+}
+
+
+function syncHeartEl(el, on) {
+  if (!el) return
+  el.classList.toggle('on', !!on)
+  const use = el.querySelector('use')
+  if (use) use.setAttribute('href', on ? '#ico-heart-fill' : '#ico-heart')
 }
 
 
@@ -271,7 +281,6 @@ export async function toggleFav(t) {
   if (on) set.add(t.path); else set.delete(t.path)
   saveFavSet(set)
 
-  // 就地同步 state.tracks 中的「我喜欢的音乐」副本，免去全库 rescan() + 全页 render()
   const curTrack = state.tracks[state.cur]
   const curPath = curTrack ? curTrack.path : ''
   let indicesShifted = false
@@ -290,14 +299,13 @@ export async function toggleFav(t) {
     }
   }
 
-  // 就地刷新底栏、歌词页与当前列表中的心形状态
   if (curPath && curPath === t.path) {
-    $('#pbFav')?.classList.toggle('on', on)
-    $('#lpFav')?.classList.toggle('on', on)
+    syncHeartEl($('#pbFav'), on)
+    syncHeartEl($('#lpFav'), on)
   }
   const idx = getTrackIndex(t.path)
   if (idx >= 0) {
-    $$(`[data-fav="${idx}"]`).forEach((btn) => btn.classList.toggle('on', on))
+    $$(`[data-fav="${idx}"]`).forEach((btn) => syncHeartEl(btn, on))
   }
   if (location.hash === '#/liked') {
     const list = favTracks()
@@ -308,7 +316,6 @@ export async function toggleFav(t) {
       updateListBody()
     }
   } else if (indicesShifted) {
-    // 若移除了数组中间的副本导致后续行 data-i 偏移，刷新当前含行索引的视图（无 rescan）
     if ($('#listBody')) updateListBody()
     else if ($('#homeSearchBody')) updateHomeSearchBody()
     else if (document.querySelector('#view [data-i]')) render()
@@ -340,31 +347,38 @@ export function viewLiked() {
     sub: `共 ${list.length} 首${totalDurStr(list)} · ${state.root}\\${FAV_DIR}`,
     firstTrack: list[0],
     actsHtml: `
-      <button class="btn-sm primary" data-list-playall="1">▶ 播放全部</button>
-      <button class="btn-sm" data-list-shuffle="1">🔀 随机播放</button>`,
+      <button class="btn-sm primary" data-list-playall="1">${ico('play', 'ic--xs ic--solid')}<span>播放全部</span></button>
+      <button class="btn-sm" data-list-shuffle="1">${ico('shuffle', 'ic--xs')}<span>随机播放</span></button>`,
   })
-  if (!list.length) return hero + `<div class="empty-note"><div class="big">还没有喜欢的歌曲</div><div>点歌曲右边的 ♥ 收藏，文件会同步到「${FAV_DIR}」文件夹</div></div>`
+  if (!list.length) {
+    return hero + `<div class="empty-state">
+      <div class="empty-medallion">${ico('heart', 'ic--lg')}</div>
+      <div class="empty-title">还没有喜欢的歌曲</div>
+      <div class="empty-desc">点击歌曲行右侧的红心收藏，文件会自动同步到「${FAV_DIR}」文件夹</div>
+    </div>`
+  }
   return hero + listToolbarHtml() + `<div id="listBody">${renderCurrentListRowsHtml()}</div>`
 }
 
 
-/* ---------------- 行模板（带 下一首播放 / ♥ / ＋ / 删） ---------------- */
+/* ---------------- 行模板（统一 SVG 动作按钮） ---------------- */
 export function trackRowHtml(t, idx, no) {
   const isCur = state.cur === idx && idx >= 0
   const paused = !audio || audio.paused
   const eq = isCur ? `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>` : ''
+  const fav = isFav(t.path)
   return `
     <div class="track-row${isCur ? ' active' : ''}" data-i="${idx}" data-path="${esc(t.path)}">
-      <div class="idx">${no != null ? no : idx + 1}</div>
-      <div class="cov" data-rowcov="${idx}"></div>
-      <div class="tt">${eq}${esc(cleanTitle(t.title))}${t.hasLrc ? '<span class="badge">词</span>' : ''}${t.bitrate ? `<span class="badge kbps-badge">${t.bitrate}k</span>` : ''}</div>
+      <div class="idx"><span class="idx-num tnum">${no != null ? no : idx + 1}</span><span class="idx-play">${ico('play', 'ic--xs ic--solid')}</span></div>
+      <div class="cov cover-box" data-rowcov="${idx}"></div>
+      <div class="tt">${eq}<span class="tt-text">${esc(cleanTitle(t.title))}</span>${t.hasLrc ? '<span class="badge">词</span>' : ''}${t.bitrate ? `<span class="badge kbps-badge tnum">${t.bitrate}k</span>` : ''}</div>
       <div class="ar">${esc(t.artist || '未知艺人')}</div>
-      <div class="du">${fmt(t.duration || 0)}</div>
+      <div class="du tnum">${fmt(t.duration || 0)}</div>
       <div class="row-acts">
-        <button class="act" data-qnext="${idx}" title="下一首播放">↷</button>
-        <button class="act${isFav(t.path) ? ' on' : ''}" data-fav="${idx}" title="喜欢">♥</button>
-        <button class="act" data-pladd="${idx}" title="加入歌单">＋</button>
-        <button class="act del" data-del="${idx}" title="删除（移到回收站）"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9.5 7V4.8h5V7M6.2 7l.9 12.4a1 1 0 0 0 1 .9h7.8a1 1 0 0 0 1-.9L17.8 7"/><path d="M10.2 11v6M13.8 11v6"/></svg></button>
+        <button class="act" data-qnext="${idx}" title="下一首播放">${ico('qnext', 'ic--sm')}</button>
+        <button class="act${fav ? ' on' : ''}" data-fav="${idx}" title="喜欢">${ico(fav ? 'heart-fill' : 'heart', 'ic--sm')}</button>
+        <button class="act" data-pladd="${idx}" title="加入歌单">${ico('plus', 'ic--sm')}</button>
+        <button class="act del" data-del="${idx}" title="删除（移到回收站）">${ico('trash', 'ic--sm')}</button>
       </div>
     </div>`
 }
@@ -379,8 +393,8 @@ export function viewRecent() {
     sub: `最近 ${list.length} 首${totalDurStr(base)}`,
     firstTrack: base[0],
     actsHtml: `
-      <button class="btn-sm primary" data-list-playall="1">▶ 播放全部</button>
-      <button class="btn-sm" data-list-shuffle="1">🔀 随机播放</button>`,
+      <button class="btn-sm primary" data-list-playall="1">${ico('play', 'ic--xs ic--solid')}<span>播放全部</span></button>
+      <button class="btn-sm" data-list-shuffle="1">${ico('shuffle', 'ic--xs')}<span>随机播放</span></button>`,
   })
   return hero + listToolbarHtml() + `<div id="listBody">${renderCurrentListRowsHtml()}</div>`
 }
@@ -393,20 +407,27 @@ export function viewLocal() {
     sub: `共 ${list.length} 首${totalDurStr(list)} · 目录：${state.root || '未设置'}`,
     firstTrack: list[0],
     actsHtml: `
-      <button class="btn-sm primary" data-list-playall="1">▶ 播放全部</button>
-      <button class="btn-sm" data-list-shuffle="1">🔀 随机播放</button>
-      <button id="btnRescan" class="btn-sm">🔄 刷新扫描</button>
-      <button id="btnGoSettings" class="btn-sm">⚙ 目录与设置</button>`,
+      <button class="btn-sm primary" data-list-playall="1">${ico('play', 'ic--xs ic--solid')}<span>播放全部</span></button>
+      <button class="btn-sm" data-list-shuffle="1">${ico('shuffle', 'ic--xs')}<span>随机播放</span></button>
+      <button id="btnRescan" class="btn-sm">${ico('refresh', 'ic--xs')}<span>刷新扫描</span></button>
+      <button id="btnGoSettings" class="btn-sm">${ico('settings', 'ic--xs')}<span>目录与设置</span></button>`,
   })
   if (!list.length) {
-    return hero + `<div class="empty-note"><div class="big">当前目录还没有音频文件</div><div>可点击上方「⚙ 目录与设置」切换音乐文件夹，或前往「批量导入」下载歌曲</div></div>`
+    return hero + `<div class="empty-state">
+      <div class="empty-medallion">${ico('folder', 'ic--lg')}</div>
+      <div class="empty-title">当前目录还没有音频文件</div>
+      <div class="empty-desc">点击上方「目录与设置」切换音乐文件夹，或前往「批量导入」下载歌曲</div>
+    </div>`
   }
   return hero + listToolbarHtml() + `<div id="listBody">${renderCurrentListRowsHtml()}</div>`
 }
 
 
 export function viewEmpty(title, desc) {
-  return `<div class="page-title">${esc(title)}</div>
-    <div class="page-sub">${esc(desc)}</div>
-    <div class="empty-note"><div class="big">这里还是空的</div><div>功能待接入</div></div>`
+  return `<div class="page-head"><div><div class="page-title">${esc(title)}</div><div class="page-sub">${esc(desc)}</div></div></div>
+    <div class="empty-state">
+      <div class="empty-medallion">${ico('disc', 'ic--lg')}</div>
+      <div class="empty-title">这里还是空的</div>
+      <div class="empty-desc">${esc(desc)}</div>
+    </div>`
 }

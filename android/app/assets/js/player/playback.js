@@ -90,15 +90,17 @@ function updatePlayingRowInPlace() {
   });
 }
 
-// 三策略算法已下沉到 assets/js/random.js（与桌面端 lib/random.js 逐字节同步的
-// 普通 script 副本，Android WebView 不能 require）；这里只做状态适配。
-
 function paintNpFav() {
   if (S.previewPath) {
     const b0 = document.getElementById('npFav');
     const i0 = document.getElementById('npFavIcon');
     if (b0) b0.classList.remove('on');
-    if (i0) i0.setAttribute('fill', 'none');
+    if (i0) {
+      i0.setAttribute('fill', 'none');
+      const u0 = i0.querySelector('use');
+      if (u0) u0.setAttribute('href', '#ico-heart');
+    }
+    try { if (A && typeof A.setNotificationLike === 'function') A.setNotificationLike(false); } catch (e) { }
     return;
   }
   const curPath = S.queuePaths[S.cur] || '';
@@ -106,22 +108,51 @@ function paintNpFav() {
   const btn = document.getElementById('npFav');
   const ic = document.getElementById('npFavIcon');
   if (btn) btn.classList.toggle('on', on);
-  if (ic) ic.setAttribute('fill', on ? 'currentColor' : 'none');
+  if (ic) {
+    ic.setAttribute('fill', on ? 'currentColor' : 'none');
+    const u = ic.querySelector('use');
+    if (u) u.setAttribute('href', on ? '#ico-heart-fill' : '#ico-heart');
+  }
+  try { if (A && typeof A.setNotificationLike === 'function') A.setNotificationLike(on); } catch (e) { }
 }
 
 function showMini(t) {
-  // 非试听占用时自动退出试听展示模式
   if (S.previewPath && t && t.path !== S.previewPath) S.previewPath = null;
   const m = $('#mini');
   m.classList.remove('hidden');
-  $('#miniTitle').textContent = t.title || '未知标题';
-  $('#miniArtist').textContent = t.artist || '未知艺人';
-  coverFor(t, $('#miniCover'));
-  coverFor(t, $('#npCover'));
-  const url = S.covers.get(t.path) || '';
+  const titleTxt = t.title || '未知标题';
+  const artistTxt = t.artist || '未知艺人';
+  if (typeof setMarqueeText === 'function') {
+    setMarqueeText($('#miniTitle'), titleTxt);
+    setMarqueeText($('#miniArtist'), artistTxt);
+  } else {
+    $('#miniTitle').textContent = titleTxt;
+    $('#miniArtist').textContent = artistTxt;
+  }
+  const miniCov = $('#miniCover');
+  const npCov = $('#npCover');
+  if (miniCov) miniCov.style.backgroundImage = '';
+  if (npCov) npCov.style.backgroundImage = '';
+  document.documentElement.style.setProperty('--cover-url', 'none');
+  coverFor(t, miniCov);
+  coverFor(t, npCov);
+  const url = S.covers.get(t.path) || t.cover || '';
+  if (url) {
+    const safe = typeof safeCssUrl === 'function' ? safeCssUrl(url) : '';
+    if (safe) document.documentElement.style.setProperty('--cover-url', `url("${safe}")`);
+  }
   extractAmbientColor(url, t.path);
-  $('#npTitle').textContent = t.title || '未知标题';
-  $('#npArtist').textContent = t.artist || '未知艺人';
+  if (typeof setMarqueeText === 'function') {
+    setMarqueeText($('#npTitle'), titleTxt);
+    setMarqueeText($('#npArtist'), artistTxt);
+  } else {
+    $('#npTitle').textContent = titleTxt;
+    $('#npArtist').textContent = artistTxt;
+  }
+  const ht = document.getElementById('npHeadTitle');
+  const hs = document.getElementById('npHeadSub');
+  if (ht) ht.textContent = titleTxt;
+  if (hs) hs.textContent = artistTxt;
   S.dur = t.duration || 0;
   $('#npDur').textContent = fmt(S.dur);
   paintNpFav();
@@ -129,15 +160,9 @@ function showMini(t) {
   applyCurrentTrackGain();
 }
 
-/** 关键事件落盘：logcat 被刷掉也能事后取证（路径见 Bridge.diag） */
-
-/** 试听不建队列，但 mini 条与播放页必须跟着试听走：
- *  以前只更新播放图标，标题/封面/歌手仍是上一首，看起来像「放的是上首歌」。 */
 function enterPreviewMode(title, artist, coverUrl, durSec) {
   const path = 'preview:' + Date.now();
   S.previewPath = path;
-  // 关键：试听也属于「已经播过东西」，必须清掉恢复会话标志，
-  // 否则之后点「恢复」会被 _restoredNeedsPlay 分支劫走，去重播队列里的本地歌。
   S._restoredNeedsPlay = false;
   setCoverCache(path, coverUrl || '');
   showMini({
@@ -150,23 +175,22 @@ function enterPreviewMode(title, artist, coverUrl, durSec) {
   S.playing = true;
   paintPlayIcon();
   const box = document.getElementById('npLyrics') || document.getElementById('lyricsBox');
-  if (box) box.innerHTML = '<div class="lyric-line">试听片段，暂无歌词</div>';
+  if (box) box.innerHTML = '<div class="np-empty">试听片段，暂无歌词</div>';
 }
 
 function exitPreviewMode() { S.previewPath = null; }
 
 function paintPlayIcon() {
-  // discSpinToggle: 唱盘旋转跟随播放状态
-  document.querySelector('.np-stage')?.classList.toggle('playing', S.playing);
-  const play = '<path d="M8.4 5.7v12.6a.95.95 0 0 0 1.46.8l9.8-6.3a.95.95 0 0 0 0-1.6l-9.8-6.3a.95.95 0 0 0-1.46.8z"/>';
-  const pause = '<rect x="6.8" y="5.2" width="3.6" height="13.6" rx="1.4"/><rect x="13.6" y="5.2" width="3.6" height="13.6" rx="1.4"/>';
+  document.getElementById('np')?.classList.toggle('playing', !!S.playing);
+  document.querySelector('.np-stage')?.classList.toggle('playing', !!S.playing);
+  const play = '<path d="M7.6 5.15c-.88-.52-1.98.11-1.98 1.13v11.44c0 1.02 1.1 1.65 1.98 1.13l9.78-5.72c.86-.5.86-1.76 0-2.26L7.6 5.15Z"/>';
+  const pause = '<rect x="6" y="4.75" width="4.5" height="14.5" rx="1.6"/><rect x="13.5" y="4.75" width="4.5" height="14.5" rx="1.6"/>';
   $('#miniIcon').innerHTML = S.playing ? pause : play;
   $('#npIcon').innerHTML = S.playing ? pause : play;
   document.querySelectorAll('.eq-bars').forEach((el) => el.classList.toggle('paused', !S.playing));
 }
 
 function togglePlayPause() {
-  // 试听不建立播放队列，所以「队列为空」不能等价于「不能播放」
   if (S._restoredNeedsPlay && !S.playing && !S.previewPath && S.queuePaths.length) {
     const t = trackByPath(S.queuePaths[S.cur]);
     if (t && A) {
@@ -202,9 +226,6 @@ function togglePlayPause() {
   checkAfterResume(0);
 }
 
-/** 恢复后按原生状态复核；第一次失败就让原生重开数据源，第二次仍失败才认输 */
-
-/** 恢复后按原生状态复核；第一次失败就让原生重开数据源，第二次仍失败才认输 */
 function checkAfterResume(attempt) {
   setTimeout(() => {
     let ok = true;

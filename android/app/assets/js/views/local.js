@@ -1,5 +1,5 @@
 /*
- * views/local.js — 本地/最近/喜欢/歌单/个人中心视图与通用组件（v2 重构）。
+ * views/local.js — 本地/最近/喜欢/歌单/个人中心视图与通用组件（旗舰重构：48×48 封面行 + 仅 44×44 喜欢与···更多）。
  * 依赖：window.MP（本文件自行初始化）；无打包器，按 index.html 顺序加载。
  */
 'use strict';
@@ -13,19 +13,19 @@ function songRow(t, idx, plId, orderIdx) {
   const deferCls = orderIdx != null && orderIdx >= 24 ? ' cv-defer' : '';
   const eq = isCur ? `<span class="eq-bars${S.playing ? '' : ' paused'}"><i></i><i></i><i></i></span>` : '';
   const kb = t.kbps ? `<span class="badge-k">${t.kbps}k</span>` : '';
-  const qNextBtn = `<button class="row-act" data-qnext="${idx}" aria-label="下一首播放" title="下一首播放">${ico('qnext')}</button>`;
-  const acts = plId
-    ? `${qNextBtn}<button class="row-act" data-plrm="${esc(plId)}" data-path="${esc(t.path)}" aria-label="移出歌单">${ico('plrm')}</button>`
-    : `${qNextBtn}<button class="row-act" data-pladd="${idx}" aria-label="加入歌单">${ico('pladd')}</button><button class="row-act del" data-del="${idx}" aria-label="删除">${ico('del')}</button>`;
+  const lufsTag = (t.loudnessMeasured && Number.isFinite(t.lufs))
+    ? `<span class="badge-lufs">${t.lufs.toFixed(0)} LUFS</span>`
+    : '';
+  const heartId = on ? '#ico-heart-fill' : '#ico-heart';
   return `<div class="row${isCur ? ' playing' : ''}${deferCls}" data-song="${idx}" data-path="${esc(t.path)}">
     <div class="row-cover" data-cover="${idx}"></div>
     <div class="row-main">
-      <div class="row-title"><span class="row-eq-slot">${eq}</span><span class="row-title-txt">${esc(t.title || '未知标题')}</span>${kb}</div>
+      <div class="row-title"><span class="row-eq-slot">${eq}</span><span class="row-title-txt">${esc(t.title || '未知标题')}</span>${kb}${lufsTag}</div>
       <div class="row-sub">${esc(t.artist || '未知艺人')} · ${fmt(t.duration)}${t.hasLrc ? ' · 双语词' : ''}</div>
     </div>
     <div class="row-actions">
-      <button class="row-act ${on ? 'on' : ''}" data-fav="${idx}" aria-label="喜欢"><svg class="ico" viewBox="0 0 24 24" fill="${on ? 'currentColor' : 'none'}"><use href="#ico-heart"/></svg></button>
-      ${acts}
+      <button class="row-act touch-btn ${on ? 'on' : ''}" type="button" data-fav="${idx}" aria-label="${on ? '取消喜欢' : '喜欢'}"><svg class="ico" viewBox="0 0 24 24"><use href="${heartId}"/></svg></button>
+      <button class="row-act touch-btn" type="button" data-more="${idx}" data-more-pl="${esc(plId || '')}" aria-label="更多操作">${ico('more')}</button>
     </div>
   </div>`;
 }
@@ -53,7 +53,7 @@ function filterAndSortTracks(list) {
 }
 
 function heroCardHtml(opts) {
-  const firstIdx = opts.firstTrack ? S.tracks.indexOf(opts.firstTrack) : -1;
+  const firstIdx = opts.firstTrack ? (opts.firstTrack._idx != null ? opts.firstTrack._idx : S.tracks.indexOf(opts.firstTrack)) : -1;
   const covAttr = firstIdx >= 0 ? `data-cover="${firstIdx}"` : '';
   return `<div class="hero-card">
     <div class="hero-cover" ${covAttr}>
@@ -82,7 +82,7 @@ function listToolbarHtml() {
       <input id="listFilterInput" type="search" placeholder="筛选歌曲 / 歌手…" value="${esc(S.listFilter)}">
     </div>
     <div class="list-sorts">
-      ${sorts.map(([k, lbl]) => `<button class="sort-pill${st === k ? ' on' : ''}" data-sort="${k}">${lbl}</button>`).join('')}
+      ${sorts.map(([k, lbl]) => `<button class="sort-pill${st === k ? ' on' : ''}" type="button" data-sort="${k}">${lbl}</button>`).join('')}
     </div>
   </div>`;
 }
@@ -161,13 +161,18 @@ function viewLocal() {
     sub: `共 ${list.length} 首${totalDurStr(list)}`,
     firstTrack: list[0],
     actsHtml: `
-      <button class="hero-btn pri" data-list-playall="1">${ico('play', 'ico-xs')}<span>播放全部</span></button>
-      <button class="hero-btn" data-list-shuffle="1">${ico('shuffle', 'ico-xs')}<span>随机播放</span></button>
-      <button class="hero-btn" data-rescan="1">${ico('refresh', 'ico-xs')}<span>刷新扫描</span></button>
-      <button class="hero-btn" data-go="settings">${ico('sliders', 'ico-xs')}<span>目录与设置</span></button>`,
+      <button class="hero-btn pri" type="button" data-list-playall="1">${ico('play', 'ico-xs')}<span>播放全部</span></button>
+      <button class="hero-btn" type="button" data-list-shuffle="1">${ico('shuffle', 'ico-xs')}<span>随机播放</span></button>
+      <button class="hero-btn" type="button" data-rescan="1">${ico('refresh', 'ico-xs')}<span>刷新扫描</span></button>
+      <button class="hero-btn" type="button" data-go="settings">${ico('sliders', 'ico-xs')}<span>目录与设置</span></button>`,
   });
   if (!list.length) {
-    return `<div class="page-shell">${backBar('本地音乐')}${hero}<div class="empty"><div class="big">还没有歌曲</div><div>点「刷新扫描」或前往「设置」查看下载目录与存储权限</div></div></div>`;
+    return `<div class="page-shell">${backBar('本地音乐')}${hero}
+      <div class="empty-state">
+        <div class="empty-state-ico">${ico('disc')}</div>
+        <div class="empty-state-title">还没有本地歌曲</div>
+        <div class="empty-state-desc">点「刷新扫描」或前往「设置」检查曲库目录与存储权限</div>
+      </div></div>`;
   }
   return `<div class="page-shell">${backBar('本地音乐')}${hero}${listToolbarHtml()}<div id="listBody">${renderListRowsHtml()}</div></div>`;
 }
@@ -175,15 +180,20 @@ function viewLocal() {
 function viewRecent() {
   const list = recentTracks();
   if (!list.length) {
-    return `<div class="page-shell">${backBar('最近播放')}<div class="empty"><div class="big">还没有播放记录</div><div>听过的歌会出现在这里</div></div></div>`;
+    return `<div class="page-shell">${backBar('最近播放')}
+      <div class="empty-state">
+        <div class="empty-state-ico">${ico('clock')}</div>
+        <div class="empty-state-title">还没有播放记录</div>
+        <div class="empty-state-desc">最近听过的歌曲会按时间顺序出现在这里</div>
+      </div></div>`;
   }
   const hero = heroCardHtml({
     title: '最近播放',
     sub: `最近 ${list.length} 首${totalDurStr(list)}`,
     firstTrack: list[0],
     actsHtml: `
-      <button class="hero-btn pri" data-list-playall="1">${ico('play', 'ico-xs')}<span>播放全部</span></button>
-      <button class="hero-btn" data-list-shuffle="1">${ico('shuffle', 'ico-xs')}<span>随机播放</span></button>`,
+      <button class="hero-btn pri" type="button" data-list-playall="1">${ico('play', 'ico-xs')}<span>播放全部</span></button>
+      <button class="hero-btn" type="button" data-list-shuffle="1">${ico('shuffle', 'ico-xs')}<span>随机播放</span></button>`,
   });
   return `<div class="page-shell">${backBar('最近播放')}${hero}${listToolbarHtml()}<div id="listBody">${renderListRowsHtml()}</div></div>`;
 }
@@ -191,15 +201,20 @@ function viewRecent() {
 function viewLiked() {
   const list = favTracks();
   if (!list.length) {
-    return `<div class="page-shell">${backBar('我喜欢的音乐')}<div class="empty"><div class="big">还没有喜欢的歌</div><div>点击歌曲右侧心形即可收藏</div></div></div>`;
+    return `<div class="page-shell">${backBar('我喜欢的音乐')}
+      <div class="empty-state">
+        <div class="empty-state-ico">${ico('heart')}</div>
+        <div class="empty-state-title">还没有喜欢的歌曲</div>
+        <div class="empty-state-desc">轻点歌曲右侧心形按钮即可收藏到这里</div>
+      </div></div>`;
   }
   const hero = heroCardHtml({
     title: '我喜欢的音乐',
     sub: `共 ${list.length} 首${totalDurStr(list)}`,
     firstTrack: list[0],
     actsHtml: `
-      <button class="hero-btn pri" data-list-playall="1">${ico('play', 'ico-xs')}<span>播放全部</span></button>
-      <button class="hero-btn" data-list-shuffle="1">${ico('shuffle', 'ico-xs')}<span>随机播放</span></button>`,
+      <button class="hero-btn pri" type="button" data-list-playall="1">${ico('play', 'ico-xs')}<span>播放全部</span></button>
+      <button class="hero-btn" type="button" data-list-shuffle="1">${ico('shuffle', 'ico-xs')}<span>随机播放</span></button>`,
   });
   return `<div class="page-shell">${backBar('我喜欢的音乐')}${hero}${listToolbarHtml()}<div id="listBody">${renderListRowsHtml()}</div></div>`;
 }
@@ -207,15 +222,15 @@ function viewLiked() {
 function viewPlaylists() {
   const rows = S.playlists.map((p) => {
     const firstT = p.tracks.map(trackByPath).find(Boolean);
-    const covIdx = firstT ? S.tracks.indexOf(firstT) : -1;
+    const covIdx = firstT ? (firstT._idx != null ? firstT._idx : S.tracks.indexOf(firstT)) : -1;
     return `<div class="row" data-pl="${esc(p.id)}">
-      <div class="row-cover" ${covIdx >= 0 ? `data-cover="${covIdx}"` : ''}></div>
+      <div class="row-cover" ${covIdx >= 0 ? `data-cover="${covIdx}"` : ''}>${covIdx < 0 ? ico('playlist', 'row-cover-ico') : ''}</div>
       <div class="row-main">
         <div class="row-title"><span class="row-title-txt">${esc(p.name)}</span></div>
         <div class="row-sub">${p.tracks.length} 首歌曲</div>
       </div>
       <div class="row-actions">
-        <button class="row-act del" data-pldel="${esc(p.id)}" aria-label="删除歌单">${ico('del')}</button>
+        <button class="row-act touch-btn del" type="button" data-pldel="${esc(p.id)}" aria-label="删除歌单">${ico('del')}</button>
       </div>
     </div>`;
   }).join('');
@@ -224,28 +239,37 @@ function viewPlaylists() {
       <span class="new-pl-ico">${ico('pladd', 'ico-sm')}</span>
       <span class="new-pl-text">新建歌单</span>
     </button>
-    ${rows ? `<div class="list-2col">${rows}</div>` : '<div class="empty"><div class="big">还没有歌单</div><div>点击上方「新建歌单」创建一个</div></div>'}
+    ${rows ? `<div class="list-2col">${rows}</div>` : `
+      <div class="empty-state">
+        <div class="empty-state-ico">${ico('playlist')}</div>
+        <div class="empty-state-title">还没有自建歌单</div>
+        <div class="empty-state-desc">点击上方「新建歌单」整理你的收藏曲目</div>
+      </div>`}
   </div>`;
 }
 
 function viewPlaylist(id) {
   const p = S.playlists.find((x) => x.id === id);
-  if (!p) return `<div class="page-shell">${backBar('歌单')}<div class="empty">歌单不存在</div></div>`;
+  if (!p) return `<div class="page-shell">${backBar('歌单')}<div class="empty-state"><div class="empty-state-title">歌单不存在</div></div></div>`;
   const list = p.tracks.map(trackByPath).filter(Boolean);
   const hero = heroCardHtml({
     title: p.name,
     sub: `共 ${list.length} 首${totalDurStr(list)}`,
     firstTrack: list[0],
     actsHtml: `
-      <button class="hero-btn pri" data-plplay="${esc(p.id)}">${ico('play', 'ico-xs')}<span>播放全部</span></button>
-      <button class="hero-btn" data-plshuffle="${esc(p.id)}">${ico('shuffle', 'ico-xs')}<span>随机</span></button>
-      <button class="hero-btn" data-plrename="${esc(p.id)}"><span>重命名</span></button>
-      <button class="hero-btn danger" data-pldel="${esc(p.id)}">${ico('del', 'ico-xs')}<span>删除歌单</span></button>`,
+      <button class="hero-btn pri" type="button" data-plplay="${esc(p.id)}">${ico('play', 'ico-xs')}<span>播放全部</span></button>
+      <button class="hero-btn" type="button" data-plshuffle="${esc(p.id)}">${ico('shuffle', 'ico-xs')}<span>随机</span></button>
+      <button class="hero-btn" type="button" data-plrename="${esc(p.id)}"><span>重命名</span></button>
+      <button class="hero-btn danger" type="button" data-pldel="${esc(p.id)}">${ico('del', 'ico-xs')}<span>删除歌单</span></button>`,
   });
   return `<div class="page-shell">${backBar(p.name)}${hero}${
     list.length
       ? listToolbarHtml() + `<div id="listBody">${renderListRowsHtml()}</div>`
-      : '<div class="empty"><div class="big">歌单还是空的</div><div>在歌曲行点击「＋」即可加入</div></div>'
+      : `<div class="empty-state">
+          <div class="empty-state-ico">${ico('playlist')}</div>
+          <div class="empty-state-title">歌单还是空的</div>
+          <div class="empty-state-desc">在任意歌曲右侧点击「···」即可加入此歌单</div>
+        </div>`
   }</div>`;
 }
 
@@ -267,12 +291,13 @@ function viewMe() {
         <div class="entry-ico tone-amber">${ico('sun')}</div>
         <div class="entry-main">
           <div class="entry-title">外观主题</div>
-          <div class="entry-sub">浅色 / 深色 / 跟随系统</div>
+          <div class="entry-sub">浅色 / 深色 / 山田凉</div>
         </div>
-        <div class="theme-seg">
-          <button data-theme-set="light" class="${S.theme === 'light' ? 'on' : ''}">浅色</button>
-          <button data-theme-set="dark" class="${S.theme === 'dark' ? 'on' : ''}">深色</button>
-          <button data-theme-set="auto" class="${S.theme === 'auto' ? 'on' : ''}">跟随</button>
+        <div class="theme-seg theme-seg--4">
+          <button type="button" data-theme-set="light" class="${S.theme === 'light' || S.theme === 'auto' ? 'on' : ''}">浅色</button>
+          <button type="button" data-theme-set="dark" class="${S.theme === 'dark' ? 'on' : ''}">深色</button>
+          <button type="button" data-theme-set="ryo" class="${S.theme === 'ryo' ? 'on' : ''}">山田凉</button>
+          <button type="button" data-theme-set="ryo-dark" class="${S.theme === 'ryo-dark' ? 'on' : ''}">夜</button>
         </div>
       </div>
     </div>
@@ -284,7 +309,7 @@ function viewMe() {
         <span class="chev">${ico('chev-right', 'ico-sm')}</span>
       </div>
       <div class="entry" data-go="liked">
-        <div class="entry-ico tone-red">${ico('heart', '', 'none')}</div>
+        <div class="entry-ico tone-red">${ico('heart-fill')}</div>
         <div class="entry-main"><div class="entry-title">我喜欢的音乐</div><div class="entry-sub">${S.favs.size} 首</div></div>
         <span class="chev">${ico('chev-right', 'ico-sm')}</span>
       </div>
@@ -306,9 +331,14 @@ function viewMe() {
         <div class="entry-main"><div class="entry-title">批量导入</div><div class="entry-sub">粘贴歌单分享链接批量匹配下载</div></div>
         <span class="chev">${ico('chev-right', 'ico-sm')}</span>
       </div>
+      <div class="entry" data-go="health">
+        <div class="entry-ico tone-amber">${ico('health')}</div>
+        <div class="entry-main"><div class="entry-title">曲库体检</div><div class="entry-sub">重复文件 · 缺失歌词 · 缺失封面诊断</div></div>
+        <span class="chev">${ico('chev-right', 'ico-sm')}</span>
+      </div>
       <div class="entry" data-go="settings">
         <div class="entry-ico tone-slate">${ico('settings')}</div>
-        <div class="entry-main"><div class="entry-title">设置</div><div class="entry-sub">曲库目录 · 音量平衡 · 随机策略 · 歌词配色 · 体检诊断</div></div>
+        <div class="entry-main"><div class="entry-title">设置</div><div class="entry-sub">曲库目录 · 音量平衡 · 随机策略 · 歌词配色 · 日志诊断</div></div>
         <span class="chev">${ico('chev-right', 'ico-sm')}</span>
       </div>
     </div>
@@ -317,7 +347,7 @@ function viewMe() {
 
 function backBar(title) {
   return `<div class="page-bar">
-    <button id="goBack" class="back-btn" type="button" aria-label="返回">${ico('back')}</button>
+    <button id="goBack" class="back-btn touch-btn" type="button" aria-label="返回">${ico('back')}</button>
     <h1 class="page-bar-title">${esc(title)}</h1>
   </div>`;
 }

@@ -1,10 +1,9 @@
 /**
  * views/router.js — 路由表与 render()、视图区事件委托
- * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $, $$, audio } from '../core/dom.js'
 import { getTrackIndex, state } from '../core/state.js'
-import { clearAllUserTrackGains, clearPlayCounts, clearSearchHist, getPlaylists, savePlaylists } from '../core/store.js'
+import { clearAllUserTrackGains, clearPlayCounts, clearSearchHist, getPlaylists, getRecent, savePlaylists } from '../core/store.js'
 import { askText, toast } from '../core/ui.js'
 import { dismissTask } from '../core/task.js'
 import { applyTheme } from '../core/theme.js'
@@ -15,7 +14,7 @@ import { doImportParse, firstArtistClean, imp, importAll, importInlineSearch, im
 import { healthFixAll, viewHealth } from '../library/health.js'
 import { analyzeAllUncachedLoudness, applyCurrentTrackGain } from '../player/audio.js'
 import { paintPlayMode, play, playNextInsert, playPath, playTrack, setPlayMode } from '../player/queue.js'
-import { applyLyricsStyle } from '../player/lyrics.js'
+import { applyLyricsStyle, openLyrics } from '../player/lyrics.js'
 import { bindListBodyEvents, currentListBaseTracks, deletePlaylist, filterAndSortTracks, mountListRowsChunked, openAddMenu, renderSidebar, toggleFav, updateListBody, viewLiked, viewLocal, viewPlaylist, viewRecent } from './lists.js'
 import { viewSettings } from './settings.js'
 
@@ -38,6 +37,42 @@ export function bindRowActions() {
   __actsBound = true
   const view = document.getElementById('view')
   view.addEventListener('click', (e) => {
+    // 首页仪表盘交互
+    if (e.target.closest('[data-home-resume]')) {
+      e.stopPropagation()
+      if (state.cur >= 0) {
+        if (audio.paused) audio.play().catch(() => {})
+        else openLyrics()
+      } else {
+        const rec = getRecent()
+        if (rec.length) playPath(rec[0].path)
+        else if (state.tracks.length) play(0)
+      }
+      return
+    }
+    if (e.target.closest('[data-home-lyrics]')) {
+      e.stopPropagation()
+      openLyrics()
+      return
+    }
+    const homePlay = e.target.closest('[data-home-playpath]')
+    if (homePlay) {
+      e.stopPropagation()
+      playPath(homePlay.dataset.homePlaypath)
+      return
+    }
+    const homeNav = e.target.closest('[data-home-nav]')
+    if (homeNav) {
+      e.stopPropagation()
+      location.hash = homeNav.dataset.homeNav
+      return
+    }
+    if (e.target.closest('[data-home-pickfolder]')) {
+      e.stopPropagation()
+      pickRoot()
+      return
+    }
+
     const qn = e.target.closest('[data-qnext]')
     if (qn) {
       e.stopPropagation()
@@ -116,6 +151,8 @@ export function bindRowActions() {
       search.kw = qHist.dataset.qhist || ''
       const inp = $('#searchInput')
       if (inp) inp.value = search.kw
+      const gs = $('#globalSearch')
+      if (gs) gs.value = search.kw
       doSearch(search.kw)
       return
     }
@@ -138,7 +175,7 @@ export function bindRowActions() {
       return
     }
     // 主设置页 (#/settings) 事件委托
-    const normBtn = e.target.closest('[data-set-norm]')
+    const normBtn = e.target.closest('button[data-set-norm]')
     if (normBtn) {
       state.normEnabled = normBtn.dataset.setNorm === '1'
       try { localStorage.setItem('desk:normEnabled', state.normEnabled ? '1' : '0') } catch { }
@@ -235,7 +272,7 @@ export function bindRowActions() {
       toast('已清空搜索历史与播放次数统计')
       return
     }
-    // 列表/体检/首页本地匹配行统一委托点击（取代 N 个逐行监听）
+    // 列表/体检/首页本地匹配行统一委托点击
     const trackRow = e.target.closest('.track-row')
     if (trackRow) {
       if (trackRow.dataset.i != null && trackRow.dataset.i !== '') play(+trackRow.dataset.i)
@@ -243,6 +280,17 @@ export function bindRowActions() {
       return
     }
   })
+
+  view.addEventListener('change', (e) => {
+    if (e.target.matches('input[type="checkbox"][data-set-norm]')) {
+      state.normEnabled = !!e.target.checked
+      try { localStorage.setItem('desk:normEnabled', state.normEnabled ? '1' : '0') } catch { }
+      applyCurrentTrackGain()
+      render()
+      toast(state.normEnabled ? '已开启全局音量平衡' : '已关闭全局音量平衡')
+    }
+  })
+
   let _listFilterTimer = null
   let _homeSearchTimer = null
   view.addEventListener('input', (e) => {
@@ -252,6 +300,8 @@ export function bindRowActions() {
       _listFilterTimer = setTimeout(() => updateListBody(), 90)
     } else if (e.target.id === 'searchInput') {
       search.kw = e.target.value
+      const gs = $('#globalSearch')
+      if (gs && gs.value !== search.kw) gs.value = search.kw
       clearTimeout(_homeSearchTimer)
       _homeSearchTimer = setTimeout(() => updateHomeSearchBody(), 90)
     } else if (e.target.id === 'setLrcSizeRange') {
@@ -292,6 +342,8 @@ export function render() {
   $$('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.route === hash))
 
   if (hash === '#/home') {
+    const gs = $('#globalSearch')
+    if (gs && document.activeElement !== gs) gs.value = search.kw || ''
     const input = $('#searchInput')
     input?.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch() })
     $('#btnSearch')?.addEventListener('click', () => doSearch())
@@ -338,7 +390,6 @@ export function render() {
       render()
       toast('已清空导入列表')
     })
-    // 使用事件委托绑定导入列表动作（保证分片追加的后续行同样响应）
     const viewEl = $('#view')
     if (viewEl && !viewEl.dataset.impDelegated) {
       viewEl.dataset.impDelegated = '1'

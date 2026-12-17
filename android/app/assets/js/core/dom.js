@@ -66,4 +66,51 @@ function askStorage() { openSheet('storage'); }
 
 const mbStr = (got, total) => (got / 1048576).toFixed(1) + 'M' + (total > 0 ? '/' + (total / 1048576).toFixed(1) + 'M' : '');
 
-window.MP.dom = { $: $, fmt: fmt, esc: esc, safeCssUrl: safeCssUrl, bgCoverStyle: bgCoverStyle, metaSidecarPath: metaSidecarPath, writeMetaSidecar: writeMetaSidecar, ico: ico, toast: toast };
+/* ---------------- 仿网易云平滑跑马灯（仅溢出时激活，换曲自动重置） ---------------- */
+function measureMarquee(el) {
+  if (!el) return;
+  const text = el.dataset.mqText != null ? el.dataset.mqText : (el.textContent || '');
+  el.classList.remove('mq-host', 'is-marquee');
+  el.style.removeProperty('--mq-dist');
+  el.style.removeProperty('--mq-dur');
+  el.style.removeProperty('--mq-gap');
+  el.textContent = text;
+  const cw = el.clientWidth;
+  if (cw <= 0) return;
+  const sw = el.scrollWidth;
+  if (sw > cw + 2) {
+    const gap = 44;
+    const dist = sw + gap;
+    const dur = Math.max(7.5, dist / 38 / 0.85);
+    el.style.setProperty('--mq-gap', gap + 'px');
+    el.style.setProperty('--mq-dist', dist + 'px');
+    el.style.setProperty('--mq-dur', dur.toFixed(2) + 's');
+    el.innerHTML = '<span class="mq-track"><span>' + esc(text) + '</span><span class="mq-gap" aria-hidden="true"></span><span aria-hidden="true">' + esc(text) + '</span></span>';
+    el.classList.add('mq-host', 'is-marquee');
+  }
+}
+
+function setMarqueeText(el, text) {
+  if (!el) return;
+  const t = String(text == null ? '' : text);
+  el.dataset.mqText = t;
+  el.classList.remove('mq-host', 'is-marquee');
+  el.textContent = t;
+  requestAnimationFrame(() => measureMarquee(el));
+}
+
+let _mqResizeTimer = 0;
+function refreshMarquees() {
+  requestAnimationFrame(() => {
+    ['#npTitle', '#npArtist', '#miniTitle', '#miniArtist'].forEach((sel) => {
+      const el = document.querySelector(sel);
+      if (el) measureMarquee(el);
+    });
+  });
+}
+window.addEventListener('resize', () => {
+  clearTimeout(_mqResizeTimer);
+  _mqResizeTimer = setTimeout(refreshMarquees, 120);
+});
+
+window.MP.dom = { $: $, fmt: fmt, esc: esc, safeCssUrl: safeCssUrl, bgCoverStyle: bgCoverStyle, metaSidecarPath: metaSidecarPath, writeMetaSidecar: writeMetaSidecar, ico: ico, toast: toast, setMarqueeText: setMarqueeText, refreshMarquees: refreshMarquees };

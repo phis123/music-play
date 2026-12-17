@@ -1,6 +1,5 @@
 /**
  * app.js — 渲染进程入口：装配各模块 + 全局事件绑定 + 启动
- * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $, $$, audio, fmt } from './core/dom.js'
 import { setTracks, state } from './core/state.js'
@@ -10,6 +9,7 @@ import { dismissTask, openTaskErrorDialog } from './core/task.js'
 import { applyTheme, cycleTheme } from './core/theme.js'
 import { markNavTransition } from './core/nav.js'
 import { restoreImpState } from './library/import.js'
+import { doSearch, search, updateHomeSearchBody } from './library/search.js'
 import { applyCurrentTrackGain, formatGainInfoText, stopLoudnessScan } from './player/audio.js'
 import { applyVolume, cyclePlayMode, paintPlayMode, play, playTrack, maybeAutoSavePosition, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
 import { applyLyricsStyle, closeLyrics, nudgeOffset, openLyrics, pushFloat, pushFloatStyle, renderLpMiniPanel, syncLyrics, toggleLpMiniPanel, updateOffsetChip } from './player/lyrics.js'
@@ -42,6 +42,43 @@ export function bindGlobal() {
     else if (act === 'max') window.api.winMax()
     else if (act === 'close') window.api.winClose()
   }))
+
+  // 顶栏全局搜索框（Ctrl+K 聚焦，实时同步到首页搜索）
+  const globalSearch = $('#globalSearch')
+  let globalSearchTimer = null
+  if (globalSearch) {
+    globalSearch.addEventListener('input', (e) => {
+      search.kw = e.target.value
+      const homeInp = $('#searchInput')
+      if (homeInp && homeInp !== e.target) homeInp.value = search.kw
+      clearTimeout(globalSearchTimer)
+      globalSearchTimer = setTimeout(() => {
+        if (location.hash !== '#/home') {
+          if (search.kw.trim()) location.hash = '#/home'
+        } else {
+          updateHomeSearchBody()
+        }
+      }, 110)
+    })
+    globalSearch.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        const kw = globalSearch.value.trim()
+        search.kw = kw
+        if (!kw) return
+        if (location.hash !== '#/home') {
+          location.hash = '#/home'
+          setTimeout(() => doSearch(kw), 20)
+        } else {
+          const homeInp = $('#searchInput')
+          if (homeInp) homeInp.value = kw
+          doSearch(kw)
+        }
+      } else if (e.key === 'Escape') {
+        globalSearch.blur()
+      }
+    })
+  }
 
   $$('.nav-item').forEach((el) => el.addEventListener('click', () => { location.hash = el.dataset.route }))
   $('#btnNewPlaylist')?.addEventListener('click', async () => {
@@ -118,7 +155,7 @@ export function bindGlobal() {
     openAddMenu(t, e.currentTarget)
   })
 
-  // 音量浮层与滚轮调节
+  // 音量浮层与滚轮调节（配合 CSS 12px 悬停桥接防止鼠标移入间隙误关）
   const volWrap = $('#volWrap')
   const volPop = $('#volPop')
   let volHideTimer = null
@@ -246,7 +283,7 @@ export function bindGlobal() {
     const on = await window.api.floatToggle()
     state.floatOn = on
     $('#pbFloat').classList.toggle('active', on)
-    if (on) setTimeout(pushFloat, 400)   // 等悬浮窗加载完再推
+    if (on) setTimeout(pushFloat, 400)
   })
   $('#lpBack').addEventListener('click', closeLyrics)
   $('#lpGearBtn')?.addEventListener('click', (e) => { e.stopPropagation(); toggleLpMiniPanel() })
@@ -257,6 +294,10 @@ export function bindGlobal() {
   if (miniPanel) {
     miniPanel.addEventListener('click', async (e) => {
       e.stopPropagation()
+      if (e.target.closest('[data-close-panel]')) {
+        toggleLpMiniPanel(false)
+        return
+      }
       const t = state.tracks[state.cur]
       const gBtn = e.target.closest('[data-mini-gain]')
       if (gBtn && t) {
@@ -353,8 +394,15 @@ export function bindGlobal() {
     }
   })
   document.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault()
+      const gs = $('#globalSearch')
+      if (gs) { gs.focus(); gs.select() }
+      return
+    }
     if (e.key === 'Escape') {
       if ($('#sheetDlg')?.open) { closeSheetDialog(); return }
+      if (state.lpMiniOpen) { toggleLpMiniPanel(false); return }
       closeLyrics()
       return
     }
@@ -424,7 +472,6 @@ export function bindGlobal() {
     stepQueue(1, true)
   })
 
-  // 悬浮歌词窗发来的 上一曲/下一曲
   window.api.onPlayerCmd?.((cmd) => {
     if (cmd === 'prev') stepQueue(-1, false)
     else if (cmd === 'next') stepQueue(1, false)
@@ -455,7 +502,6 @@ export function bindGlobal() {
     render()
   })
 
-  // 悬浮窗初始状态以主进程为准（托盘/快捷键开的窗也要能同步到 UI）
   try {
     const on = await window.api.floatIsOpen()
     if (on) {
@@ -464,14 +510,12 @@ export function bindGlobal() {
       setTimeout(pushFloat, 400)
     }
   } catch { }
-  // 托盘开窗
   window.api.onFloatOpened?.(() => {
     state.floatOn = true
     $('#pbFloat')?.classList.add('active')
     if (state.lpMiniOpen) renderLpMiniPanel()
     setTimeout(pushFloat, 300)
   })
-  // 浮窗被关闭（✕ 或托盘）
   window.api.onFloatClosed?.(() => {
     state.floatOn = false
     state.floatLocked = false
@@ -479,7 +523,6 @@ export function bindGlobal() {
     $('#lpGearBtn')?.classList.remove('on')
     if (state.lpMiniOpen) renderLpMiniPanel()
   })
-  // 锁定状态由主进程广播，避免 UI 与实际穿透状态相反
   window.api.onFloatLocked?.((v) => {
     state.floatLocked = !!v
     if (state.lpMiniOpen) renderLpMiniPanel()
@@ -488,7 +531,8 @@ export function bindGlobal() {
   try {
     const info = await window.api.info()
     state.root = info.root
-    $('#pbVer').textContent = `Electron ${info.electron} · Chromium ${String(info.chrome).split('.')[0]}`
+    const verEl = $('#pbVer')
+    if (verEl) verEl.textContent = `Electron ${info.electron} · Chromium ${String(info.chrome).split('.')[0]}`
     const lib = await window.api.scan(info.root)
     setTracks(lib.tracks)
     state.root = lib.root

@@ -1,8 +1,7 @@
 /**
  * library/health.js — 曲库体检（重复/缺歌词/缺标签/异常短音频）与一键修复
- * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
-import { $, cleanTitle, esc } from '../core/dom.js'
+import { $, cleanTitle, esc, ico } from '../core/dom.js'
 import { getTrackIndex, state } from '../core/state.js'
 import { finishTask, recordTaskError, startTask, stepTask } from '../core/task.js'
 import { waitNavYield } from '../core/nav.js'
@@ -13,7 +12,6 @@ import { normKey } from '../views/sheet.js'
 import { render } from '../views/router.js'
 
 
-/* ---------------- 曲库体检视图 (Phase 3) ---------------- */
 export function analyzeLibraryHealth() {
   const byKey = new Map()
   const dupSet = new Set()
@@ -61,23 +59,27 @@ export function viewHealth() {
     <div class="page-head">
       <div>
         <div class="page-title">曲库体检</div>
-        <div class="page-sub">共扫描 ${state.tracks.length} 首本地音频 · ${esc(state.root)}</div>
+        <div class="page-sub">共扫描 <span class="tnum">${state.tracks.length}</span> 首本地音频 · ${esc(state.root)}</div>
       </div>
       <div class="page-actions">
-        <button id="btnHealthFixAll" class="btn-sm primary">一键补齐缺失歌词与封面</button>
+        <button id="btnHealthFixAll" class="btn-sm primary">${ico('sparkle', 'ic--xs')}<span>一键补齐缺失歌词与封面</span></button>
       </div>
     </div>
     <div class="health-grid">
       ${cards.map(([k, lbl, cnt]) => `
         <div class="health-stat${tab === k ? ' on' : ''}" data-health-tab="${k}">
-          <div class="health-stat-num">${cnt}</div>
+          <div class="health-stat-num tnum">${cnt}</div>
           <div class="health-stat-label">${lbl}</div>
         </div>`).join('')}
     </div>
-    <div class="page-sub" style="margin-bottom:10px">${descMap[tab] || ''}</div>
+    <div class="page-sub" style="margin-bottom:12px">${descMap[tab] || ''}</div>
     ${curList.length
       ? `<div class="tracklist">${curList.map((t, i) => trackRowHtml(t, getTrackIndex(t.path), i + 1)).join('')}</div>`
-      : `<div class="empty-note" style="padding:56px 0"><div class="big">太棒了，这一项没有发现问题</div><div>曲库状态非常健康</div></div>`}
+      : `<div class="empty-state">
+          <div class="empty-medallion">${ico('check', 'ic--lg')}</div>
+          <div class="empty-title">这一项没有发现问题</div>
+          <div class="empty-desc">曲库状态非常健康</div>
+        </div>`}
   </div>`
 }
 
