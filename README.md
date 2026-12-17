@@ -1,6 +1,6 @@
 # music-play
 
-**v1.0.16 · 正式版**
+**v1.0.17 · 正式版**
 
 一个专注**双语歌词**的本地音乐播放器——原文一行、译文一行，跟着播放平滑滚动。支持 Windows 桌面端（Electron 45）与 Android 移动端（原生 Java + WebView）。
 
@@ -30,7 +30,7 @@ I can't be helped because I love to play the victim
 <堕落天使手持剪刀狂奔，剪断我的三根手指>
 ```
 
-## 功能特性（v1.0.16）
+## 功能特性（v1.0.17）
 
 - **本地曲库管理**：递归扫描音频目录，支持 `mp3 / flac / wav / m4a / ogg / aac / opus`，自动记忆自定义音乐目录；增量扫描缓存（`scan-cache.json`）+ 封面缩略图 LRU，数百首曲库秒开；支持侧车 `<base>.meta.json` 持久化元信息，跨重装/拷机不丢歌手与封面
 - **播放控制与队列**：顺序循环 / 单曲循环 / 随机播放，内置可视化播放队列抽屉（当前曲目动态声波指示、插队「下一首播放」、移除与清空）；桌面端顶栏支持全局搜索（`Ctrl+K`）与三档响应式侧栏（`960px` 窄屏收起为 `68px` 图标栏），防碰撞三列播放栏与音量悬停桥接
@@ -48,9 +48,9 @@ I can't be helped because I love to play the victim
   - 桌面端 Apple Music 风格多层遮罩歌词页（左侧锚定迷你控制区 `#lpMiniPanel`、滚动区外「回到当前行」按钮 `#lpResume`）
   - 当前行高亮放大、自动居中；手动滑动时暂停自动跟随并浮现回跳胶囊；支持页内联搜索过滤与点击直达时间点
   - 随当前专辑封面实时演变的毛玻璃动态流体背景
-- **双端统一视觉体系与『孤独摇滚』山田凉主题**：
-  - 统一亮色 / 暗色 / 山田凉亮色（`ryo`）/ 山田凉暗色（`ryo-dark`）4 套主题，双端切换即用；集成透明立绘 `ryo-bg.webp` 与 4 枚 Q 版 SD 导航图标
-  - 桌面端 52 枚与移动端全套 `24×24` SVG 线性/实心图标，零 Emoji 按钮；桌面端半透明悬浮歌词（`float.html`）；手机端黑胶唱片播放页（68% 内圈大封面 + 动效唱针）+ 超长歌名无缝跑马灯 + 极简歌曲行与底部操作面板 `#sheetDlg`
+- **双端统一视觉体系与角色主题画廊**：
+  - 顶层支持「浅色 | 深色 | 主题 | 跟随系统」4 档分段栏，选中「主题」后展开可折叠角色主题画廊，支持『孤独摇滚』山田凉（`ryo / ryo-dark`）与『BanG Dream! It's MyGO!!!!!』千早爱音（`anon / anon-dark`）亮/夜双模式，并记忆上次角色主题且实时监听系统 `prefers-color-scheme: dark`
+  - 双端集成透明立绘与 4 枚 Q 版 SD 导航图标（`ryo/*.webp`、`anon/*.webp`），桌面端 52 枚与移动端全套 `24×24` SVG 线性/实心图标，零 Emoji 按钮；桌面端半透明悬浮歌词（`float.html`）；手机端黑胶唱片播放页（68% 内圈大封面 + 动效唱针）+ 超长歌名无缝跑马灯 + 极简歌曲行与底部操作面板 `#sheetDlg`
 - **Android 原生沉浸与通知栏 / 悬浮窗升级**：
   - 纯 SDK 34 Edge-to-Edge 透明状态栏与导航栏，`WindowInsets` 自动注入 `--safe-top / --safe-bottom` 并随主题动态同步深浅色图标
   - 通知栏与 MediaSession（Android 13+ / MagicOS / 旧版同步）五键联动：`[喜欢 | 上一首 | 播放/暂停 | 下一首 | 词]`
@@ -58,6 +58,10 @@ I can't be helped because I love to play the victim
 - **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、下载/换源白名单校验、WebView 导航白名单与 CSP；**115 项单元测试** + 语法检查 + 共享资产守门 + GitHub Actions CI
 
 ## 更新记录
+
+### v1.0.17
+- **新增『BanG Dream! It's MyGO!!!!!』千早爱音主题（`anon` / `anon-dark`）**：双端同步集成官方透明立绘 `anon-bg.webp` 与 4 枚 Q 版 SD 导航图标（`anon-home / local / import / me.webp`）
+- **重构双端外观选择器**：顶层收拢为「浅色 | 深色 | 主题 | 跟随系统」4 档分段栏，山田凉与千早爱音（含各自晴/夜切换）收进仅在选中「主题」时展开的可折叠主题画廊；统一移动端设置页、「我的」页（修复残留 3×2 卡片）与桌面端设置页；`core/theme.js` 新增上次角色主题记忆与系统深色模式实时监听
 
 ### v1.0.16
 - **桌面端 UI 与交互重构**：新增亮/暗/山田凉 Design Token（`renderer/css/tokens.css`）与 52 枚 24×24 SVG 图标（全面清除 Emoji 按钮）；`main/windows.js` 暗色冷启动防白屏；顶栏全局搜索（`Ctrl+K`）、三档响应式侧栏（`960px` 收起为 `68px` 图标栏）、仪表盘首页、Apple Music 风格沉浸歌词页（`#lpMiniPanel` 左侧锚定 + `#lpResume` 置于滚动区外）、防碰撞三列播放栏与音量悬停桥接、半透明悬浮歌词（`float.html`）、分组设置卡片与 LUFS 仪表盘
@@ -99,9 +103,9 @@ I can't be helped because I love to play the victim
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| Windows 10/11 x64 | `music-play-Setup-1.0.16.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
-| Android 7.0+ | `music-play-1.0.16.apk` | 正式签名包（`versionCode 116`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
-| 源码 | `music-play-src-1.0.16.zip` | 桌面端 + Android 端完整源码（`v1.0.16`） |
+| Windows 10/11 x64 | `music-play-Setup-1.0.17.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
+| Android 7.0+ | `music-play-1.0.17.apk` | 正式签名包（`versionCode 117`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
+| 源码 | `music-play-src-1.0.17.zip` | 桌面端 + Android 端完整源码（`v1.0.17`） |
 
 Android 首次使用请允许「所有文件访问权限」（用于删除 / 写入 `Music/` 目录）与「显示在其他应用上层」（悬浮歌词）；Android 13+ 还需允许通知权限以显示播放控制。
 
