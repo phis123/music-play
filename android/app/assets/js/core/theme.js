@@ -11,11 +11,23 @@ const THEME_LABELS = {
   dark: '深色',
   ryo: '山田凉',
   'ryo-dark': '山田凉·夜',
+  anon: '千早爱音',
+  'anon-dark': '千早爱音·夜',
   auto: '跟随系统',
 };
 
+const CUSTOM_THEMES = new Set(['ryo', 'ryo-dark', 'anon', 'anon-dark']);
+function isCustomTheme(mode) { return CUSTOM_THEMES.has(mode); }
+function getLastCustomTheme() {
+  try {
+    const v = localStorage.getItem('lastCustomTheme');
+    if (isCustomTheme(v)) return v;
+  } catch (e) { }
+  return 'ryo';
+}
+
 function resolveTheme(mode) {
-  if (mode === 'dark' || mode === 'light' || mode === 'ryo' || mode === 'ryo-dark') return mode;
+  if (mode === 'dark' || mode === 'light' || isCustomTheme(mode)) return mode;
   try {
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   } catch (e) { return 'light'; }
@@ -25,7 +37,7 @@ function syncSystemBars() {
   const npEl = document.getElementById('np');
   const isNpOpen = !!(npEl && !npEl.classList.contains('hidden'));
   const eff = document.documentElement.dataset.theme || resolveTheme(S.theme);
-  const darkBg = isNpOpen || eff === 'dark' || eff === 'ryo-dark';
+  const darkBg = isNpOpen || eff === 'dark' || eff === 'ryo-dark' || eff === 'anon-dark';
   try {
     if (window.Android && typeof window.Android.setSystemBars === 'function') {
       window.Android.setSystemBars(darkBg);
@@ -36,13 +48,18 @@ function syncSystemBars() {
 }
 
 function applyTheme(mode) {
+  if (mode === 'theme') mode = getLastCustomTheme();
+  if (mode === 'system') mode = 'auto';
   if (mode) S.theme = mode;
+  if (isCustomTheme(S.theme)) {
+    try { localStorage.setItem('lastCustomTheme', S.theme); } catch (e) { }
+  }
   try { localStorage.setItem('theme', S.theme); } catch (e) { }
   const eff = resolveTheme(S.theme);
   document.documentElement.dataset.theme = eff;
   const meta = document.getElementById('metaThemeColor');
   if (meta) {
-    const colorMap = { dark: '#0d0e12', light: '#f5f5f8', ryo: '#EFF5FC', 'ryo-dark': '#0D1522' };
+    const colorMap = { dark: '#0d0e12', light: '#f5f5f8', ryo: '#EFF5FC', 'ryo-dark': '#0D1522', anon: '#FDF4F7', 'anon-dark': '#161014' };
     meta.setAttribute('content', colorMap[eff] || '#f5f5f8');
   }
   syncSystemBars();
@@ -52,8 +69,17 @@ function applyTheme(mode) {
   }
 }
 
+try {
+  const mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
+  if (mq && typeof mq.addEventListener === 'function') {
+    mq.addEventListener('change', function () {
+      if (S.theme === 'auto' || S.theme === 'system') applyTheme('auto');
+    });
+  }
+} catch (e) { }
+
 function cycleTheme() {
-  const order = ['light', 'dark', 'ryo', 'ryo-dark'];
+  const order = ['light', 'dark', 'ryo', 'ryo-dark', 'anon', 'anon-dark', 'auto'];
   const idx = order.indexOf(S.theme);
   const next = order[(idx + 1) % order.length];
   applyTheme(next);

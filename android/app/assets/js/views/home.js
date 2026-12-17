@@ -182,12 +182,15 @@ function homeTopBar() {
   const lufsLabel = S.normEnabled
     ? (S.normPreset === 'night' ? 'LUFS 夜间' : S.normPreset === 'boost' ? 'LUFS 增强' : 'LUFS -14')
     : '响度均衡关闭';
-  const themeIco = S.theme === 'ryo' ? 'moon' : S.theme === 'ryo-dark' ? 'sun' : 'sparkle';
-  const themeTitle = S.theme === 'ryo' ? '切换山田凉·夜' : S.theme === 'ryo-dark' ? '切换山田凉·晴' : '一键切换山田凉主题';
+  const isDarkTheme = S.theme === 'dark' || S.theme === 'ryo-dark' || S.theme === 'anon-dark';
+  const isCharaTheme = S.theme === 'ryo' || S.theme === 'ryo-dark' || S.theme === 'anon' || S.theme === 'anon-dark';
+  const themeIco = isCharaTheme ? (isDarkTheme ? 'sun' : 'moon') : 'sparkle';
+  const themeTitle = '切换外观主题（当前：' + (THEME_LABELS[S.theme] || '浅色') + '）';
   return `<div class="home-topbar">
     <div class="home-topbar-left">
       <div class="home-title-row">
         <img class="ryo-brand-ico" src="img/ryo/ryo-home.webp" alt="" aria-hidden="true">
+        <img class="anon-brand-ico" src="img/anon/anon-home.webp" alt="" aria-hidden="true">
         <h1 class="h1">${_homeGreeting()}</h1>
       </div>
       <div class="sub">本地 ${S.tracks.length} 首 · 喜欢 ${S.favs.size} 首 · ${S.playlists.length} 个歌单</div>

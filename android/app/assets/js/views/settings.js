@@ -225,19 +225,52 @@ function viewSettings() {
             <div class="set-card-desc">主题切换、曲库体检、封面歌词补齐与缓存清理</div>
           </div>
         </div>
-        <div class="set-row">
+        <div class="set-row set-row--theme">
           <div class="set-row-main">
-            <div class="set-row-label">界面外观主题</div>
-            <div class="set-row-sub">浅色 / 深色 / 『孤独摇滚』山田凉（晴·夜）</div>
+            <div class="set-row-label">界面外观</div>
+            <div class="set-row-sub">${isCustomTheme(S.theme) ? ('当前主题：' + esc(THEME_LABELS[S.theme] || S.theme)) : (S.theme === 'auto' || S.theme === 'system' ? '自动随系统深浅色切换' : '浅色 / 深色 / 主题 / 跟随系统')}</div>
           </div>
           <div class="set-row-ctrl">
             <div class="set-seg set-seg--4">
-              <button type="button" data-theme-set="light" class="${S.theme === 'light' || S.theme === 'auto' ? 'on' : ''}">浅色</button>
+              <button type="button" data-theme-set="light" class="${S.theme === 'light' ? 'on' : ''}">浅色</button>
               <button type="button" data-theme-set="dark" class="${S.theme === 'dark' ? 'on' : ''}">深色</button>
-              <button type="button" data-theme-set="ryo" class="${S.theme === 'ryo' ? 'on' : ''}">山田凉</button>
-              <button type="button" data-theme-set="ryo-dark" class="${S.theme === 'ryo-dark' ? 'on' : ''}">山田凉·夜</button>
+              <button type="button" data-theme-set="theme" class="${isCustomTheme(S.theme) ? 'on' : ''}">主题</button>
+              <button type="button" data-theme-set="auto" class="${S.theme === 'auto' || S.theme === 'system' ? 'on' : ''}">跟随系统</button>
             </div>
           </div>
+          ${isCustomTheme(S.theme) ? `
+          <div class="theme-gallery">
+            <div class="theme-card ${S.theme === 'ryo' || S.theme === 'ryo-dark' ? 'on' : ''}" data-theme-set="${(S.theme === 'ryo-dark' || S.theme === 'anon-dark') ? 'ryo-dark' : 'ryo'}">
+              <img class="theme-card-ico" src="img/ryo/ryo-home.webp" alt="山田凉">
+              <div class="theme-card-meta">
+                <div class="theme-card-name">山田凉</div>
+                <div class="theme-card-sub">
+                  <span class="theme-dot" style="background:#3B5E98"></span>
+                  <span class="theme-dot" style="background:#E8C547"></span>
+                  <span>孤独摇滚</span>
+                </div>
+              </div>
+              <div class="theme-card-modes">
+                <button type="button" data-theme-set="ryo" class="${S.theme === 'ryo' ? 'on' : ''}">晴</button>
+                <button type="button" data-theme-set="ryo-dark" class="${S.theme === 'ryo-dark' ? 'on' : ''}">夜</button>
+              </div>
+            </div>
+            <div class="theme-card ${S.theme === 'anon' || S.theme === 'anon-dark' ? 'on' : ''}" data-theme-set="${(S.theme === 'ryo-dark' || S.theme === 'anon-dark') ? 'anon-dark' : 'anon'}">
+              <img class="theme-card-ico" src="img/anon/anon-home.webp" alt="千早爱音">
+              <div class="theme-card-meta">
+                <div class="theme-card-name">千早爱音</div>
+                <div class="theme-card-sub">
+                  <span class="theme-dot" style="background:#E86F91"></span>
+                  <span class="theme-dot" style="background:#7B92B2"></span>
+                  <span>MyGO!!!!!</span>
+                </div>
+              </div>
+              <div class="theme-card-modes">
+                <button type="button" data-theme-set="anon" class="${S.theme === 'anon' ? 'on' : ''}">晴</button>
+                <button type="button" data-theme-set="anon-dark" class="${S.theme === 'anon-dark' ? 'on' : ''}">夜</button>
+              </div>
+            </div>
+          </div>` : ''}
         </div>
         <div class="set-row">
           <div class="set-row-main">

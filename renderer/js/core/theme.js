@@ -11,18 +11,35 @@ const THEME_LABELS = {
   dark: '深色',
   ryo: '山田凉',
   'ryo-dark': '山田凉·夜',
+  anon: '千早爱音',
+  'anon-dark': '千早爱音·夜',
   auto: '跟随系统',
 }
 
+const CUSTOM_THEMES = new Set(['ryo', 'ryo-dark', 'anon', 'anon-dark'])
+export function isCustomTheme(mode) { return CUSTOM_THEMES.has(mode) }
+export function getLastCustomTheme() {
+  try {
+    const v = localStorage.getItem('desk:lastCustomTheme')
+    if (isCustomTheme(v)) return v
+  } catch { }
+  return 'ryo'
+}
+
 export function resolveTheme(mode) {
-  if (mode === 'dark' || mode === 'light' || mode === 'ryo' || mode === 'ryo-dark') return mode
+  if (mode === 'dark' || mode === 'light' || isCustomTheme(mode)) return mode
   try {
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
   } catch { return 'light' }
 }
 
 export function applyTheme(mode) {
+  if (mode === 'theme') mode = getLastCustomTheme()
+  if (mode === 'system') mode = 'auto'
   if (mode) state.theme = mode
+  if (isCustomTheme(state.theme)) {
+    try { localStorage.setItem('desk:lastCustomTheme', state.theme) } catch { }
+  }
   try { localStorage.setItem('desk:theme', state.theme) } catch { }
   const eff = resolveTheme(state.theme)
   document.documentElement.dataset.theme = eff
@@ -34,13 +51,22 @@ export function applyTheme(mode) {
     btn.title = '切换外观主题（当前：' + label + '）'
     const useEl = btn.querySelector('use')
     if (useEl) {
-      useEl.setAttribute('href', (eff === 'ryo' || eff === 'ryo-dark') ? '#ico-sparkle' : eff === 'dark' ? '#ico-moon' : '#ico-sun')
+      useEl.setAttribute('href', (eff === 'ryo' || eff === 'ryo-dark' || eff === 'anon' || eff === 'anon-dark') ? '#ico-sparkle' : eff === 'dark' ? '#ico-moon' : '#ico-sun')
     }
   }
 }
 
+try {
+  const mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)')
+  if (mq && typeof mq.addEventListener === 'function') {
+    mq.addEventListener('change', () => {
+      if (state.theme === 'auto' || state.theme === 'system') applyTheme('auto')
+    })
+  }
+} catch { }
+
 export function cycleTheme() {
-  const order = ['light', 'dark', 'ryo', 'ryo-dark']
+  const order = ['light', 'dark', 'ryo', 'ryo-dark', 'anon', 'anon-dark', 'auto']
   const idx = order.indexOf(state.theme)
   const next = order[(idx + 1) % order.length]
   applyTheme(next)

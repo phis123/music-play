@@ -13,10 +13,7 @@ function handleSettingsClick(e) {
   }
   if (e.target.closest('[data-quick-theme]')) {
     e.stopPropagation();
-    const next = S.theme === 'ryo' ? 'ryo-dark' : 'ryo';
-    applyTheme(next);
-    render();
-    toast(next === 'ryo' ? '已切换：山田凉·晴' : '已切换：山田凉·夜');
+    cycleTheme();
     return true;
   }
   const themeBtn = e.target.closest('[data-theme-set]');

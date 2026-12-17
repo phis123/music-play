@@ -1,3 +1,4 @@
+import { isCustomTheme } from '../core/theme.js'
 /**
  * views/settings.js — 设置页视图（分组内嵌卡片 + 开关 + LUFS 响度进度条）
  */
@@ -184,19 +185,54 @@ export function viewSettings() {
           <div class="set-card-desc">将低频维护工具集中收纳，保持日常听歌界面干净清爽</div>
         </div>
       </div>
-      <div class="set-row">
-        <div class="set-row-main">
-          <div class="set-row-label">界面外观主题</div>
-          <div class="set-row-sub">浅色 / 深色 / 『孤独摇滚』山田凉（晴·夜）</div>
-        </div>
-        <div class="set-row-ctrl">
-          <div class="set-seg">
-            <button data-set-theme="light" class="${state.theme === 'light' || state.theme === 'auto' ? 'on' : ''}">浅色</button>
-            <button data-set-theme="dark" class="${state.theme === 'dark' ? 'on' : ''}">深色</button>
-            <button data-set-theme="ryo" class="${state.theme === 'ryo' ? 'on' : ''}">山田凉</button>
-            <button data-set-theme="ryo-dark" class="${state.theme === 'ryo-dark' ? 'on' : ''}">山田凉·夜</button>
+      <div class="set-row set-row--theme">
+        <div class="set-row-head">
+          <div class="set-row-main">
+            <div class="set-row-label">界面外观</div>
+            <div class="set-row-sub">${isCustomTheme(state.theme) ? '当前已启用角色主题，可在下方切换主题或晴/夜' : (state.theme === 'auto' || state.theme === 'system' ? '自动随系统深浅色切换' : '选择浅色、深色、额外主题或跟随系统')}</div>
+          </div>
+          <div class="set-row-ctrl">
+            <div class="set-seg">
+              <button data-set-theme="light" class="${state.theme === 'light' ? 'on' : ''}">浅色</button>
+              <button data-set-theme="dark" class="${state.theme === 'dark' ? 'on' : ''}">深色</button>
+              <button data-set-theme="theme" class="${isCustomTheme(state.theme) ? 'on' : ''}">主题</button>
+              <button data-set-theme="auto" class="${state.theme === 'auto' || state.theme === 'system' ? 'on' : ''}">跟随系统</button>
+            </div>
           </div>
         </div>
+        ${isCustomTheme(state.theme) ? `
+        <div class="theme-gallery">
+          <div class="theme-card ${state.theme === 'ryo' || state.theme === 'ryo-dark' ? 'on' : ''}" data-set-theme="${(state.theme === 'ryo-dark' || state.theme === 'anon-dark') ? 'ryo-dark' : 'ryo'}">
+            <img class="theme-card-ico" src="img/ryo/ryo-home.webp" alt="山田凉">
+            <div class="theme-card-meta">
+              <div class="theme-card-name">山田凉</div>
+              <div class="theme-card-sub">
+                <span class="theme-dot" style="background:#3B5E98"></span>
+                <span class="theme-dot" style="background:#E8C547"></span>
+                <span>孤独摇滚</span>
+              </div>
+            </div>
+            <div class="theme-card-modes">
+              <button data-set-theme="ryo" class="${state.theme === 'ryo' ? 'on' : ''}">晴</button>
+              <button data-set-theme="ryo-dark" class="${state.theme === 'ryo-dark' ? 'on' : ''}">夜</button>
+            </div>
+          </div>
+          <div class="theme-card ${state.theme === 'anon' || state.theme === 'anon-dark' ? 'on' : ''}" data-set-theme="${(state.theme === 'ryo-dark' || state.theme === 'anon-dark') ? 'anon-dark' : 'anon'}">
+            <img class="theme-card-ico" src="img/anon/anon-home.webp" alt="千早爱音">
+            <div class="theme-card-meta">
+              <div class="theme-card-name">千早爱音</div>
+              <div class="theme-card-sub">
+                <span class="theme-dot" style="background:#E86F91"></span>
+                <span class="theme-dot" style="background:#7B92B2"></span>
+                <span>MyGO!!!!!</span>
+              </div>
+            </div>
+            <div class="theme-card-modes">
+              <button data-set-theme="anon" class="${state.theme === 'anon' ? 'on' : ''}">晴</button>
+              <button data-set-theme="anon-dark" class="${state.theme === 'anon-dark' ? 'on' : ''}">夜</button>
+            </div>
+          </div>
+        </div>` : ''}
       </div>
       <div class="set-row">
         <div class="set-row-main">
