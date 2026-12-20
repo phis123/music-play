@@ -1,9 +1,9 @@
 'use strict'
 /**
- * main/net.js — 网易云 API 侧：netapi 启停、在线搜索、试听/下载、换源、自动抓词
+ * main/net.js — 网易云 API 侧：纯 Node weapi 直连搜索、试听/下载、换源、自动抓词
  *
  * 下载上限（200MB）与流式兜底都在 netapi.js 内，本模块不重复实现，只做：
- * - 启停（ensureServer）；
+ * - 保留兼容的 startServer 入口（直连模式无需启动本地 HTTP 子服务）；
  * - 下载/换源参数经 lib/path-guard.js 的 validateDownloadPayload /
  *   validateReplaceSourcePayload 归一化后再交给 netapi，杜绝渲染层透传任意写入路径；
  * - 自动抓词写旁挂 .lrc 前做 assertInsideLibrary + assertSafeWriteTarget 校验。

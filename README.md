@@ -1,6 +1,6 @@
 # music-play
 
-**v1.0.17 · 正式版**
+**v1.0.18 · 正式版**
 
 一个专注**双语歌词**的本地音乐播放器——原文一行、译文一行，跟着播放平滑滚动。支持 Windows 桌面端（Electron 45）与 Android 移动端（原生 Java + WebView）。
 
@@ -30,7 +30,7 @@ I can't be helped because I love to play the victim
 <堕落天使手持剪刀狂奔，剪断我的三根手指>
 ```
 
-## 功能特性（v1.0.17）
+## 功能特性（v1.0.18）
 
 - **本地曲库管理**：递归扫描音频目录，支持 `mp3 / flac / wav / m4a / ogg / aac / opus`，自动记忆自定义音乐目录；增量扫描缓存（`scan-cache.json`）+ 封面缩略图 LRU，数百首曲库秒开；支持侧车 `<base>.meta.json` 持久化元信息，跨重装/拷机不丢歌手与封面
 - **播放控制与队列**：顺序循环 / 单曲循环 / 随机播放，内置可视化播放队列抽屉（当前曲目动态声波指示、插队「下一首播放」、移除与清空）；桌面端顶栏支持全局搜索（`Ctrl+K`）与三档响应式侧栏（`960px` 窄屏收起为 `68px` 图标栏），防碰撞三列播放栏与音量悬停桥接
@@ -55,9 +55,13 @@ I can't be helped because I love to play the victim
   - 纯 SDK 34 Edge-to-Edge 透明状态栏与导航栏，`WindowInsets` 自动注入 `--safe-top / --safe-bottom` 并随主题动态同步深浅色图标
   - 通知栏与 MediaSession（Android 13+ / MagicOS / 旧版同步）五键联动：`[喜欢 | 上一首 | 播放/暂停 | 下一首 | 词]`
   - 桌面悬浮歌词支持三态循环（关 → 开 → 锁定穿透 `词🔒` → 关，`FLAG_NOT_TOUCHABLE`），未锁定时轻点弹出锁/关迷你条
-- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、下载/换源白名单校验、WebView 导航白名单与 CSP；**115 项单元测试** + 语法检查 + 共享资产守门 + GitHub Actions CI
+- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、下载/换源白名单校验、WebView 导航白名单与 CSP；**117 项单元测试** + 语法检查 + 共享资产守门 + GitHub Actions CI
 
 ## 更新记录
+
+### v1.0.18
+- **桌面端去依赖直连重构**：移除已归档废弃的 `@neteasecloudmusicapienhanced/api` 及本地 Express 子服务，新增零外部依赖纯 Node 协议模块 `lib/weapi.js`（与 Android 端 `neta.js` 同源 `AES-128-CBC + RSA`，自动解压 `gzip / deflate / br`、16MB 响应上限与 25s 超时保护）
+- **接口可用性与歌单完整度提升**：`netapi.js` 全部 6 组接口切至直连 `music.163.com/weapi`；音频直链新增 `/song/enhance/player/url/v1` 自动兜底；`playlistSongs` 改为 `/v6/playlist/detail` 拉取完整 `trackIds` 后每 100 首分批查询，消除桌面端大歌单截断问题
 
 ### v1.0.17
 - **新增『BanG Dream! It's MyGO!!!!!』千早爱音主题（`anon` / `anon-dark`）**：双端同步集成官方透明立绘 `anon-bg.webp` 与 4 枚 Q 版 SD 导航图标（`anon-home / local / import / me.webp`）
@@ -103,9 +107,9 @@ I can't be helped because I love to play the victim
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| Windows 10/11 x64 | `music-play-Setup-1.0.17.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
-| Android 7.0+ | `music-play-1.0.17.apk` | 正式签名包（`versionCode 117`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
-| 源码 | `music-play-src-1.0.17.zip` | 桌面端 + Android 端完整源码（`v1.0.17`） |
+| Windows 10/11 x64 | `music-play-Setup-1.0.18.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
+| Android 7.0+ | `music-play-1.0.18.apk` | 正式签名包（`versionCode 118`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
+| 源码 | `music-play-src-1.0.18.zip` | 桌面端 + Android 端完整源码（`v1.0.18`） |
 
 Android 首次使用请允许「所有文件访问权限」（用于删除 / 写入 `Music/` 目录）与「显示在其他应用上层」（悬浮歌词）；Android 13+ 还需允许通知权限以显示播放控制。
 
@@ -120,7 +124,7 @@ pnpm start
 单元测试与守门检查：
 
 ```bash
-npm test                 # node --test，115 项全绿
+npm test                 # node --test，117 项全绿
 npm run lint:syntax      # 全部 JS/MJS 语法校验
 npm run verify:assets    # 校验双端 UMD 同步副本逐字节一致与页面引用
 ```
@@ -144,11 +148,11 @@ main.js              桌面端主进程薄入口：生命周期与模块装配
 preload.js           contextBridge 安全桥
 main/                桌面端主进程分域模块：ipc-registry / library / net / windows / diag
 renderer/            桌面端 UI：index.html / float.html / css / js（core / library / player / views）
-lib/                 公共模块：lufs 真响度 / loudness 兼容层 / lrc 解析 / random 随机 / path-guard / ipc-guard / library-scan
+lib/                 公共模块：weapi 直连 / lufs 真响度 / loudness 兼容层 / lrc 解析 / random 随机 / path-guard / ipc-guard / library-scan
 netapi.js            内置网易云接口封装（搜索、歌词、音频地址、下载）
 assets/              应用图标与内置资源
 android/app/         Android 客户端源码（Java 前台播放服务 + WebView 自适应 UI v2）
-test/                node --test 单元测试（115 项）
+test/                node --test 单元测试（117 项）
 tools/               打包与守门脚本（build-apk.mjs / lint-syntax.mjs / verify-assets.mjs / music-play.iss）
 docs/                构建指南、架构文档与阶段验证报告
 ```

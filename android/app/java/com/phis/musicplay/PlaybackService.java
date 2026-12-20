@@ -97,7 +97,7 @@ public class PlaybackService extends Service {
     private String bgTaskTitle = "", bgTaskSub = "";
     private PowerManager.WakeLock bgWakeLock = null;
 
-    public static volatile String buildTagText = "2026-12-17.20:45-v1.0.17";
+    public static volatile String buildTagText = "2026-12-20.17:30-v1.0.18";
 
     /** 播放状态回调（Bridge 实现，用来推给网页） */
     public interface Listener {

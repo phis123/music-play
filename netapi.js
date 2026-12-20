@@ -1,6 +1,6 @@
 /**
- * 内置网易云 API（跑在 Electron 自带 Node 里，不依赖系统 Node / 外部服务）
- * 首次调用时惰性启动，端口自动挑选，临时文件写到应用自己的目录。
+ * 内置网易云 API（纯 Node weapi 直连 music.163.com，零外部服务与第三方依赖）。
+ * 与 Android 端 android/app/assets/js/neta.js 同源，不再启动本地 Express 子服务。
  */
 const path = require('path')
 const fs = require('fs')
@@ -8,6 +8,7 @@ const fsp = fs.promises
 const net = require('net')
 const http = require('http')
 const https = require('https')
+const { postWeapi } = require('./lib/weapi')
 const { assertInsideLibrary, assertSafeWriteTarget } = require('./lib/path-guard')
 // Electron 只在应用内可用；测试时用 plain node 直接 require 本模块，
 // 此时 require('electron') 不存在（或只返回二进制路径字符串，无 app 对象），
@@ -22,17 +23,6 @@ if (!app || typeof app.getPath !== 'function') {
   app = { getPath: () => require('os').tmpdir() }
 }
 
-let ncmPort = 0
-let bootPromise = null
-
-// 网易云 API 启动重试配置（见核实报告第 6 节）：
-// - BOOT_MAX_RETRIES：启动失败后最多再试 2 次，即最多尝试 3 次；
-// - BOOT_RETRY_DELAY_MS：每次重试前等待 1s（固定退避，不引入指数退避依赖）；
-// - BOOT_START_PORT：端口从 3300 起自动挑选（行为不变）；
-// - BOOT_MAX_PORT_TRIES：findFreePort 最多探测 100 个端口，超限即抛错，
-//   避免原先无上限递归在端口连续被占时无限加深。
-const BOOT_MAX_RETRIES = 2
-const BOOT_RETRY_DELAY_MS = 1000
 const BOOT_START_PORT = 3300
 const BOOT_MAX_PORT_TRIES = 100
 
@@ -44,7 +34,7 @@ function log(msg) {
   } catch { /* 忽略 */ }
 }
 
-function findFreePort(start, tried = 0) {
+function findFreePort(start = BOOT_START_PORT, tried = 0) {
   return new Promise((resolve, reject) => {
     if (tried >= BOOT_MAX_PORT_TRIES) {
       reject(new Error(`没有空闲端口（已尝试 ${BOOT_MAX_PORT_TRIES} 个，从 ${start - tried} 起）`))
@@ -63,71 +53,10 @@ function findFreePort(start, tried = 0) {
   })
 }
 
+/** 直连模式下无需启动本地 HTTP 子服务，保留无副作用异步签名以兼容既有调用方 */
 async function ensureServer() {
-  if (ncmPort) return ncmPort
-  if (bootPromise) return bootPromise
-  bootPromise = (async () => {
-    let lastErr = null
-    for (let attempt = 0; attempt <= BOOT_MAX_RETRIES; attempt++) {
-     try {
-      // 关键：把临时目录指到应用自己的目录，不写系统 TEMP
-      const tmp = path.join(app.getPath('userData'), 'ncm-tmp')
-      fs.mkdirSync(tmp, { recursive: true })
-      process.env.TEMP = tmp
-      process.env.TMP = tmp
-
-      // 内置引导文件（api-enhanced 在 require 时就会读这两个文件）
-      const assets = path.join(__dirname, 'assets')
-      for (const f of ['anonymous_token', 'xeapi_public_key']) {
-        const dst = path.join(tmp, f)
-        if (fs.existsSync(dst)) continue
-        const srcFile = path.join(assets, f)
-        if (fs.existsSync(srcFile)) fs.copyFileSync(srcFile, dst)
-        else fs.writeFileSync(dst, '')
-      }
-
-      // 每次尝试都重新挑端口：若上次是 EADDRINUSE（探测与绑定之间的
-      // TOCTOU 窗口被别的进程抢占），这次会拿到另一个空闲端口再试。
-      const port = await findFreePort(BOOT_START_PORT)
-      log(`booting on port ${port}, tmp=${tmp}`)
-      const { serveNcmApi } = require('@neteasecloudmusicapienhanced/api/server.js')
-      await serveNcmApi({ port, host: '127.0.0.1', checkVersion: false })
-      ncmPort = port
-      log(`ready on ${port}`)
-      return port
-     } catch (e) {
-       lastErr = e
-       log(`BOOT FAILED (attempt ${attempt + 1}/${BOOT_MAX_RETRIES + 1}): ` + (e && e.stack || e))
-       if (attempt < BOOT_MAX_RETRIES) {
-         if (e && e.code === 'EADDRINUSE') log('端口被抢占，下次重试将重新挑选端口')
-         await new Promise((r) => setTimeout(r, BOOT_RETRY_DELAY_MS))
-       }
-     }
-    }
-    // 全部尝试失败：先把 bootPromise 置空再重抛（ncmPort 已是 0，无需另设），
-    // 让下一次调用可以重新启动；否则调用方会永远拿到同一个已 rejected 的
-    // Promise，直到重启应用（见核实报告第 6 节）。
-    bootPromise = null
-    throw lastErr
-  })()
-  return bootPromise
+  return 0
 }
-
-function get(apiPath) {
-  return new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port: ncmPort, path: apiPath, timeout: 25000 }, (res) => {
-      const chunks = []
-      res.on('data', (c) => chunks.push(c))
-      res.on('end', () => {
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch (e) { reject(e) }
-      })
-    })
-    req.on('timeout', () => req.destroy(new Error('请求超时')))
-    req.on('error', reject)
-  })
-}
-
-const qs = (o) => Object.entries(o).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&')
 
 /* ---------------- 归一化 ---------------- */
 function normSong(s) {
@@ -175,9 +104,10 @@ async function fillCovers(songs) {
   const need = songs.filter((s) => !s.cover && s.id).map((s) => s.id)
   if (!need.length) return songs
   try {
-    const d = await get(`/song/detail?${qs({ ids: need.slice(0, 100).join(',') })}`)
-    const bag = d.data || d
-    const list = bag.songs || []
+    const d = await postWeapi('/v3/song/detail', {
+      c: JSON.stringify(need.slice(0, 100).map((id) => ({ id }))),
+    })
+    const list = (d && d.songs) || []
     const map = new Map()
     for (const raw of list) {
       const al = raw.al || raw.album || {}
@@ -192,36 +122,54 @@ async function fillCovers(songs) {
 
 /* ---------------- 搜索 ---------------- */
 async function searchSongs(keywords, limit = 30) {
-  await ensureServer()
-  const d = await get(`/search?${qs({ keywords, type: 1, limit })}`)
-  const bag = d.data || d
-  const songs = (bag.result && bag.result.songs) || bag.songs || []
+  const d = await postWeapi('/cloudsearch/pc', {
+    s: keywords,
+    type: 1,
+    limit,
+    offset: 0,
+    total: true,
+  })
+  const r = (d && d.result) || {}
+  const songs = r.songs || []
   return fillCovers(songs.map(normSong))
 }
 
 async function searchVoices(keywords, limit = 30) {
-  await ensureServer()
-  const d = await get(`/search?${qs({ keywords, type: 2000, limit })}`)
-  const bag = d.data || d
-  const res = (bag.result && bag.result.resources) || bag.resources || []
+  const d = await postWeapi('/search/voice/get', {
+    keyword: keywords,
+    scene: 'normal',
+    limit,
+    offset: 0,
+  })
+  const res = (d && d.data && (d.data.resources || d.data.list)) || []
   return res.map(normVoice).filter((v) => v.voiceId && v.mainTrackId)
 }
 
 /* ---------------- 试听 / 下载 ---------------- */
 async function trackInfo(trackId) {
-  await ensureServer()
-  const d = await get(`/song/url?${qs({ id: trackId })}`)
-  const arr = (d.data || d) || []
-  const first = Array.isArray(arr) ? arr[0] : null
+  const d = await postWeapi('/song/enhance/player/url', {
+    ids: '[' + trackId + ']',
+    br: 320000,
+  })
+  const arr = (d && d.data) || []
+  let first = Array.isArray(arr) ? arr[0] : null
+  if (!first || !first.url) {
+    try {
+      const d1 = await postWeapi('/song/enhance/player/url/v1', {
+        ids: '[' + trackId + ']',
+        level: 'exhigh',
+        encodeType: 'aac',
+      })
+      const arr1 = (d1 && d1.data) || []
+      if (Array.isArray(arr1) && arr1[0] && arr1[0].url) first = arr1[0]
+    } catch { /* v1 兜底失败保留原始结果 */ }
+  }
   return { url: (first && first.url) || '', br: (first && first.br) || 0, size: (first && first.size) || 0 }
 }
 
 async function trackUrl(trackId) {
-  await ensureServer()
-  const d = await get(`/song/url?${qs({ id: trackId })}`)
-  const arr = (d.data || d) || []
-  const first = Array.isArray(arr) ? arr[0] : null
-  return (first && first.url) || ''
+  const info = await trackInfo(trackId)
+  return info.url || ''
 }
 
 
@@ -258,11 +206,18 @@ function mergeLrc(main, trans) {
 }
 
 async function lyric(songId) {
-  await ensureServer()
-  const d = await get(`/lyric?${qs({ id: songId })}`)
-  const bag = d.data || d
-  const main = (bag.lrc || {}).lyric || ''
-  const trans = (bag.tlyric || {}).lyric || ''
+  const d = await postWeapi('/song/lyric', {
+    id: songId,
+    lv: -1,
+    kv: -1,
+    tv: -1,
+    rv: -1,
+    cp: false,
+    cs: false,
+    lrcType: 1,
+  })
+  const main = (d && d.lrc && d.lrc.lyric) || ''
+  const trans = (d && d.tlyric && d.tlyric.lyric) || ''
   return mergeLrc(main, trans)
 }
 
@@ -866,20 +821,37 @@ function rankVoices(list, raw, clean, fa, duration, fullArtist) {
   return scored.map((x) => x.v)
 }
 /* ---------------- 歌单曲目 ---------------- */
-async function playlistSongs(id) {
-  await ensureServer()
-  const d = await get(`/playlist/detail?${qs({ id })}`)
-  const bag = d.data || d
-  const pl = bag.playlist || {}
-  const tracks = pl.tracks || []
-  return { name: pl.name || '', cover: pl.coverImgUrl || '', songs: tracks.map(normSong) }
+async function playlistSongs(id, max = 1000) {
+  const d = await postWeapi('/v6/playlist/detail', { id, n: 1000, s: 8 })
+  const pl = (d && d.playlist) || {}
+  const name = pl.name || ''
+  const cover = pl.coverImgUrl || ''
+  const ids = (pl.trackIds || []).map((x) => x && x.id).filter(Boolean)
+  const limit = Math.min(max || 1000, ids.length)
+  if (!limit) {
+    return { name, cover, songs: (pl.tracks || []).map(normSong) }
+  }
+  const out = []
+  for (let i = 0; i < limit; i += 100) {
+    const chunk = ids.slice(i, Math.min(i + 100, limit))
+    try {
+      const r = await postWeapi('/v3/song/detail', {
+        c: JSON.stringify(chunk.map((x) => ({ id: x }))),
+      })
+      for (const s of (r && r.songs) || []) out.push(normSong(s))
+    } catch { }
+    if (i + 100 < limit) {
+      await new Promise((res) => setTimeout(res, 150))
+    }
+  }
+  return { name, cover, songs: out.length ? out : (pl.tracks || []).map(normSong) }
 }
 
 async function songDetail(id) {
-  await ensureServer()
-  const d = await get(`/song/detail?${qs({ ids: String(id) })}`)
-  const bag = d.data || d
-  return (bag.songs || []).map(normSong)
+  const d = await postWeapi('/v3/song/detail', {
+    c: JSON.stringify([{ id }]),
+  })
+  return ((d && d.songs) || []).map(normSong)
 }
 
 module.exports = {
@@ -908,5 +880,5 @@ module.exports = {
   fetchBuffer,
   sidecarLrcPath,
   MAX_COVER_BYTES,
-  getPort: () => ncmPort,
+  getPort: () => 0,
 }
