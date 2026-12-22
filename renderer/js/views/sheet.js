@@ -198,7 +198,7 @@ export function sheetDialogHtml() {
                   <div class="src-sub">
                     <span>${esc([v.dj ? 'by ' + v.dj : '', v.radio || '未知电台'].filter(Boolean).join(' · '))}</span>
                     <span class="tnum">· ${fmt(v.duration)}</span>
-                    <span class="tnum">· ${fmtPlays(v.plays)}播放</span>
+                    <span class="tnum">· ${esc(fmtPlays(v.plays))}播放</span>
                     ${tagHtml}
                   </div>
                 </div>

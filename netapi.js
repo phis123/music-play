@@ -81,6 +81,8 @@ function normVoice(r) {
   const radio = bi.radio || {}
   const dj = bi.dj || (radio && radio.dj) || {}
   const rawTitle = (ui.mainTitle && ui.mainTitle.title) || ms.name || bi.name || ''
+  const rawPlays = Number(bi.listenerCount ?? bi.adjustedPlayCount)
+  const plays = Number.isFinite(rawPlays) && rawPlays > 0 ? rawPlays : 0
   return {
     cover: thumb(bi.coverUrl || (radio && radio.picUrl) || (ui.image && ui.image.imageUrl) || ''),
     voiceId: r.resourceId || bi.id || ms.id,
@@ -89,7 +91,7 @@ function normVoice(r) {
     radio: radio.name || '',
     dj: dj.nickname || '',
     duration: Math.round((bi.duration || ms.duration || 0) / 1000),
-    plays: bi.listenerCount || bi.adjustedPlayCount || 0,
+    plays,
     mainTrackId: bi.mainTrackId || ms.id || 0,
   }
 }
@@ -873,6 +875,7 @@ module.exports = {
   // plain node 测试无法直接调用。
   downloadTo,
   mergeLrc,
+  normVoice,
   parseTime,
   sanitize,
   findFreePort,

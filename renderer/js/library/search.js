@@ -257,7 +257,7 @@ export function voiceListHtml() {
         <div class="v-cov cover-box"${safeCov ? ` style="background-image:url(&quot;${esc(safeCov)}&quot;)"` : ''}></div>
         <div class="v-main">
           <div class="v-title">${esc(v.title || '(无标题)')}</div>
-          <div class="v-sub">${esc(v.radio || '未知电台')} · <span class="tnum">${fmtDur(v.duration)}</span> · <span class="tnum">${fmtPlays(v.plays)}</span>播放</div>
+          <div class="v-sub">${esc(v.radio || '未知电台')} · <span class="tnum">${fmtDur(v.duration)}</span> · <span class="tnum">${esc(fmtPlays(v.plays))}</span>播放</div>
         </div>
         <button class="btn-sm" data-preview="${i}">${ico(playing ? 'pause' : 'play', 'ic--xs ic--solid')}<span>${playing ? '停止' : '试听'}</span></button>
         <button class="btn-sm primary" data-download="${i}" ${dl && dl !== '失败' ? 'disabled' : ''}>${dl || '下载'}</button>
