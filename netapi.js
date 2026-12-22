@@ -6,9 +6,11 @@ const path = require('path')
 const fs = require('fs')
 const fsp = fs.promises
 const net = require('net')
+const dns = require('dns')
 const http = require('http')
 const https = require('https')
-const { postWeapi } = require('./lib/weapi')
+const weapi = require('./lib/weapi')
+const postWeapi = (...args) => weapi.postWeapi(...args)
 const { assertInsideLibrary, assertSafeWriteTarget } = require('./lib/path-guard')
 // Electron 只在应用内可用；测试时用 plain node 直接 require 本模块，
 // 此时 require('electron') 不存在（或只返回二进制路径字符串，无 app 对象），
@@ -166,11 +168,18 @@ async function trackInfo(trackId) {
       if (Array.isArray(arr1) && arr1[0] && arr1[0].url) first = arr1[0]
     } catch { /* v1 兜底失败保留原始结果 */ }
   }
-  return { url: (first && first.url) || '', br: (first && first.br) || 0, size: (first && first.size) || 0 }
+  const url = (first && first.url) || ''
+  if (url && !isAllowedAudioUrl(url)) {
+    throw Object.assign(new Error('AUDIO_URL_BLOCKED：不允许的音频地址'), { code: 'AUDIO_URL_BLOCKED' })
+  }
+  return { url, br: (first && first.br) || 0, size: (first && first.size) || 0 }
 }
 
 async function trackUrl(trackId) {
   const info = await trackInfo(trackId)
+  if (info.url && !isAllowedAudioUrl(info.url)) {
+    throw Object.assign(new Error('AUDIO_URL_BLOCKED：不允许的音频地址'), { code: 'AUDIO_URL_BLOCKED' })
+  }
   return info.url || ''
 }
 
@@ -237,18 +246,18 @@ function hiResCover(url, size = 600) {
 const MAX_COVER_BYTES = 15 * 1024 * 1024
 
 /**
- * 封面 URL 白名单校验（防 SSRF）：
+ * 网易云资源 URL 白名单校验（防 SSRF，封面与音频共用）：
  * - 仅允许 http/https，禁止携带 userinfo；
  * - 拒绝 IP 字面量（回环/私网/链路本地）与 localhost/.local；
- * - 仅允许网易云图片/音乐域名（*.music.126.net / *.126.net / *.163.com / *.127.net）。
+ * - 仅允许网易云图片/音乐域名（*.music.126.net / *.126.net / *.163.com / *.127.net / *.163yun.com / *.netease.com）。
  */
-function isAllowedCoverUrl(urlStr) {
+function isAllowedNeteaseUrl(urlStr) {
   if (typeof urlStr !== 'string' || !urlStr) return false
   let u
   try { u = new URL(urlStr) } catch { return false }
   if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
   if (u.username || u.password) return false
-  const host = u.hostname.toLowerCase().replace(/\.$/, '')
+  const host = u.hostname.toLowerCase().replace(/\.+$/, '')
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return false
   const bare = host.replace(/^\[|\]$/g, '')
   if (net.isIP(bare) !== 0) return false
@@ -264,6 +273,132 @@ function isAllowedCoverUrl(urlStr) {
     host === 'netease.com' ||
     host.endsWith('.netease.com')
   )
+}
+
+function isAllowedCoverUrl(urlStr) {
+  return isAllowedNeteaseUrl(urlStr)
+}
+
+function isAllowedAudioUrl(urlStr) {
+  return isAllowedNeteaseUrl(urlStr)
+}
+
+function parseIpv6Bytes(ip) {
+  const clean = String(ip || '').split('%')[0].toLowerCase()
+  if (!net.isIPv6(clean)) return null
+  let addr = clean
+  const lastColon = addr.lastIndexOf(':')
+  const tail = lastColon >= 0 ? addr.slice(lastColon + 1) : ''
+  if (tail.includes('.')) {
+    if (!net.isIPv4(tail)) return null
+    const octets = tail.split('.').map(Number)
+    const hi = ((octets[0] << 8) | octets[1]).toString(16)
+    const lo = ((octets[2] << 8) | octets[3]).toString(16)
+    addr = addr.slice(0, lastColon + 1) + hi + ':' + lo
+  }
+  const halves = addr.split('::')
+  if (halves.length > 2) return null
+  const left = halves[0] ? halves[0].split(':') : []
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+  const missing = 8 - (left.length + right.length)
+  if ((halves.length === 1 && missing !== 0) || missing < 0) return null
+  const groups = halves.length === 2
+    ? [...left, ...Array(missing).fill('0'), ...right]
+    : left
+  if (groups.length !== 8) return null
+  const bytes = new Uint8Array(16)
+  for (let i = 0; i < 8; i++) {
+    const v = parseInt(groups[i], 16)
+    if (!Number.isFinite(v) || v < 0 || v > 0xffff) return null
+    bytes[i * 2] = (v >> 8) & 0xff
+    bytes[i * 2 + 1] = v & 0xff
+  }
+  return bytes
+}
+
+/**
+ * 校验解析后的 IP 地址是否为回环、私网、链路本地、CGNAT、组播、保留或 IPv6 ULA 地址
+ * （对齐 Android BridgeNet.java:L91-L128）。
+ */
+function isBlockedIpAddress(ip) {
+  if (typeof ip !== 'string' || !ip) return true
+  const clean = ip.split('%')[0].trim()
+  if (net.isIPv4(clean)) {
+    const parts = clean.split('.').map(Number)
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
+    const [b0, b1, b2] = parts
+    // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8 (loopback)
+    if (b0 === 0 || b0 === 10 || b0 === 127) return true
+    if (b0 === 100 && (b1 & 0xc0) === 64) return true
+    // 169.254.0.0/16 (link-local), 172.16.0.0/12 (private)
+    if (b0 === 169 && b1 === 254) return true
+    if (b0 === 172 && b1 >= 16 && b1 <= 31) return true
+    // 192.0.0.0/24, 192.168.0.0/16 (private), 198.18.0.0/15 (benchmarking)
+    if (b0 === 192 && b1 === 0 && b2 === 0) return true
+    if (b0 === 192 && b1 === 168) return true
+    if (b0 === 198 && (b1 === 18 || b1 === 19)) return true
+    // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved/broadcast)
+    if (b0 >= 224) return true
+    return false
+  }
+  const raw = parseIpv6Bytes(clean)
+  if (!raw) return true
+  // :: (unspecified) or ::1 (loopback)
+  let allZeroPrefix = true
+  for (let i = 0; i < 15; i++) {
+    if (raw[i] !== 0) { allZeroPrefix = false; break }
+  }
+  if (allZeroPrefix && (raw[15] === 0 || raw[15] === 1)) return true
+  // IPv4-mapped ::ffff:a.b.c.d
+  let v4Mapped = true
+  for (let i = 0; i < 10; i++) {
+    if (raw[i] !== 0) { v4Mapped = false; break }
+  }
+  if (v4Mapped && raw[10] === 0xff && raw[11] === 0xff) {
+    return isBlockedIpAddress(`${raw[12]}.${raw[13]}.${raw[14]}.${raw[15]}`)
+  }
+  const b0 = raw[0]
+  const b1 = raw[1]
+  // fc00::/7 (Unique Local)
+  if ((b0 & 0xfe) === 0xfc) return true
+  // fe80::/10 (Link-Local) & fec0::/10 (Site-Local)
+  if (b0 === 0xfe && ((b1 & 0xc0) === 0x80 || (b1 & 0xc0) === 0xc0)) return true
+  // ff00::/8 (Multicast)
+  if (b0 === 0xff) return true
+  return false
+}
+
+/**
+ * 构造建连前 DNS 解析校验包装器，拒绝解析到回环/私网/链路本地/ULA 等危险地址的域名，
+ * 防止 DNS 重绑定或内网域名绕过白名单。
+ */
+function createSafeLookup(baseLookup = dns.lookup, errorCode = 'AUDIO_URL_BLOCKED') {
+  return function safeLookup(hostname, options, callback) {
+    let opts = options
+    let cb = callback
+    if (typeof opts === 'function') {
+      cb = opts
+      opts = {}
+    }
+    const wantAll = Boolean(opts && opts.all)
+    baseLookup(hostname, { ...opts, all: true }, (err, addresses) => {
+      if (err) return cb(err)
+      const list = Array.isArray(addresses) ? addresses : []
+      if (!list.length) {
+        return cb(Object.assign(new Error(`${errorCode}：域名解析结果为空`), { code: errorCode }))
+      }
+      for (const item of list) {
+        if (!item || isBlockedIpAddress(item.address)) {
+          return cb(Object.assign(
+            new Error(`${errorCode}：禁止访问内网或回环地址 (${hostname})`),
+            { code: errorCode }
+          ))
+        }
+      }
+      if (wantAll) return cb(null, list)
+      return cb(null, list[0].address, list[0].family)
+    })
+  }
 }
 
 /** 取歌曲封面图片（尽量高清）；没有 cover 或 cover 不在白名单时按歌名再搜一次 */
@@ -296,7 +431,11 @@ async function fetchBuffer(url, opts = {}) {
     let u
     try { u = new URL(url) } catch (e) { return reject(e) }
     const mod = u.protocol === 'https:' ? https : http
-    const req = mod.get(url, { timeout: 30000 }, (res) => {
+    const reqOpts = { timeout: 30000 }
+    if (!opts._allowLoopbackForTest) {
+      reqOpts.lookup = createSafeLookup(opts._lookupForTest || dns.lookup, 'COVER_URL_BLOCKED')
+    }
+    const req = mod.get(url, reqOpts, (res) => {
       if (res.statusCode !== 200) {
         res.resume()
         return fail(new Error('HTTP ' + res.statusCode))
@@ -371,9 +510,30 @@ function checkAudioContentType(ct) {
 // 从 map 移除，下次调用可重新下载。只防同一进程内并发，不防多进程。
 const inflightDownloads = new Map()
 
-function downloadTo(url, filePath, onProgress) {
+function downloadTo(url, filePath, onProgress, opts) {
+  if (typeof onProgress === 'object' && onProgress !== null && opts === undefined) {
+    opts = onProgress
+    onProgress = undefined
+  }
+  const options = opts && typeof opts === 'object' ? opts : {}
+  if (!options._allowLoopbackForTest && !isAllowedAudioUrl(url)) {
+    return Promise.reject(Object.assign(new Error('AUDIO_URL_BLOCKED：不允许的音频地址'), { code: 'AUDIO_URL_BLOCKED' }))
+  }
+  let u
+  try {
+    u = new URL(url)
+  } catch {
+    return Promise.reject(Object.assign(new Error('AUDIO_URL_BLOCKED：无效的音频地址'), { code: 'AUDIO_URL_BLOCKED' }))
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    return Promise.reject(Object.assign(new Error('AUDIO_URL_BLOCKED：不支持的音频协议'), { code: 'AUDIO_URL_BLOCKED' }))
+  }
   return new Promise((resolve, reject) => {
-    const mod = url.startsWith('https') ? https : http
+    const mod = u.protocol === 'https:' ? https : http
+    const reqOpts = { timeout: 60000 }
+    if (!options._allowLoopbackForTest) {
+      reqOpts.lookup = createSafeLookup(options._lookupForTest || dns.lookup, 'AUDIO_URL_BLOCKED')
+    }
     let out = null
     let settled = false
     // P1-3：Windows 下必须等待 WriteStream 真正关闭文件句柄（'close' 事件）后再删除临时文件，
@@ -413,8 +573,11 @@ function downloadTo(url, filePath, onProgress) {
       try { req.destroy() } catch { /* 尚未建立或已关闭时忽略 */ }
       closeAndCleanup(() => reject(err))
     }
-    const req = mod.get(url, { timeout: 60000 }, (res) => {
-      if (res.statusCode !== 200) return fail(new Error('HTTP ' + res.statusCode))
+    const req = mod.get(url, reqOpts, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume()
+        return fail(new Error('HTTP ' + res.statusCode))
+      }
       const total = Number(res.headers['content-length'] || 0)
       // 大小上限：content-length 超限直接拒绝，不建文件、不写盘
       if (total > MAX_DOWNLOAD_BYTES) {
@@ -495,6 +658,9 @@ async function downloadVoiceOnce({ voice, song, target, file }) {
   const info = await trackInfo(voice.mainTrackId)
   const url = info.url
   if (!url) throw new Error('拿不到音频地址（可能是 VIP 限制）')
+  if (!isAllowedAudioUrl(url)) {
+    throw Object.assign(new Error('AUDIO_URL_BLOCKED：不允许的音频地址'), { code: 'AUDIO_URL_BLOCKED' })
+  }
 
   const tmpFile = file + '.downloading'
   assertSafeWriteTarget(file, target)
@@ -879,7 +1045,10 @@ module.exports = {
   parseTime,
   sanitize,
   findFreePort,
+  isAllowedNeteaseUrl,
   isAllowedCoverUrl,
+  isAllowedAudioUrl,
+  isBlockedIpAddress,
   fetchBuffer,
   sidecarLrcPath,
   MAX_COVER_BYTES,
