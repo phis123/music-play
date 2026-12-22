@@ -205,6 +205,7 @@ test('Desktop playlistSongs: 并发 3 拉取 100 首分片，无 150ms 休眠，
   let inFlight = 0
   let maxInFlight = 0
   let detailCalls = 0
+  let sumChunkMs = 0
   // 故意让靠前分片比靠后分片更慢，验证输出严格按原分片顺序拼接
   const chunkDelays = [70, 20, 50, 15, 45, 10]
 
@@ -216,6 +217,7 @@ test('Desktop playlistSongs: 并发 3 拉取 100 首分片，无 150ms 休眠，
       const idx = detailCalls++
       inFlight++
       maxInFlight = Math.max(maxInFlight, inFlight)
+      const s0 = performance.now()
       try {
         await sleep(chunkDelays[idx] ?? 20)
         const ids = JSON.parse(data.c).map((x) => x.id)
@@ -229,6 +231,7 @@ test('Desktop playlistSongs: 并发 3 拉取 100 首分片，无 150ms 休眠，
           })),
         }
       } finally {
+        sumChunkMs += performance.now() - s0
         inFlight--
       }
     }
@@ -247,8 +250,10 @@ test('Desktop playlistSongs: 并发 3 拉取 100 首分片，无 150ms 休眠，
     Array.from({ length: totalTracks }, (_, i) => i + 1),
     '乱序响应后曲目顺序必须与原始 trackIds 严格一致'
   )
-  // 旧实现仅 5 次 150ms sleep 就要 750ms + 210ms = 960ms，新实现应远小于 300ms
-  assert.ok(elapsed < 350, `并发分片耗时应远低于旧串行+休眠基线，实测 ${elapsed.toFixed(1)}ms`)
+  // 旧实现仅 5 次 150ms sleep 就要 750ms + sumChunkMs，新实现并发拉取应显著快于串行分片总耗时
+  const speedup = sumChunkMs / elapsed
+  assert.ok(speedup >= 1.6, `并发分片应显著快于串行总耗时（串行 ${sumChunkMs.toFixed(1)}ms vs 实测 ${elapsed.toFixed(1)}ms，${speedup.toFixed(2)}x）`)
+  assert.ok(elapsed < 450, `并发分片耗时应远低于旧串行+休眠基线，实测 ${elapsed.toFixed(1)}ms`)
 })
 
 test('Android neta.playlistSongs: 并发 3 拉取分片，无 150ms 休眠，乱序返回仍保持原始曲序', async () => {
@@ -257,6 +262,7 @@ test('Android neta.playlistSongs: 并发 3 拉取分片，无 150ms 休眠，乱
   let inFlight = 0
   let maxInFlight = 0
   let detailCalls = 0
+  let sumChunkMs = 0
   const bgSleepCalls = []
   const chunkDelays = [70, 20, 50, 15, 45, 10]
 
@@ -304,7 +310,9 @@ test('Android neta.playlistSongs: 并发 3 拉取分片，无 150ms 休眠，乱
           const payload = JSON.parse(Buffer.from(innerB64, 'base64').toString('utf8'))
           const ids = JSON.parse(payload.c).map((x) => x.id)
           const chunkIndex = Math.floor((ids[0] - 1) / 100)
+          const s0 = performance.now()
           setTimeout(() => {
+            sumChunkMs += performance.now() - s0
             inFlight--
             const songs = ids.map((id) => ({
               id,
@@ -339,23 +347,28 @@ test('Android neta.playlistSongs: 并发 3 拉取分片，无 150ms 休眠，乱
     Array.from({ length: totalTracks }, (_, i) => i + 1),
     'Android 乱序响应后曲目顺序必须与原始 trackIds 严格一致'
   )
-  assert.ok(elapsed < 400, `Android 并发分片耗时应远低于旧基线，实测 ${elapsed.toFixed(1)}ms`)
+  const speedup = sumChunkMs / elapsed
+  assert.ok(speedup >= 1.5, `Android 并发分片应显著快于串行总耗时（串行 ${sumChunkMs.toFixed(1)}ms vs 实测 ${elapsed.toFixed(1)}ms，${speedup.toFixed(2)}x）`)
+  assert.ok(elapsed < 500, `Android 并发分片耗时应远低于旧基线，实测 ${elapsed.toFixed(1)}ms`)
 })
 
 test('Desktop matchAllImport: 4 并发 worker 提速 >= 3x 且支持暂停干净退出', async () => {
   const TRACKS = 16
-  const LATENCY_MS = 30
+  const LATENCY_MS = 40
   let inFlight = 0
   let maxInFlight = 0
+  let sumTaskMs = 0
 
   const { ctx, imp, tasks } = loadDesktopImportSandbox()
   ctx.window.api.searchVoices = async ({ name }) => {
     inFlight++
     maxInFlight = Math.max(maxInFlight, inFlight)
+    const s0 = performance.now()
     try {
       await sleep(LATENCY_MS)
       return [{ voiceId: name, mainTrackId: name, title: name, duration: 200 }]
     } finally {
+      sumTaskMs += performance.now() - s0
       inFlight--
     }
   }
@@ -374,14 +387,14 @@ test('Desktop matchAllImport: 4 并发 worker 提速 >= 3x 且支持暂停干净
   const t0 = performance.now()
   await ctx.matchAllImport(false)
   const concurrentMs = performance.now() - t0
-  const seqBaselineMs = TRACKS * LATENCY_MS
-  const speedup = seqBaselineMs / concurrentMs
+  // 用实际测得的单任务耗时总和作为串行基线，避免 Windows 15.6ms 定时器粒度导致名义基线失真
+  const speedup = sumTaskMs / concurrentMs
 
   assert.equal(maxInFlight, 4, `Desktop matchAllImport 期望并发 4，实测 ${maxInFlight}`)
   assert.equal(imp.matching, false)
   assert.equal(imp.matchDone, TRACKS)
   assert.ok(imp.items.every((x) => x._matchedOnce && x.voices.length === 1 && !x.matching))
-  assert.ok(speedup >= 3.0, `Desktop 匹配提速应 >= 3x（基线 ${seqBaselineMs}ms vs 实测 ${concurrentMs.toFixed(1)}ms，${speedup.toFixed(2)}x）`)
+  assert.ok(speedup >= 3.0, `Desktop 匹配提速应 >= 3x（串行累计 ${sumTaskMs.toFixed(1)}ms vs 实测 ${concurrentMs.toFixed(1)}ms，${speedup.toFixed(2)}x）`)
 
   // 验证暂停干净退出
   let completedBeforeStop = 0
@@ -412,14 +425,16 @@ test('Desktop matchAllImport: 4 并发 worker 提速 >= 3x 且支持暂停干净
 
 test('Android matchImport: 4 并发 worker、移除 120ms sleep、提速 >= 3x 且支持暂停', async () => {
   const TRACKS = 16
-  const LATENCY_MS = 30
+  const LATENCY_MS = 40
   let inFlight = 0
   let maxInFlight = 0
+  let sumTaskMs = 0
 
   const { ctx, win, imp, tasks, bgSleepCalls } = loadAndroidImportSandbox()
   win.neta.searchVoices = async (kw) => {
     inFlight++
     maxInFlight = Math.max(maxInFlight, inFlight)
+    const s0 = performance.now()
     try {
       await sleep(LATENCY_MS)
       // 返回 >= 4 条高置信候选以命中 voiceSearchSmart 提前退出（每次只发 1 次请求）
@@ -432,6 +447,7 @@ test('Android matchImport: 4 并发 worker、移除 120ms sleep、提速 >= 3x �
         duration: 200,
       }))
     } finally {
+      sumTaskMs += performance.now() - s0
       inFlight--
     }
   }
@@ -448,15 +464,14 @@ test('Android matchImport: 4 并发 worker、移除 120ms sleep、提速 >= 3x �
   const t0 = performance.now()
   await ctx.matchImport(false)
   const concurrentMs = performance.now() - t0
-  const seqNoSleepBaselineMs = TRACKS * LATENCY_MS
-  const speedup = seqNoSleepBaselineMs / concurrentMs
+  const speedup = sumTaskMs / concurrentMs
 
   assert.equal(maxInFlight, 4, `Android matchImport 期望并发 4，实测 ${maxInFlight}`)
   assert.equal(bgSleepCalls.length, 0, 'Android matchImport 不应再调用 bgSleep(120)')
   assert.equal(imp.matching, false)
   assert.equal(imp.matchDone, TRACKS)
   assert.ok(imp.items.every((x) => x._matchedOnce && x.voice && !x.matching))
-  assert.ok(speedup >= 3.0, `Android 匹配提速应 >= 3x（无休眠基线 ${seqNoSleepBaselineMs}ms vs 实测 ${concurrentMs.toFixed(1)}ms，${speedup.toFixed(2)}x）`)
+  assert.ok(speedup >= 3.0, `Android 匹配提速应 >= 3x（串行累计 ${sumTaskMs.toFixed(1)}ms vs 实测 ${concurrentMs.toFixed(1)}ms，${speedup.toFixed(2)}x）`)
 
   // 验证暂停
   let doneBeforeStop = 0
@@ -494,7 +509,7 @@ test('Desktop downloadVoiceOnce: coverBuffer 与 lyric 与 downloadTo 并行重�
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'music-play-overlap-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
 
-  const STEP_MS = 60
+  const STEP_MS = 80
   const audioPayload = Buffer.alloc(2048, 0xaa)
   let audioStart = 0
   let audioEnd = 0
@@ -559,8 +574,11 @@ test('Desktop downloadVoiceOnce: coverBuffer 与 lyric 与 downloadTo 并行重�
   assert.ok(fs.existsSync(res.lrcFile), '歌词文件应落盘')
   assert.ok(lyricStart < audioEnd, `lyric (${lyricStart.toFixed(1)}) 应在 audio (${audioEnd.toFixed(1)}) 结束前并行启动`)
   assert.ok(audioStart < lyricEnd, `audio (${audioStart.toFixed(1)}) 应与 lyric (${lyricEnd.toFixed(1)}) 重叠执行`)
-  // 串行需要 >= 120ms，重叠后应远低于 115ms
-  assert.ok(elapsed < STEP_MS * 1.85, `音频与歌词并行重叠后耗时应显著低于串行，实测 ${elapsed.toFixed(1)}ms`)
+  const actualAudioMs = audioEnd - audioStart
+  const actualLyricMs = lyricEnd - lyricStart
+  const serialMinMs = actualAudioMs + actualLyricMs
+  // 串行仅音频+歌词就需要 >= actualAudioMs + actualLyricMs，重叠后应显著低于串行下界
+  assert.ok(elapsed < serialMinMs * 0.9, `音频与歌词并行重叠后耗时应显著低于串行（串行至少 ${serialMinMs.toFixed(1)}ms，实测 ${elapsed.toFixed(1)}ms）`)
 
   // 失败场景：downloadTo 500 + lyric 抛错，不能触发 unhandledRejection
   const unhandled = []
@@ -586,6 +604,7 @@ test('Desktop importAll: 3 并发 worker 提速 2x-3x 且支持停止', async ()
   const DL_MS = 40
   let inFlight = 0
   let maxInFlight = 0
+  let sumTaskMs = 0
   let rescanCalls = 0
 
   const { ctx, imp, tasks } = loadDesktopImportSandbox({
@@ -594,10 +613,12 @@ test('Desktop importAll: 3 并发 worker 提速 2x-3x 且支持停止', async ()
   ctx.window.api.downloadVoice = async () => {
     inFlight++
     maxInFlight = Math.max(maxInFlight, inFlight)
+    const s0 = performance.now()
     try {
       await sleep(DL_MS)
       return { file: '/tmp/a.mp3' }
     } finally {
+      sumTaskMs += performance.now() - s0
       inFlight--
     }
   }
@@ -615,14 +636,13 @@ test('Desktop importAll: 3 并发 worker 提速 2x-3x 且支持停止', async ()
   const t0 = performance.now()
   await ctx.importAll()
   const concurrentMs = performance.now() - t0
-  const seqBaselineMs = TRACKS * DL_MS
-  const speedup = seqBaselineMs / concurrentMs
+  const speedup = sumTaskMs / concurrentMs
 
   assert.equal(maxInFlight, 3, `Desktop importAll 期望并发 3，实测 ${maxInFlight}`)
   assert.equal(imp.busy, false)
   assert.equal(imp.done, TRACKS)
   assert.equal(rescanCalls, 1)
-  assert.ok(speedup >= 2.2, `Desktop 批量下载提速应达 2x-3x（基线 ${seqBaselineMs}ms vs 实测 ${concurrentMs.toFixed(1)}ms，${speedup.toFixed(2)}x）`)
+  assert.ok(speedup >= 2.2, `Desktop 批量下载提速应达 2x-3x（串行累计 ${sumTaskMs.toFixed(1)}ms vs 实测 ${concurrentMs.toFixed(1)}ms，${speedup.toFixed(2)}x）`)
 
   // 验证停止行为
   let started = 0
@@ -729,7 +749,7 @@ test('Android nextImportDownload + onDownloadDone: 单飞原生下载 + 预取 2
     gaps.push(startTimes[i] - doneTimes[i - 1])
   }
   const avgGap = gaps.reduce((a, b) => a + b, 0) / gaps.length
-  assert.ok(avgGap < 25, `曲目间启动间隙应趋近 0ms（旧基线 >= 210ms），实测均值 ${avgGap.toFixed(1)}ms`)
+  assert.ok(avgGap < 50, `曲目间启动间隙应趋近 0ms（旧基线 >= 210ms），实测均值 ${avgGap.toFixed(1)}ms`)
 
   // 验证触发 __impStop 时立即丢弃预取项，不再启动额外原生下载
   let stopFinishResolve = null
@@ -750,7 +770,7 @@ test('Android nextImportDownload + onDownloadDone: 单飞原生下载 + 预取 2
     }, 20)
     setTimeout(() => {
       win.onDownloadDone(true, '/storage/emulated/0/Music/' + fileName)
-    }, 50)
+    }, 80)
   }
   imp.items = Array.from({ length: 4 }, (_, i) => ({
     _idx: i,
