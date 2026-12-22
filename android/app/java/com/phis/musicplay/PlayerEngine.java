@@ -1,5 +1,6 @@
 package com.phis.musicplay;
 
+import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.media.audiofx.DynamicsProcessing;
@@ -7,6 +8,8 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+
+import java.io.IOException;
 
 /**
  * 播放内核：**唯一持有 MediaPlayer 的地方**，所有调用串行投递到同一个 HandlerThread。
@@ -32,6 +35,7 @@ public class PlayerEngine {
         void onPosition(int posMs, boolean playing);
     }
 
+    private final Context appContext;
     private final HandlerThread thread;
     private final Handler h;
     private MediaPlayer mp;
@@ -53,6 +57,11 @@ public class PlayerEngine {
     private int rampStepsLeft = 0;
 
     public PlayerEngine() {
+        this(null);
+    }
+
+    public PlayerEngine(Context ctx) {
+        this.appContext = ctx != null ? ctx.getApplicationContext() : null;
         thread = new HandlerThread("mp-player");
         thread.start();
         h = new Handler(thread.getLooper());
@@ -145,19 +154,37 @@ public class PlayerEngine {
         return playUrl(url, 0);
     }
 
+    /** 纵深防御：在 player 后台线程中最终校验播放源（允许的 HTTP/HTTPS URL 或曲库白名单常规文件） */
+    private String validateDataSource(String raw) throws IOException {
+        if (raw == null) throw new IOException("播放源为空");
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.indexOf('\0') >= 0) {
+            throw new IOException("非法播放源");
+        }
+        if (PlaybackPathGuard.hasUriScheme(trimmed)) {
+            return BridgeNet.validateUrl(trimmed).toString();
+        }
+        String safePath = BridgeStorage.resolveAllowedPlaybackFile(appContext, trimmed);
+        if (safePath == null) {
+            throw new IOException("本地播放路径不在允许的曲库目录内: " + trimmed);
+        }
+        return safePath;
+    }
+
     /** 打开并播放新的数据源，支持在 prepare 完成后原子定位到 initialSeekMs */
     public boolean playUrl(final String url, final int initialSeekMs) {
-        if (url == null || url.isEmpty()) return false;
+        if (url == null || url.trim().isEmpty()) return false;
         preparing = true;
-        lastUrl = url;
         return post(() -> {
             try {
                 cancelGainRamp();
                 stopPositionTick();
                 playing = false;
+                String safeDataSource = validateDataSource(url);
+                lastUrl = safeDataSource;
                 if (mp == null) initOnThread();
                 mp.reset();
-                mp.setDataSource(url);
+                mp.setDataSource(safeDataSource);
                 mp.prepare();      // 阻塞在 player 线程
                 durationSec = safeDur();
                 if (initialSeekMs > 0) {

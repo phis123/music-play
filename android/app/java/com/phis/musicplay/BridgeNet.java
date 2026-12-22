@@ -46,6 +46,22 @@ final class BridgeNet {
         void eval(String code);
     }
 
+    interface HostResolver {
+        InetAddress[] resolve(String host) throws IOException;
+    }
+
+    interface PlaybackUrlCallback {
+        void onAllowed(String resolvedUrl);
+        void onRejected(String reason);
+    }
+
+    private static final HostResolver DEFAULT_HOST_RESOLVER = new HostResolver() {
+        @Override
+        public InetAddress[] resolve(String host) throws IOException {
+            return InetAddress.getAllByName(host);
+        }
+    };
+
     private final Activity act;
     private final JsEval js;
     private final ExecutorService httpPool;
@@ -88,7 +104,7 @@ final class BridgeNet {
         return false;
     }
 
-    private static boolean isBlockedAddress(InetAddress addr) {
+    static boolean isBlockedAddress(InetAddress addr) {
         if (addr == null) return true;
         if (addr.isAnyLocalAddress()
                 || addr.isLoopbackAddress()
@@ -128,6 +144,10 @@ final class BridgeNet {
     }
 
     static URL validateUrl(String urlStr) throws IOException {
+        return validateUrl(urlStr, DEFAULT_HOST_RESOLVER);
+    }
+
+    static URL validateUrl(String urlStr, HostResolver resolver) throws IOException {
         if (urlStr == null || urlStr.trim().isEmpty()) {
             throw new IOException("空 URL");
         }
@@ -140,7 +160,8 @@ final class BridgeNet {
         if (!isAllowedHost(host)) {
             throw new IOException("域名不在允许列表: " + host);
         }
-        InetAddress[] addrs = InetAddress.getAllByName(host);
+        HostResolver r = resolver != null ? resolver : DEFAULT_HOST_RESOLVER;
+        InetAddress[] addrs = r.resolve(host);
         if (addrs == null || addrs.length == 0) {
             throw new IOException("域名解析失败: " + host);
         }
@@ -150,6 +171,19 @@ final class BridgeNet {
             }
         }
         return u;
+    }
+
+    /** 快速语法与域名预检（不做 DNS/网络 I/O，可在 JS/主线程安全调用） */
+    static boolean isAllowedHttpUrlSyntax(String urlStr) {
+        if (urlStr == null || urlStr.trim().isEmpty()) return false;
+        try {
+            URL u = new URL(urlStr.trim());
+            String proto = u.getProtocol() == null ? "" : u.getProtocol().toLowerCase(Locale.ROOT);
+            if (!"http".equals(proto) && !"https".equals(proto)) return false;
+            return isAllowedHost(u.getHost());
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private static HttpURLConnection configureConn(URL u, String method, int connectMs, int readMs) throws IOException {
@@ -196,9 +230,10 @@ final class BridgeNet {
                 }
                 URL next = new URL(u, loc.trim());
                 curUrl = next.toString();
-                if (code == HttpURLConnection.HTTP_MOVED_PERM
+                if ((code == HttpURLConnection.HTTP_MOVED_PERM
                         || code == HttpURLConnection.HTTP_MOVED_TEMP
-                        || code == HttpURLConnection.HTTP_SEE_OTHER) {
+                        || code == HttpURLConnection.HTTP_SEE_OTHER)
+                        && !"HEAD".equals(curMethod)) {
                     curMethod = "GET";
                     curBody = null;
                 }
@@ -211,6 +246,57 @@ final class BridgeNet {
 
     static HttpURLConnection openAllowedGet(String urlStr, int connectMs, int readMs) throws IOException {
         return openAllowedConn(urlStr, "GET", null, null, connectMs, readMs);
+    }
+
+    /**
+     * 校验试听 URL 并手动跟踪重定向，返回最终通过白名单与内网 IP 校验的 HTTP/HTTPS URL。
+     * 优先使用 HEAD 避免拉取音频正文；若 CDN 不支持 HEAD（403/405/501），降级为 GET 仅解析最终跳转目标后立即断开。
+     */
+    static String resolveAllowedPlaybackUrl(String urlStr, int connectMs, int readMs) throws IOException {
+        validateUrl(urlStr);
+        HttpURLConnection c = null;
+        try {
+            c = openAllowedConn(urlStr, "HEAD", null, null, connectMs, readMs);
+            int code = c.getResponseCode();
+            if (code == HttpURLConnection.HTTP_FORBIDDEN
+                    || code == HttpURLConnection.HTTP_BAD_METHOD
+                    || code == HttpURLConnection.HTTP_NOT_IMPLEMENTED) {
+                c.disconnect();
+                c = null;
+                c = openAllowedGet(urlStr, connectMs, readMs);
+            }
+            URL finalUrl = c.getURL();
+            if (finalUrl == null) {
+                throw new IOException("无法解析最终 URL");
+            }
+            String resolved = finalUrl.toString();
+            validateUrl(resolved);
+            return resolved;
+        } finally {
+            if (c != null) {
+                try { c.disconnect(); } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    void resolvePlaybackUrlAsync(final String url, final PlaybackUrlCallback cb) {
+        if (cb == null) return;
+        try {
+            httpPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        String resolved = resolveAllowedPlaybackUrl(url, 8000, 12000);
+                        cb.onAllowed(resolved);
+                    } catch (Throwable t) {
+                        String msg = t.getMessage() != null ? t.getMessage() : String.valueOf(t);
+                        cb.onRejected(msg);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            cb.onRejected(t.getMessage() != null ? t.getMessage() : String.valueOf(t));
+        }
     }
 
     private static String readAll(InputStream is) throws IOException {

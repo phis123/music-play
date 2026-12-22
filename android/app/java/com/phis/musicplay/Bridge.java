@@ -21,6 +21,7 @@ import java.io.FileOutputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * JS <-> 原生 薄门面：完整保持原有 64 个 @JavascriptInterface 契约不变，并新增 writeText / httpPostAsync，
@@ -37,6 +38,7 @@ public class Bridge {
     private final BridgeStorage storage;
     private final BridgeNet net;
     private final Mp3LoudnessEstimator loudness;
+    private final AtomicInteger previewGen = new AtomicInteger(0);
     private volatile boolean destroyed = false;
 
     public Bridge(Activity act, WebView web) {
@@ -92,6 +94,7 @@ public class Bridge {
 
     void destroy() {
         destroyed = true;
+        previewGen.incrementAndGet();
         PlaybackService.setListener(null);
         net.shutdown();
         loudness.shutdown();
@@ -152,7 +155,14 @@ public class Bridge {
 
     @JavascriptInterface
     public void playEx(String path, String title, String artist, String cover) {
-        PlaybackService.play(act, path, title, artist, path, cover);
+        previewGen.incrementAndGet();
+        String safePath = storage.resolveAllowedPlaybackFile(path);
+        if (safePath == null) {
+            Log.w(TAG, "JS playEx 拒绝非法路径: " + path);
+            js("window.onPlayerError&&window.onPlayerError(-1,0)");
+            return;
+        }
+        PlaybackService.play(act, safePath, title, artist, safePath, cover);
     }
 
     @JavascriptInterface
@@ -171,18 +181,37 @@ public class Bridge {
     }
 
     @JavascriptInterface
-    public void previewEx(String url, String title, String artist, String cover) {
+    public void previewEx(final String url, final String title, final String artist, final String cover) {
         Log.i(TAG, "JS previewEx title=" + title + " artist=" + artist + " url=" + url);
-        PlaybackService.play(act, url,
-                title == null || title.isEmpty() ? "试听" : title,
-                artist == null || artist.isEmpty() ? "在线试听" : artist,
-                "", cover);
+        final int gen = previewGen.incrementAndGet();
+        if (!BridgeNet.isAllowedHttpUrlSyntax(url)) {
+            Log.w(TAG, "JS previewEx 拒绝非法 URL: " + url);
+            js("window.onPlayerError&&window.onPlayerError(-1,0)");
+            return;
+        }
+        final String safeTitle = title == null || title.isEmpty() ? "试听" : title;
+        final String safeArtist = artist == null || artist.isEmpty() ? "在线试听" : artist;
+        net.resolvePlaybackUrlAsync(url, new BridgeNet.PlaybackUrlCallback() {
+            @Override
+            public void onAllowed(String resolvedUrl) {
+                if (destroyed || gen != previewGen.get()) return;
+                PlaybackService.play(act, resolvedUrl, safeTitle, safeArtist, "", cover);
+            }
+
+            @Override
+            public void onRejected(String reason) {
+                if (destroyed || gen != previewGen.get()) return;
+                Log.w(TAG, "JS previewEx URL 校验失败: " + reason);
+                js("window.onPlayerError&&window.onPlayerError(-1,0)");
+            }
+        });
     }
 
     @JavascriptInterface public void play(String path) { playEx(path, "", ""); }
 
     @JavascriptInterface
     public void pause() {
+        previewGen.incrementAndGet();
         Log.i(TAG, "JS pause");
         PlaybackService s = svc();
         if (s != null) s.pause(); else notifyServiceMissing("pause");
@@ -202,7 +231,7 @@ public class Bridge {
         if (s != null) s.toggle(); else notifyServiceMissing("toggle");
     }
 
-    @JavascriptInterface public void stop() { PlaybackService s = svc(); if (s != null) s.pause(); }
+    @JavascriptInterface public void stop() { previewGen.incrementAndGet(); PlaybackService s = svc(); if (s != null) s.pause(); }
     @JavascriptInterface public void seek(int ms) { PlaybackService s = svc(); if (s != null) s.seek(ms); }
     @JavascriptInterface public int position() { PlaybackService s = svc(); return s != null ? s.positionSec() : 0; }
     @JavascriptInterface public boolean isPlaying() { PlaybackService s = svc(); return s != null && s.isPlaying(); }

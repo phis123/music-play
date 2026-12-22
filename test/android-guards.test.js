@@ -1,7 +1,9 @@
 'use strict'
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const { spawnSync } = require('node:child_process')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 
 const ROOT = path.resolve(__dirname, '..')
@@ -66,4 +68,67 @@ test('私有歌词清理与元数据校准防回归：Bridge/BridgeStorage/impor
   assert.match(importJs, /deletePrivateLyric/)
   assert.match(importJs, /lrcSongId/)
   assert.match(enrichJs, /function\s+isMeaningfulLrc\s*\(/)
+})
+
+test('Android 播放 URL 与本地路径安全防线：Bridge/PlaybackService/PlayerEngine 均接入白名单与目录边界校验', () => {
+  const bridge = fs.readFileSync(path.join(JAVA_DIR, 'Bridge.java'), 'utf8')
+  const service = fs.readFileSync(path.join(JAVA_DIR, 'PlaybackService.java'), 'utf8')
+  const engine = fs.readFileSync(path.join(JAVA_DIR, 'PlayerEngine.java'), 'utf8')
+  const net = fs.readFileSync(path.join(JAVA_DIR, 'BridgeNet.java'), 'utf8')
+
+  assert.equal(fs.existsSync(path.join(JAVA_DIR, 'PlaybackPathGuard.java')), true)
+  assert.match(bridge, /storage\.resolveAllowedPlaybackFile\s*\(\s*path\s*\)/)
+  assert.match(bridge, /BridgeNet\.isAllowedHttpUrlSyntax\s*\(\s*url\s*\)/)
+  assert.match(bridge, /net\.resolvePlaybackUrlAsync\s*\(/)
+  assert.match(service, /coverOf\s*\([\s\S]*?BridgeStorage\.resolveAllowedPlaybackFile\s*\(\s*this\s*,\s*path\s*\)/)
+  assert.match(service, /playUrl\s*\([\s\S]*?BridgeStorage\.resolveAllowedPlaybackFile\s*\(\s*this\s*,/)
+  assert.match(engine, /validateDataSource\s*\(\s*url\s*\)/)
+  assert.match(engine, /BridgeNet\.validateUrl\s*\(/)
+  assert.match(engine, /BridgeStorage\.resolveAllowedPlaybackFile\s*\(/)
+  assert.match(net, /resolveAllowedPlaybackUrl\s*\(/)
+})
+
+test('Android JVM 单测：BridgeNet.validateUrl 与 PlaybackPathGuard 拦截 SSRF/私网/越界路径/逃逸符号链接', (t) => {
+  const javacCheck = spawnSync('javac', ['-version'], { encoding: 'utf8' })
+  if (javacCheck.error || javacCheck.status !== 0) {
+    t.skip('当前环境未安装 JDK (javac)，跳过 JVM 单测')
+    return
+  }
+
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-jvm-test-'))
+  try {
+    const stubsRoot = path.join(ROOT, 'android/test/stubs')
+    const stubFiles = [
+      'android/content/Context.java',
+      'android/app/Activity.java',
+      'android/media/MediaScannerConnection.java',
+      'android/os/Environment.java',
+      'org/json/JSONObject.java',
+      'com/phis/musicplay/AudioStore.java',
+    ].map((rel) => path.join(stubsRoot, rel))
+
+    const sources = [
+      ...stubFiles,
+      path.join(JAVA_DIR, 'PlaybackPathGuard.java'),
+      path.join(JAVA_DIR, 'BridgeNet.java'),
+      path.join(ROOT, 'android/test/java/com/phis/musicplay/PlaybackSecurityTest.java'),
+    ]
+
+    const compile = spawnSync(
+      'javac',
+      ['-encoding', 'UTF-8', '-source', '8', '-target', '8', '-d', outDir, ...sources],
+      { encoding: 'utf8' },
+    )
+    assert.equal(compile.status, 0, `javac 编译失败:\n${compile.stderr}\n${compile.stdout}`)
+
+    const run = spawnSync(
+      'java',
+      ['-cp', outDir, 'com.phis.musicplay.PlaybackSecurityTest'],
+      { encoding: 'utf8' },
+    )
+    assert.equal(run.status, 0, `PlaybackSecurityTest 失败:\n${run.stderr}\n${run.stdout}`)
+    assert.match(run.stdout, /PlaybackSecurityTest OK/)
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true })
+  }
 })
