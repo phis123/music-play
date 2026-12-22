@@ -23,9 +23,9 @@ function error(...args) {
  * app:info 快照。
  * 与原实现一致：先 loadUserConfig() 刷新一次曲库根（用户手改 config 后无需重启即可反映）。
  */
-function appInfo() {
+async function appInfo() {
   const library = require('./library') // 延迟 require：避免 diag ↔ library 的加载期循环
-  library.loadUserConfig()
+  await library.loadUserConfig()
   return {
     version: app.getVersion(),
     electron: process.versions.electron,

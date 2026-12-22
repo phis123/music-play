@@ -14,10 +14,13 @@ const { parseLrc } = require('../lib/lrc')
 const { parseReplayGainTag, fallbackReadMp3Meta, computeGainFromLoudness, replayGainToLufs } = require('../lib/loudness')
 const {
   authorizeDir,
+  authorizeDirAsync,
   assertInsideLibrary: _assertInsideLib,
-  isInsideLibrary,
+  assertInsideLibraryAsync: _assertInsideLibAsync,
+  isInsideLibraryAsync,
   assertSafeWriteTarget: _assertSafeWrite,
-  assertAudioFile: _assertAudioFile,
+  assertSafeWriteTargetAsync: _assertSafeWriteAsync,
+  assertAudioFileAsync: _assertAudioFileAsync,
 } = require('../lib/path-guard')
 const { pathToFileURL } = require('url')
 const netapi = require('../netapi')
@@ -28,14 +31,31 @@ const assertInsideLibrary = (filePath, opts = {}) => _assertInsideLib(filePath, 
   ...opts,
   userDataDir: opts && opts.allowUserData ? app.getPath('userData') : '',
 })
+const assertInsideLibraryAsync = (filePath, opts = {}) => _assertInsideLibAsync(filePath, {
+  ...opts,
+  userDataDir: opts && opts.allowUserData ? app.getPath('userData') : '',
+})
 const assertSafeWriteTarget = (filePath, opts = {}) => _assertSafeWrite(filePath, {
   ...opts,
   userDataDir: opts && opts.allowUserData ? app.getPath('userData') : '',
 })
-const assertAudioFile = (filePath, opts = {}, fileOpts = {}) => _assertAudioFile(filePath, {
+const assertSafeWriteTargetAsync = (filePath, opts = {}) => _assertSafeWriteAsync(filePath, {
+  ...opts,
+  userDataDir: opts && opts.allowUserData ? app.getPath('userData') : '',
+})
+const assertAudioFileAsync = (filePath, opts = {}, fileOpts = {}) => _assertAudioFileAsync(filePath, {
   ...opts,
   userDataDir: opts && opts.allowUserData ? app.getPath('userData') : '',
 }, fileOpts)
+
+async function pathExists(p) {
+  try {
+    await fsp.access(p)
+    return true
+  } catch {
+    return false
+  }
+}
 
 const fileUrl = (p) => pathToFileURL(path.resolve(String(p))).href
 
@@ -284,47 +304,47 @@ authorizeDir(root)
 function cfgPath() {
   return path.join(app.getPath('userData'), 'user-config.json')
 }
-function hasAudioFilesSync(dir) {
+async function hasAudioFiles(dir) {
   try {
-    const names = fs.readdirSync(dir)
+    const names = await fsp.readdir(dir)
     return names.some((n) => AUDIO_EXT.has(path.extname(n).toLowerCase()))
   } catch {
     return false
   }
 }
 
-function loadUserConfig() {
+async function loadUserConfig() {
   try {
     const f = cfgPath()
-    if (fs.existsSync(f)) {
-      const cfg = JSON.parse(fs.readFileSync(f, 'utf8'))
-      if (cfg && cfg.root && fs.existsSync(cfg.root)) {
+    if (await pathExists(f)) {
+      const cfg = JSON.parse(await fsp.readFile(f, 'utf8'))
+      if (cfg && cfg.root && (await pathExists(cfg.root))) {
         // 如果之前误存了空的默认 Music 目录，而应用旁边的 resources 目录有歌，则优先自动切回有歌目录
         const siblingRes = path.resolve(__dirname, '..', '..')
-        if (cfg.root === DEFAULT_ROOT && !hasAudioFilesSync(cfg.root) && hasAudioFilesSync(siblingRes)) {
+        if (cfg.root === DEFAULT_ROOT && !(await hasAudioFiles(cfg.root)) && (await hasAudioFiles(siblingRes))) {
           root = siblingRes
-          authorizeDir(siblingRes)
+          await authorizeDirAsync(siblingRes)
           return { ...cfg, root: siblingRes }
         }
         root = cfg.root
-        authorizeDir(cfg.root)
+        await authorizeDirAsync(cfg.root)
         return cfg
       }
     }
     const siblingRes = path.resolve(__dirname, '..', '..')
-    if (!hasAudioFilesSync(root) && hasAudioFilesSync(siblingRes)) {
+    if (!(await hasAudioFiles(root)) && (await hasAudioFiles(siblingRes))) {
       root = siblingRes
-      authorizeDir(siblingRes)
+      await authorizeDirAsync(siblingRes)
     }
   } catch { }
   return {}
 }
-function saveUserConfig(patch) {
+async function saveUserConfig(patch) {
   try {
-    const cur = loadUserConfig()
+    const cur = await loadUserConfig()
     const next = { ...cur, ...patch }
-    fs.mkdirSync(path.dirname(cfgPath()), { recursive: true })
-    fs.writeFileSync(cfgPath(), JSON.stringify(next, null, 2), 'utf8')
+    await fsp.mkdir(path.dirname(cfgPath()), { recursive: true })
+    await fsp.writeFile(cfgPath(), JSON.stringify(next, null, 2), 'utf8')
   } catch { }
 }
 
@@ -386,22 +406,23 @@ function clearCoverCache() {
 
 // ---------- 曲库扫描 ----------
 async function handleScan(event, dir) {
-  if (!dir) loadUserConfig()
+  if (!dir) await loadUserConfig()
   const target = dir || root
   // dir 必须存在且为目录，否则拒绝并保留旧 root（不持久化、不改 root）
   let st = null
-  try { st = fs.statSync(target) } catch { st = null }
+  try { st = await fsp.stat(target) } catch { st = null }
   if (!st || !st.isDirectory()) {
     return { root, tracks: [], error: 'PATH_INVALID：目录不存在或不是目录' }
   }
   // 安全：渲染层传来的 dir 不可信，只允许扫描「已授权目录」。
   // 新目录的唯一入口是 dialog:pickFolder（用户显式选择后 authorizeDir）。
   if (dir) {
-    let authorized = isInsideLibrary(target)
+    let authorized = await isInsideLibraryAsync(target)
     if (!authorized) {
       // 兼容：配置里记录的 root 在 loadUserConfig 时已授权，但 dir 往往带尾分隔符/大小写差异
       try {
-        const cfgRoot = loadUserConfig() && loadUserConfig().root
+        const cfg = await loadUserConfig()
+        const cfgRoot = cfg && cfg.root
         if (cfgRoot && path.resolve(cfgRoot) === path.resolve(target)) authorized = true
       } catch { /* 忽略 */ }
     }
@@ -410,8 +431,8 @@ async function handleScan(event, dir) {
     }
   }
   root = target
-  authorizeDir(target)
-  if (dir) saveUserConfig({ root: target })
+  await authorizeDirAsync(target)
+  if (dir) await saveUserConfig({ root: target })
   const myGen = ++scanGen
   scanCancelRequested = false
   const sender = event && event.sender
@@ -425,11 +446,11 @@ async function handleScan(event, dir) {
     total: scanned.total,
   })
   const lrcSets = scanned.lrcSets || new Map()
-  const hasLrcFor = (f) => {
+  const hasLrcFor = async (f) => {
     const set = lrcSets.get(path.dirname(f))
     if (set) return set.has(path.basename(f, path.extname(f)).toLowerCase())
     const lrcPath = path.join(path.dirname(f), path.basename(f, path.extname(f)) + '.lrc')
-    return fs.existsSync(lrcPath)
+    return pathExists(lrcPath)
   }
   const cache = await loadScanCache()
   const loudCache = await loadLoudnessCache()
@@ -467,7 +488,7 @@ async function handleScan(event, dir) {
   const parseOne = async (f) => {
     let stat = null
     try { stat = await fsp.stat(f) } catch { /* 取不到 stat 时按缓存未命中处理 */ }
-    const hasLrc = hasLrcFor(f)
+    const hasLrc = await hasLrcFor(f)
     // 缓存命中：(path, size, mtimeMs) 全一致才复用；若之前因 MpegContentError 存成 duration=0 且无歌手的 MP3，则重走兜底解析自愈。
     const cached = stat && cache[f] && cache[f].size === stat.size && cache[f].mtimeMs === stat.mtimeMs ? cache[f] : null
     const needsMp3Heal = !!(cached && !cached.artist && !(cached.duration > 0) && path.extname(f).toLowerCase() === '.mp3')
@@ -582,7 +603,7 @@ function handleScanCancel(gen) {
 // ---------- 歌词（本地侧车 .lrc / 内嵌） ----------
 async function handleLyricsGet(filePath) {
   // 越界路径按“无歌词”处理，不泄露路径信息
-  try { filePath = assertInsideLibrary(filePath) } catch { return { source: 'none', lines: [], paired: 0 } }
+  try { filePath = await assertInsideLibraryAsync(filePath) } catch { return { source: 'none', lines: [], paired: 0 } }
   const dir = path.dirname(filePath)
   const base = path.basename(filePath, path.extname(filePath))
   // 多个歌词候选：同名 .lrc 优先，其次常见的双语/翻译后缀
@@ -590,20 +611,23 @@ async function handleLyricsGet(filePath) {
     `${base}.lrc`, `${base}.双语.lrc`, `${base}.双行.lrc`, `${base}.trans.lrc`,
     `${base}.zh.lrc`, `${base}.ja.lrc`, `${base}.bilingual.lrc`,
   ]
-  const found = []
+  let fallback = null
   for (const n of names) {
     const fp = path.join(dir, n)
-    if (!fs.existsSync(fp)) continue
-    if (!isInsideLibrary(fp)) continue // 侧车 .lrc 是库外符号链接时不跟随读取
+    if (!(await pathExists(fp))) continue
+    if (!(await isInsideLibraryAsync(fp))) continue // 侧车 .lrc 是库外符号链接时不跟随读取
     try {
       const text = (await fsp.readFile(fp, 'utf8')).replace(/^\uFEFF/, '')
       const lines = parseLrc(text)
-      if (lines.length) found.push({ file: n, lines, paired: lines.filter((l) => l.pair).length })
+      if (lines.length) {
+        const paired = lines.filter((l) => l.pair).length
+        // 有「原文/译文配对」的立即短路返回；否则按候选顺序保留第一个能解析的
+        if (paired > 0) return { source: 'lrc', file: n, lines, paired }
+        if (!fallback) fallback = { file: n, lines, paired: 0 }
+      }
     } catch { /* 跳过损坏文件 */ }
   }
-  // 有「原文/译文配对」的优先；否则用第一个能解析的
-  const best = found.find((f) => f.paired > 0) || found[0]
-  if (best) return { source: 'lrc', file: best.file, lines: best.lines, paired: best.paired }
+  if (fallback) return { source: 'lrc', file: fallback.file, lines: fallback.lines, paired: fallback.paired }
   try {
     const mm = await mmModule()
     const meta = await mm.parseFile(filePath, { skipCovers: true })
@@ -619,7 +643,7 @@ async function handleLyricsGet(filePath) {
 // ---------- 封面取用 ----------
 async function handleCoverGet(filePath) {
   // 越界路径按“无封面”处理，不泄露路径信息
-  try { filePath = assertInsideLibrary(filePath) } catch { return '' }
+  try { filePath = await assertInsideLibraryAsync(filePath) } catch { return '' }
   if (coverCache.has(filePath)) {
     const hit = coverCache.get(filePath)
     setCoverCache(filePath, hit)
@@ -627,7 +651,7 @@ async function handleCoverGet(filePath) {
   }
   // 优先用侧车高清封面（下载时写的 .jpg）
   const sideCover = filePath.replace(/\.[^.]+$/, '') + '.jpg'
-  if (fs.existsSync(sideCover) && isInsideLibrary(sideCover)) { // 侧车封面是库外符号链接时不跟随读取
+  if ((await pathExists(sideCover)) && (await isInsideLibraryAsync(sideCover))) { // 侧车封面是库外符号链接时不跟随读取
     const u = fileUrl(sideCover)
     setCoverCache(filePath, u)
     return u
@@ -667,13 +691,13 @@ async function handleCoverGet(filePath) {
 async function handlePickFolder() {
   const r = await dialog.showOpenDialog(windows.getMainWindow(), { properties: ['openDirectory'] })
   if (r.canceled) return null
-  authorizeDir(r.filePaths[0])
+  await authorizeDirAsync(r.filePaths[0])
   return r.filePaths[0]
 }
 
 async function handleAudioGain(filePath) {
   try {
-    const checked = assertInsideLibrary(filePath)
+    const checked = await assertInsideLibraryAsync(filePath)
     const st = await fsp.stat(checked)
     const loudCache = await loadLoudnessCache()
     const entry = loudCache[loudnessKey(checked)]
@@ -687,7 +711,7 @@ async function handleAudioGain(filePath) {
 }
 
 async function handleReadAudioBytes(filePath) {
-  const checked = assertAudioFile(filePath)
+  const checked = await assertAudioFileAsync(filePath)
   const st = await fsp.stat(checked)
   if (!st.isFile() || st.size <= 0 || st.size > MAX_AUDIO_DECODE_BYTES) return null
   const buf = await fsp.readFile(checked)
@@ -697,7 +721,7 @@ async function handleReadAudioBytes(filePath) {
 async function handleSaveLoudness(payload) {
   if (!payload || typeof payload !== 'object') return { ok: false, reason: 'INVALID_PAYLOAD' }
   try {
-    const checked = assertAudioFile(payload.filePath)
+    const checked = await assertAudioFileAsync(payload.filePath)
     const lufs = Number(payload.lufs)
     const peakDb = payload.peakDb == null ? null : Number(payload.peakDb)
     const gainDb = Number(payload.gainDb)
@@ -729,10 +753,10 @@ async function handleClearLoudnessCache() {
   loudnessJournalCount = 0
   await enqueueLoudnessIo(async () => {
     try {
-      if (fs.existsSync(loudnessCachePath())) await fsp.unlink(loudnessCachePath())
+      await fsp.unlink(loudnessCachePath())
     } catch { /* 忽略 */ }
     try {
-      if (fs.existsSync(loudnessJournalPath())) await fsp.unlink(loudnessJournalPath())
+      await fsp.unlink(loudnessJournalPath())
     } catch { /* 忽略 */ }
   })
   return { ok: true }
@@ -744,28 +768,28 @@ async function handleFav(payload) {
   try {
     const { filePath, on } = (payload && typeof payload === 'object') ? payload : {}
     // 收藏是“复制源文件进收藏目录”：源文件必须是曲库内的常规音频文件
-    const checkedSrc = assertAudioFile(filePath)
+    const checkedSrc = await assertAudioFileAsync(filePath)
     const dir = path.join(root, FAV_DIR_NAME)
     await fsp.mkdir(dir, { recursive: true })
     // 收藏目录本身若是指向库外的符号链接/junction，一律拒绝，避免复制或删除落到库外
-    if (!isInsideLibrary(dir)) return { ok: false, reason: 'FAV_DIR_OUTSIDE_LIBRARY：收藏目录不在曲库内' }
+    if (!(await isInsideLibraryAsync(dir))) return { ok: false, reason: 'FAV_DIR_OUTSIDE_LIBRARY：收藏目录不在曲库内' }
     const dst = path.join(dir, path.basename(checkedSrc))
     const srcLrc = checkedSrc.replace(/\.[^.]+$/, '.lrc')
     const dstLrc = dst.replace(/\.[^.]+$/, '.lrc')
     // 派生目标做符号链接防护（已存在且指向库外则拒绝）
     let safeDst = dst
     let safeDstLrc = dstLrc
-    try { safeDst = assertSafeWriteTarget(dst) } catch { return { ok: false, reason: 'FAV_DST_UNSAFE：收藏目标路径不安全' } }
-    try { safeDstLrc = assertSafeWriteTarget(dstLrc) } catch { safeDstLrc = '' }
+    try { safeDst = await assertSafeWriteTargetAsync(dst) } catch { return { ok: false, reason: 'FAV_DST_UNSAFE：收藏目标路径不安全' } }
+    try { safeDstLrc = await assertSafeWriteTargetAsync(dstLrc) } catch { safeDstLrc = '' }
     if (on) {
-      if (!fs.existsSync(safeDst)) await fsp.copyFile(checkedSrc, safeDst)
-      if (safeDstLrc && fs.existsSync(srcLrc) && isInsideLibrary(srcLrc) && !fs.existsSync(safeDstLrc)) {
+      if (!(await pathExists(safeDst))) await fsp.copyFile(checkedSrc, safeDst)
+      if (safeDstLrc && (await pathExists(srcLrc)) && (await isInsideLibraryAsync(srcLrc)) && !(await pathExists(safeDstLrc))) {
         await fsp.copyFile(srcLrc, safeDstLrc)
       }
       return { ok: true, file: safeDst }
     }
-    if (fs.existsSync(safeDst) && isInsideLibrary(safeDst)) await fsp.unlink(safeDst)
-    if (safeDstLrc && fs.existsSync(safeDstLrc) && isInsideLibrary(safeDstLrc)) await fsp.unlink(safeDstLrc)
+    if ((await pathExists(safeDst)) && (await isInsideLibraryAsync(safeDst))) await fsp.unlink(safeDst)
+    if (safeDstLrc && (await pathExists(safeDstLrc)) && (await isInsideLibraryAsync(safeDstLrc))) await fsp.unlink(safeDstLrc)
     return { ok: true }
   } catch (e) {
     return { ok: false, reason: String(e.message || e) }
@@ -781,17 +805,17 @@ async function handleCoverFix(tracks) {
     let side = ''
     let trackPath = ''
     try {
-      trackPath = assertAudioFile(t && t.path)
-      side = assertSafeWriteTarget(trackPath.replace(/\.[^.]+$/, '') + '.jpg')
+      trackPath = await assertAudioFileAsync(t && t.path)
+      side = await assertSafeWriteTargetAsync(trackPath.replace(/\.[^.]+$/, '') + '.jpg')
     } catch {
       errors.push({ name: (t && (t.title || t.path)) || '未知项', reason: 'PATH_OUTSIDE_LIBRARY：路径不在曲库授权目录内或不是音频文件' })
       continue
     }
-    if (fs.existsSync(side)) { skipped++; continue }
+    if (await pathExists(side)) { skipped++; continue }
     try {
       const buf = await netapi.coverBuffer({ name: t.title, artist: t.artist, cover: t.cover })
       if (buf && buf.length) {
-        fs.writeFileSync(side, buf)
+        await fsp.writeFile(side, buf)
         coverCache.delete(t.path)
         coverCache.delete(trackPath)
         done++
@@ -808,14 +832,14 @@ async function handleCoverFix(tracks) {
 // 删除文件：扩展名白名单 + 只能删库内常规音频文件 + 回收站失败不回退直接删除
 async function handleDelete(filePath) {
   try {
-    const checked = assertAudioFile(filePath)
+    const checked = await assertAudioFileAsync(filePath)
     const base = checked.replace(/\.[^.]+$/, '')
     const targets = [checked, base + '.lrc', base + '.jpg']
     let removed = 0
     let trashFailed = false
     for (const f of targets) {
-      if (!fs.existsSync(f)) continue
-      if (!isInsideLibrary(f)) continue // 派生文件是库外符号链接时不删
+      if (!(await pathExists(f))) continue
+      if (!(await isInsideLibraryAsync(f))) continue // 派生文件是库外符号链接时不删
       try { await shell.trashItem(f); removed++ }
       catch { trashFailed = true /* 回收站失败不再回退直接删除，返回失败让用户知晓 */ }
     }
@@ -837,7 +861,9 @@ module.exports = {
   getRoot,
   // 路径校验（供 net.js 复用同一套 userDataDir 语义）
   assertInsideLibrary,
+  assertInsideLibraryAsync,
   assertSafeWriteTarget,
+  assertSafeWriteTargetAsync,
   // 封面与响度缓存失效
   invalidateCover,
   clearCoverCache,
