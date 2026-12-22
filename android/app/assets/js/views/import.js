@@ -601,38 +601,47 @@ async function matchImport(rematchPending) {
   if (S.page.name === 'import') render();
 
   let okCnt = imp.items.filter((x) => x.voice).length;
-  for (let i = 0; i < imp.items.length; i++) {
-    if (window.__impMatchStop) break;
-    const it = imp.items[i];
-    if (!it || it.done || (it.cands && it.cands.length)) continue;
-    await waitNavYield();
-    it.matching = true;
-    it.err = '';
-    updateSingleImpRow(i);
-    try {
-      it.cands = await voiceSearchSmart(it.song, 20, !!rematchPending);
-    } catch (e) {
-      it.cands = [];
-      it.err = '搜索失败：' + (e.message || e);
+  const MATCH_CONCURRENCY = 4;
+  let cursor = 0;
+  const runWorker = async () => {
+    while (!window.__impMatchStop) {
+      const i = cursor++;
+      if (i >= imp.items.length) break;
+      const it = imp.items[i];
+      if (!it || it.done || (it.cands && it.cands.length)) continue;
+      await waitNavYield();
+      if (window.__impMatchStop) break;
+      it.matching = true;
+      it.err = '';
+      updateSingleImpRow(i);
+      try {
+        it.cands = await voiceSearchSmart(it.song, 20, !!rematchPending);
+      } catch (e) {
+        it.cands = [];
+        it.err = '搜索失败：' + (e.message || e);
+      }
+      applyBest(it);
+      if (it.voice) it.skip = false;
+      it.matching = false;
+      it._matchedOnce = true;
+      imp.matchDone = imp.items.filter((x) => x._matchedOnce || (x.cands && x.cands.length)).length;
+      if (it.voice) {
+        okCnt++;
+      } else if (it.suspect) {
+        recordTaskError(it.song.name, `候选需人工确认（${it.suspectWhy || '时长或标题不符'}）`);
+      } else {
+        recordTaskError(it.song.name, it.err || '网易云播客未搜到任何可用声音');
+      }
+      updImpMatchBar(it.song.name);
+      stepTask(imp.matchDone, `正在匹配 (${imp.matchDone}/${total})：${it.song.name}`);
+      updateSingleImpRow(i);
+      scheduleSaveImpState(false);
     }
-    applyBest(it);
-    if (it.voice) it.skip = false;
-    it.matching = false;
-    it._matchedOnce = true;
-    imp.matchDone = imp.items.filter((x) => x._matchedOnce || (x.cands && x.cands.length)).length;
-    if (it.voice) {
-      okCnt++;
-    } else if (it.suspect) {
-      recordTaskError(it.song.name, `候选需人工确认（${it.suspectWhy || '时长或标题不符'}）`);
-    } else {
-      recordTaskError(it.song.name, it.err || '网易云播客未搜到任何可用声音');
-    }
-    updImpMatchBar(it.song.name);
-    stepTask(imp.matchDone, `正在匹配 (${imp.matchDone}/${total})：${it.song.name}`);
-    updateSingleImpRow(i);
-    scheduleSaveImpState(false);
-    await bgSleep(120);
-  }
+  };
+  const workers = [];
+  const workerCount = Math.min(MATCH_CONCURRENCY, imp.items.length);
+  for (let w = 0; w < workerCount; w++) workers.push(runWorker());
+  await Promise.all(workers);
   imp.matching = false;
   scheduleSaveImpState(true);
   const usable = imp.items.filter((x) => !x.skip && !x.done && x.voice).length;
@@ -903,16 +912,93 @@ function importDownloadAll() {
   imp.curPct = -1;
   window.__impStop = false;
   window.__impCurrent = null;
+  clearImportPrefetch();
   startTask('impdl', '正在批量下载音频…', `共 ${todo.length} 首待下载`, todo.length, false, '停止');
   if (S.page.name === 'import') render();
   window.__impQueue = todo;
   nextImportDownload();
 }
 
+const IMP_PREFETCH_AHEAD = 2;
+let _impBatchGen = 0;
+
+function clearImportPrefetch() {
+  _impBatchGen++;
+  if (window.__impPrefetch && typeof window.__impPrefetch.clear === 'function') {
+    window.__impPrefetch.clear();
+  } else {
+    window.__impPrefetch = new Map();
+  }
+}
+
+function fetchImportSongUrl(mainTrackId) {
+  return Promise.resolve()
+    .then(function () { return window.neta.songUrl(mainTrackId); })
+    .then(function (u) {
+      if ((!u || !u.url) && window.neta.songUrlV1) {
+        return window.neta.songUrlV1(mainTrackId, 'exhigh');
+      }
+      return u;
+    });
+}
+
+function fetchImportLyric(songId) {
+  if (!songId || !window.neta || typeof window.neta.lyric !== 'function') {
+    return Promise.resolve('');
+  }
+  return Promise.resolve()
+    .then(function () { return window.neta.lyric(songId); })
+    .then(function (ly) {
+      return ly
+        ? (window.neta.mergeLrc ? window.neta.mergeLrc(ly.lrc || '', ly.tlyric || '') : (ly.lrc || ''))
+        : '';
+    })
+    .catch(function () { return ''; });
+}
+
+function prepareImportTrack(it) {
+  const urlPromise = fetchImportSongUrl(it.voice.mainTrackId);
+  const lrcPromise = fetchImportLyric(it.song && it.song.id);
+  return Promise.all([urlPromise, lrcPromise]).then(function (res) {
+    const u = res[0];
+    const lrc = res[1] || '';
+    if (!u || !u.url) throw new Error('拿不到音频地址（版权或接口限制）');
+    return { url: u.url, lrc: lrc };
+  });
+}
+
+function prefetchImportAhead(limit) {
+  if (window.__impStop) {
+    clearImportPrefetch();
+    return;
+  }
+  const q = window.__impQueue || [];
+  const map = window.__impPrefetch || (window.__impPrefetch = new Map());
+  const gen = _impBatchGen;
+  const maxAhead = Math.min(limit || IMP_PREFETCH_AHEAD, q.length);
+  for (let i = 0; i < maxAhead; i++) {
+    const nextIt = q[i];
+    if (!nextIt || !nextIt.voice || map.has(nextIt)) continue;
+    const p = prepareImportTrack(nextIt).then(
+      function (data) {
+        if (window.__impStop || gen !== _impBatchGen) return null;
+        return { ok: true, data: data };
+      },
+      function (err) {
+        if (window.__impStop || gen !== _impBatchGen) return null;
+        return { ok: false, err: err };
+      }
+    );
+    map.set(nextIt, p);
+  }
+}
+
 async function nextImportDownload() {
   if (window.__impStop) {
+    clearImportPrefetch();
     window.__impQueue = []; window.__impCurrent = null;
     imp.busy = false;
+    scheduleSaveImpState(true);
     finishTask('批量下载已停止', `已下载 ${imp.doneCount} / ${imp.totalCount} 首`);
     if (S.page.name === 'import') render();
     toast('已停止下载');
@@ -921,6 +1007,7 @@ async function nextImportDownload() {
   const q = window.__impQueue || [];
   const it = q.shift();
   if (!it) {
+    clearImportPrefetch();
     imp.busy = false; window.__impCurrent = null;
     scheduleSaveImpState(true);
     loadLibrary();
@@ -933,36 +1020,63 @@ async function nextImportDownload() {
     toast('全部下载完成');
     return;
   }
+  const gen = _impBatchGen;
+  const map = window.__impPrefetch || (window.__impPrefetch = new Map());
+  const prefetched = map.get(it);
+  map.delete(it);
+
   it.running = true; it.prog = '准备中…'; it.err = '';
   window.__impCurrent = it;
   updateSingleImpRow(it._idx);
   updImpBar();
   stepTask(imp.doneCount, `正在下载 (${imp.doneCount + 1}/${imp.totalCount})：${it.song.name}`);
+
+  // 在当前曲目准备/传输期间预取后 1-2 首的音频直链与歌词（单飞原生下载不变）
+  prefetchImportAhead(IMP_PREFETCH_AHEAD);
+
   try {
-    let u = await window.neta.songUrl(it.voice.mainTrackId);
-    if ((!u || !u.url) && window.neta.songUrlV1) {
-      u = await window.neta.songUrlV1(it.voice.mainTrackId, 'exhigh');
+    let prepared;
+    if (prefetched) {
+      const res = await prefetched;
+      if (window.__impStop || gen !== _impBatchGen) {
+        clearImportPrefetch();
+        it.running = false; it.prog = '';
+        updateSingleImpRow(it._idx);
+        return nextImportDownload();
+      }
+      if (!res || !res.ok) throw (res && res.err) || new Error('获取下载地址失败');
+      prepared = res.data;
+    } else {
+      prepared = await prepareImportTrack(it);
     }
-    if (!u || !u.url) throw new Error('拿不到音频地址（版权或接口限制）');
-    let lrc = '';
-    try {
-      const ly = await window.neta.lyric(it.song.id);
-      lrc = ly ? (window.neta.mergeLrc ? window.neta.mergeLrc(ly.lrc || '', ly.tlyric || '') : (ly.lrc || '')) : '';
-    } catch (e) { }
-    const dlCtx = { song: it.song, voice: it.voice, lrc: lrc };
+
+    if (window.__impStop || gen !== _impBatchGen) {
+      clearImportPrefetch();
+      it.running = false; it.prog = '';
+      updateSingleImpRow(it._idx);
+      return nextImportDownload();
+    }
+
+    const dlCtx = { song: it.song, voice: it.voice, lrc: prepared.lrc };
     window.__impCurrent = it;
     const safe = String(it.song.name || '未知').replace(/[\\/:*?"<>|]/g, '_').trim();
     if (typeof enqueueDownload === 'function') {
-      enqueueDownload({ url: u.url, fileName: safe + '.mp3', lrc: lrc, ctx: dlCtx, isBatch: true, item: it });
+      enqueueDownload({ url: prepared.url, fileName: safe + '.mp3', lrc: prepared.lrc, ctx: dlCtx, isBatch: true, item: it });
     } else {
       window.__dlCtx = dlCtx;
-      A.downloadAsync(u.url, safe + '.mp3', lrc);
+      A.downloadAsync(prepared.url, safe + '.mp3', prepared.lrc);
     }
   } catch (e) {
+    if (window.__impStop || gen !== _impBatchGen) {
+      clearImportPrefetch();
+      it.running = false; it.prog = '';
+      updateSingleImpRow(it._idx);
+      return nextImportDownload();
+    }
     it.running = false; it.prog = ''; it.skip = true;
-    it.err = e.message || '获取下载地址失败';
+    it.err = (e && e.message) || '获取下载地址失败';
     recordTaskError(it.song.name, it.err);
     updateSingleImpRow(it._idx);
-    bgSchedule(nextImportDownload, 120);
+    nextImportDownload();
   }
 }

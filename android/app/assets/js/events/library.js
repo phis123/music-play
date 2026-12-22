@@ -191,6 +191,7 @@ function handleImportClick(e) {
     }
     if (e.target.closest('#impStop')) {
       window.__impStop = true;
+      if (typeof clearImportPrefetch === 'function') clearImportPrefetch();
       if (!window.__impCurrent) { window.__impQueue = []; imp.busy = false; scheduleSaveImpState(true); render(); }
       toast('正在停止…');
       return true;

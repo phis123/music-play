@@ -279,17 +279,38 @@
     if (!limit) {
       return { name: name, songs: (pl.tracks || []).map(normSongOf) };
     }
-    const out = [];
+    const chunks = [];
     for (let i = 0; i < limit; i += 100) {
-      const chunk = ids.slice(i, Math.min(i + 100, limit));
-      try {
-        const r = await post('/v3/song/detail', {
-          c: JSON.stringify(chunk.map(function (x) { return { id: x }; })),
-        });
-        (r.songs || []).forEach(function (s) { out.push(normSongOf(s)); });
-      } catch (e) { }
-      if (root.bgSleep) await root.bgSleep(150);
-      else await new Promise(function (res) { setTimeout(res, 150); });
+      chunks.push(ids.slice(i, Math.min(i + 100, limit)));
+    }
+    const results = new Array(chunks.length);
+    let nextIdx = 0;
+    const CHUNK_CONCURRENCY = 3;
+    const worker = async function () {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= chunks.length) break;
+        const chunk = chunks[idx];
+        try {
+          const r = await post('/v3/song/detail', {
+            c: JSON.stringify(chunk.map(function (x) { return { id: x }; })),
+          });
+          results[idx] = ((r && r.songs) || []).map(normSongOf);
+        } catch (e) {
+          results[idx] = [];
+        }
+      }
+    };
+    const workers = [];
+    const workerCount = Math.min(CHUNK_CONCURRENCY, chunks.length);
+    for (let w = 0; w < workerCount; w++) workers.push(worker());
+    await Promise.all(workers);
+    const out = [];
+    for (let i = 0; i < results.length; i++) {
+      const batch = results[i];
+      if (batch && batch.length) {
+        for (let j = 0; j < batch.length; j++) out.push(batch[j]);
+      }
     }
     return { name: name, songs: out };
   }

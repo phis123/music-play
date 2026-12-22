@@ -263,6 +263,7 @@ window.onDownloadDone = function (ok, pathOrMsg) {
     updImpBar();
     scheduleSaveImpState(false);
     if (window.__impStop) {
+      if (typeof clearImportPrefetch === 'function') clearImportPrefetch();
       window.__impQueue = []; imp.busy = false;
       scheduleSaveImpState(true);
       finishTask('批量下载已停止', `已处理 ${imp.doneCount} / ${imp.totalCount} 首`);
@@ -270,7 +271,7 @@ window.onDownloadDone = function (ok, pathOrMsg) {
       toast('已停止下载');
       return;
     }
-    bgSchedule(nextImportDownload, 140);
+    nextImportDownload();
     return;
   }
   render();

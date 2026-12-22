@@ -191,7 +191,8 @@ async function searchVoices(keywords, limit = 30) {
 }
 
 /* ---------------- 试听 / 下载 ---------------- */
-async function trackInfo(trackId) {
+async function trackInfo(trackId, opts = {}) {
+  const allowLoopback = Boolean(opts && opts._allowLoopbackForTest)
   const d = await postWeapi('/song/enhance/player/url', {
     ids: '[' + trackId + ']',
     br: 320000,
@@ -210,7 +211,7 @@ async function trackInfo(trackId) {
     } catch { /* v1 兜底失败保留原始结果 */ }
   }
   const url = upgradeNeteaseHttps((first && first.url) || '')
-  if (url && !isAllowedAudioUrl(url)) {
+  if (url && !allowLoopback && !isAllowedAudioUrl(url)) {
     throw Object.assign(new Error('AUDIO_URL_BLOCKED：不允许的音频地址'), { code: 'AUDIO_URL_BLOCKED' })
   }
   return { url, br: (first && first.br) || 0, size: (first && first.size) || 0 }
@@ -552,7 +553,7 @@ function downloadTo(url, filePath, onProgress, opts) {
   })
 }
 
-async function downloadVoice({ voice, song, dir, targetPath, overwritePath }) {
+async function downloadVoice({ voice, song, dir, targetPath, overwritePath, _allowLoopbackForTest }) {
   // P0-1 纵深防御：统一下载目标参数为 targetPath（兼容旧调用方 overwritePath，但严禁两者不一致），
   // 且只要指定了覆盖目标路径，必须在 netapi 层再次执行曲库边界校验，绝不允许未校验路径写入磁盘。
   if (targetPath !== undefined && overwritePath !== undefined && targetPath !== overwritePath) {
@@ -567,11 +568,18 @@ async function downloadVoice({ voice, song, dir, targetPath, overwritePath }) {
   const target = checkedTarget ? path.dirname(checkedTarget) : baseDir
 
   let file = checkedTarget
+  const trackKey = String((voice && voice.mainTrackId) || '')
   if (!file) {
     const base = sanitize(song && song.name ? song.name : voice.title || 'voice')
     file = path.join(target, `${base}.mp3`)
     let n = 1
     while (true) {
+      const resolvedFile = path.resolve(file)
+      const inflightConflict = inflightDownloads.has(resolvedFile) && inflightDownloads.get(resolvedFile).trackKey !== trackKey
+      if (inflightConflict) {
+        file = path.join(target, `${base} (${n++}).mp3`)
+        continue
+      }
       try {
         await fsp.access(file)
         file = path.join(target, `${base} (${n++}).mp3`)
@@ -583,29 +591,40 @@ async function downloadVoice({ voice, song, dir, targetPath, overwritePath }) {
 
   const key = path.resolve(file)
   const existing = inflightDownloads.get(key)
-  if (existing) return existing
-  const p = downloadVoiceOnce({ voice, song, target, file })
-    .finally(() => { if (inflightDownloads.get(key) === p) inflightDownloads.delete(key) })
-  inflightDownloads.set(key, p)
+  if (existing) return existing.promise
+  const p = downloadVoiceOnce({ voice, song, target, file, _allowLoopbackForTest })
+    .finally(() => { if (inflightDownloads.get(key)?.promise === p) inflightDownloads.delete(key) })
+  inflightDownloads.set(key, { promise: p, trackKey })
   return p
 }
 
-async function downloadVoiceOnce({ voice, song, target, file }) {
+async function downloadVoiceOnce({ voice, song, target, file, _allowLoopbackForTest }) {
+  const allowLoopback = Boolean(_allowLoopbackForTest)
   await ensureServer()
   await fsp.mkdir(target, { recursive: true })
 
-  const info = await trackInfo(voice.mainTrackId)
+  const info = await trackInfo(voice.mainTrackId, { _allowLoopbackForTest: allowLoopback })
   const url = info.url
   if (!url) throw new Error('拿不到音频地址（可能是 VIP 限制）')
-  if (!isAllowedAudioUrl(url)) {
+  if (!allowLoopback && !isAllowedAudioUrl(url)) {
     throw Object.assign(new Error('AUDIO_URL_BLOCKED：不允许的音频地址'), { code: 'AUDIO_URL_BLOCKED' })
   }
 
   const tmpFile = file + '.downloading'
   await assertSafeWriteTargetAsync(file, target)
   await assertSafeWriteTargetAsync(tmpFile, target)
+
+  // 与音频流下载并行拉取封面与歌词，消除串行等待；提前 catch 防止 downloadTo 失败时产生未处理拒绝
+  const coverTarget = song && song.cover
+    ? song
+    : { name: (song && song.name) || voice.title, artist: song && song.artist, cover: (song && song.cover) || voice.cover }
+  const coverPromise = coverBuffer(coverTarget).catch(() => null)
+  const lyricPromise = (song && song.id)
+    ? lyric(song.id).catch(() => '')
+    : Promise.resolve('')
+
   try {
-    const dl = await downloadTo(url, tmpFile)
+    const dl = await downloadTo(url, tmpFile, { _allowLoopbackForTest: allowLoopback })
     if (!dl || dl.bytes < 1024) {
       throw new Error('下载内容为空或过小（' + (dl ? dl.bytes : 0) + ' 字节），已中止写入')
     }
@@ -632,7 +651,7 @@ async function downloadVoiceOnce({ voice, song, target, file }) {
     const ar = song && song.artist ? String(song.artist).split('/')[0].trim() : ''
     if (ar) tags.artist = ar
     if (song && song.album) tags.album = song.album
-    const imgBuf = await coverBuffer(song && song.cover ? song : { name: (song && song.name) || voice.title, artist: song && song.artist, cover: (song && song.cover) || voice.cover })
+    const imgBuf = await coverPromise
     if (imgBuf && imgBuf.length) {
       try {
         const jpgSide = await assertSafeWriteTargetAsync(file.replace(/\.[^.]+$/, '') + '.jpg', target)
@@ -650,7 +669,7 @@ async function downloadVoiceOnce({ voice, song, target, file }) {
   // 同步歌词（含翻译）
   let lrcFile = ''
   try {
-    const text = song && song.id ? await lyric(song.id) : ''
+    const text = await lyricPromise
     if (text && text.trim()) {
       const candidateLrc = sidecarLrcPath(file)
       lrcFile = await assertSafeWriteTargetAsync(candidateLrc, target)
@@ -938,17 +957,34 @@ async function playlistSongs(id, max = 1000) {
   if (!limit) {
     return { name, cover, songs: (pl.tracks || []).map(normSong) }
   }
-  const out = []
+  const chunks = []
   for (let i = 0; i < limit; i += 100) {
-    const chunk = ids.slice(i, Math.min(i + 100, limit))
-    try {
-      const r = await postWeapi('/v3/song/detail', {
-        c: JSON.stringify(chunk.map((x) => ({ id: x }))),
-      })
-      for (const s of (r && r.songs) || []) out.push(normSong(s))
-    } catch { }
-    if (i + 100 < limit) {
-      await new Promise((res) => setTimeout(res, 150))
+    chunks.push(ids.slice(i, Math.min(i + 100, limit)))
+  }
+  const results = new Array(chunks.length)
+  let nextIdx = 0
+  const CHUNK_CONCURRENCY = 3
+  const worker = async () => {
+    while (true) {
+      const idx = nextIdx++
+      if (idx >= chunks.length) break
+      const chunk = chunks[idx]
+      try {
+        const r = await postWeapi('/v3/song/detail', {
+          c: JSON.stringify(chunk.map((x) => ({ id: x }))),
+        })
+        results[idx] = ((r && r.songs) || []).map(normSong)
+      } catch {
+        results[idx] = []
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(CHUNK_CONCURRENCY, chunks.length) }, () => worker()))
+  const out = []
+  for (let i = 0; i < results.length; i++) {
+    const batch = results[i]
+    if (batch && batch.length) {
+      for (const s of batch) out.push(s)
     }
   }
   return { name, cover, songs: out.length ? out : (pl.tracks || []).map(normSong) }
