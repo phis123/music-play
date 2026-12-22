@@ -141,7 +141,7 @@ function handleSettingsClick(e) {
   if (e.target.closest('[data-set-clearstats]')) {
     e.stopPropagation();
     clearSearchHist();
-    try { localStorage.removeItem('mob:playCounts'); } catch (err) { }
+    clearPlayCounts();
     render();
     toast('已清空搜索与播放统计缓存');
     return true;
