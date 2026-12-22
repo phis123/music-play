@@ -301,6 +301,103 @@ test('collectAudioFiles：未注入 readdir 时抛 TypeError（防静默扫出�
   await assert.rejects(() => collectAudioFiles('x', {}), /需要注入 readdir/)
 })
 
+test('collectAudioFiles：collectLrc=true 在单次遍历中收集 .lrc / .LRC 去扩展名小写集合，且只保留含保留音轨的目录', async (t) => {
+  const root = makeTree({
+    'SongA.mp3': null,
+    'SongA.lrc': null,
+    'SongB.flac': null,
+    'SONGB.LRC': null,
+    'album1/track1.mp3': null,
+    'album1/Track1.Lrc': null,
+    'album1/extra.lrc': null,
+    'album-no-lrc/only.wav': null,
+    'lrc-only/orphan.lrc': null,
+    'empty-holder/sub/deep.ogg': null,
+    'fake.lrc/nested.mp3': null,
+  })
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+
+  const callsPerDir = new Map()
+  const countingReaddir = async (dir, opts) => {
+    callsPerDir.set(dir, (callsPerDir.get(dir) || 0) + 1)
+    return realReaddir(dir, opts)
+  }
+
+  const res = await collectAudioFiles(root, {
+    exts: DEFAULT_AUDIO_EXTS,
+    collectLrc: true,
+    readdir: countingReaddir,
+    join: path.join,
+  })
+
+  assert.equal(res.total, 6)
+  assert.equal(res.paths.length, 6)
+  assert.ok(res.lrcSets instanceof Map)
+
+  // 根目录：SongA.lrc + SONGB.LRC 均被小写去扩展名收集，目录 fake.lrc 不被当成侧车文件
+  assert.deepEqual([...res.lrcSets.get(root)].sort(), ['songa', 'songb'])
+  // album1：混合大小写 Track1.Lrc + extra.lrc
+  assert.deepEqual([...res.lrcSets.get(path.join(root, 'album1'))].sort(), ['extra', 'track1'])
+  // album-no-lrc：有保留音轨但无 .lrc，应记录空 Set（避免调用方回退逐首 fs.existsSync）
+  assert.ok(res.lrcSets.has(path.join(root, 'album-no-lrc')))
+  assert.equal(res.lrcSets.get(path.join(root, 'album-no-lrc')).size, 0)
+  // fake.lrc 作为目录被递归进入，其中有 nested.mp3
+  assert.ok(res.lrcSets.has(path.join(root, 'fake.lrc')))
+  assert.equal(res.lrcSets.get(path.join(root, 'fake.lrc')).size, 0)
+  // 无保留音轨的目录不记录 lrcSets
+  assert.equal(res.lrcSets.has(path.join(root, 'lrc-only')), false)
+  assert.equal(res.lrcSets.has(path.join(root, 'empty-holder')), false)
+  assert.ok(res.lrcSets.has(path.join(root, 'empty-holder', 'sub')))
+
+  // 回归断言：每个被访问目录严格只调用一次 readdir
+  for (const [dir, count] of callsPerDir.entries()) {
+    assert.equal(count, 1, `目录 ${dir} 被重复 readdir 了 ${count} 次`)
+  }
+})
+
+test('collectAudioFiles：collectLrc=true 在 max 截断时保留已收目录的 .lrc，丢弃截断后目录', async () => {
+  const tree = {
+    root: [
+      { name: 'a1', isDirectory: true },
+      { name: 'a2', isDirectory: true },
+    ],
+    'root/a1': [
+      { name: '01.mp3' },
+      { name: '02.mp3' },
+      { name: '03.mp3' },
+      { name: '01.LRC' }, // 出现在 max 达到之后，但仍在含保留音轨的 a1 目录内
+    ],
+    'root/a2': [
+      { name: '04.mp3' },
+      { name: '04.lrc' },
+    ],
+  }
+  const callsPerDir = new Map()
+  const readdir = async (dir) => {
+    callsPerDir.set(dir, (callsPerDir.get(dir) || 0) + 1)
+    return tree[dir] || []
+  }
+
+  const res = await collectAudioFiles('root', {
+    exts: DEFAULT_AUDIO_EXTS,
+    max: 2,
+    collectLrc: true,
+    readdir,
+  })
+
+  assert.deepEqual(res.paths, ['root/a1/01.mp3', 'root/a1/02.mp3'])
+  assert.equal(res.total, 4)
+  assert.deepEqual([...res.lrcSets.get('root/a1')], ['01'])
+  assert.equal(res.lrcSets.has('root/a2'), false, '截断后无保留音轨的目录不进入 lrcSets')
+  assert.equal(res.lrcSets.has('root'), false, '仅含子目录的根不进入 lrcSets')
+
+  // 回归断言：单次遍历中每个目录最多一次 readdir
+  assert.equal(callsPerDir.size, 3)
+  for (const [dir, count] of callsPerDir.entries()) {
+    assert.equal(count, 1, `目录 ${dir} 被重复 readdir 了 ${count} 次`)
+  }
+})
+
 // ---------- 组合场景：取消 / 中断 / 代际 ----------
 
 test('组合：扫描途中取消 → 已收部分保留，返回 cancelled 语义', async () => {

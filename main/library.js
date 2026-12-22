@@ -207,23 +207,6 @@ async function runLimited(items, limit, worker, shouldStop) {
   await Promise.all(runners)
 }
 
-// hasLrc 批量比对：每个目录只 readdir 一次，收集全部 .lrc 的“去扩展名小写”集合；
-// 某目录 readdir 失败时对该目录回退为逐首 fs.existsSync。
-async function buildLrcSets(dirs) {
-  const map = new Map()
-  for (const dir of dirs) {
-    try {
-      const names = await fsp.readdir(dir)
-      const set = new Set()
-      for (const n of names) {
-        if (path.extname(n).toLowerCase() === '.lrc') set.add(path.basename(n, '.lrc').toLowerCase())
-      }
-      map.set(dir, set)
-    } catch { /* 该目录缺失比对集合，调用方回退 existsSync */ }
-  }
-  return map
-}
-
 // 默认曲库：优先 MUSIC_ROOT 环境变量，否则用系统音乐目录。
 // （历史遗留的作者本机绝对路径已移除，避免新安装默认指向不存在的个人目录。）
 const DEFAULT_ROOT = process.env.MUSIC_ROOT ||
@@ -304,12 +287,15 @@ function parseName(base) {
 }
 
 // 目录遍历的判定逻辑在 lib/library-scan.js，这里只把 fs 接进去：
-// readdir 用 fsp.readdir，路径拼接用 path.join，深度/上限/扩展名与原实现一致。
+// readdir 用 fsp.readdir，路径拼接用 path.join，深度/上限/扩展名与原实现一致，
+// 同一次遍历顺带收集 .lrc 侧车集合，避免对每个含音频目录重复 readdir。
 function collectAudio(dir) {
-  return collectAudioFiles(dir, {
+  const normalizedDir = path.dirname(path.join(dir, '_'))
+  return collectAudioFiles(normalizedDir, {
     exts: AUDIO_EXT,
     max: SCAN_MAX_TRACKS,
     maxDepth: MAX_SCAN_DEPTH,
+    collectLrc: true,
     readdir: (d, opts) => fsp.readdir(d, opts),
     join: (d, name) => path.join(d, name),
   })
@@ -368,13 +354,13 @@ async function handleScan(event, dir) {
   const sendProgress = (p) => {
     try { if (sender && !sender.isDestroyed()) sender.send('library:scan-progress', p) } catch { /* 渲染进程已关不影响扫描 */ }
   }
-  // 遍历阶段只保留前 SCAN_MAX_TRACKS 个路径（控制超大目录内存占用），同时统计真实总数
+  // 遍历阶段只保留前 SCAN_MAX_TRACKS 个路径（控制超大目录内存占用），同时统计真实总数与 .lrc 侧车集合
   const scanned = await collectAudio(target)
   const { tracks: limited, truncated, total } = applyTruncation(scanned.paths, {
     max: SCAN_MAX_TRACKS,
     total: scanned.total,
   })
-  const lrcSets = await buildLrcSets([...new Set(limited.map((f) => path.dirname(f)))])
+  const lrcSets = scanned.lrcSets || new Map()
   const hasLrcFor = (f) => {
     const set = lrcSets.get(path.dirname(f))
     if (set) return set.has(path.basename(f, path.extname(f)).toLowerCase())
