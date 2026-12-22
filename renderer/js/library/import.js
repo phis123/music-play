@@ -439,39 +439,46 @@ export async function matchAllImport(rematchPending = false) {
   startTask('impmatch', '正在匹配播客声源', `共 ${total} 首 · 已匹配 ${imp.matchDone} 首`, total, false, '暂停')
   if (location.hash === '#/import') render()
 
-  for (let i = 0; i < imp.items.length; i++) {
-    if (window.__deskImpMatchStop) break
-    const it = imp.items[i]
-    if (!it || it.done || (it.voices && it.voices.length)) continue
-    await waitNavYield()
-    it.matching = true
-    it.err = ''
-    updateSingleImpRow(i)
-    try {
-      it.voices = await window.api.searchVoices({ name: it.song.name, artist: it.song.artist, duration: it.song.duration })
-      evaluateImpItem(it)
-      if (it.pick >= 0 && !it.suspect) {
-        it.skip = false
+  const MATCH_CONCURRENCY = 4
+  let cursor = 0
+  const runWorker = async () => {
+    while (!window.__deskImpMatchStop) {
+      const i = cursor++
+      if (i >= imp.items.length) break
+      const it = imp.items[i]
+      if (!it || it.done || (it.voices && it.voices.length)) continue
+      await waitNavYield()
+      if (window.__deskImpMatchStop) break
+      it.matching = true
+      it.err = ''
+      updateSingleImpRow(i)
+      try {
+        it.voices = await window.api.searchVoices({ name: it.song.name, artist: it.song.artist, duration: it.song.duration })
+        evaluateImpItem(it)
+        if (it.pick >= 0 && !it.suspect) {
+          it.skip = false
+        }
+      } catch (e) {
+        it.voices = []
+        it.pick = -1
+        it.err = '匹配接口异常：' + (e.message || e)
       }
-    } catch (e) {
-      it.voices = []
-      it.pick = -1
-      it.err = '匹配接口异常：' + (e.message || e)
+      it.matching = false
+      it._matchedOnce = true
+      imp.matchDone = imp.items.filter((x) => x._matchedOnce || (x.voices && x.voices.length)).length
+      if (it.pick >= 0 && !it.suspect) {
+        // matched cleanly
+      } else if (it.suspect) {
+        recordTaskError(it.song.name, `候选需人工确认（${it.suspectWhy || '时长或标题不符'}）`)
+      } else {
+        recordTaskError(it.song.name, it.err || '网易云未搜到可用播客声源')
+      }
+      stepTask(imp.matchDone, `正在匹配 (${imp.matchDone}/${total})：${it.song.name}`)
+      updateSingleImpRow(i)
+      scheduleSaveImpState(false)
     }
-    it.matching = false
-    it._matchedOnce = true
-    imp.matchDone = imp.items.filter((x) => x._matchedOnce || (x.voices && x.voices.length)).length
-    if (it.pick >= 0 && !it.suspect) {
-      // matched cleanly
-    } else if (it.suspect) {
-      recordTaskError(it.song.name, `候选需人工确认（${it.suspectWhy || '时长或标题不符'}）`)
-    } else {
-      recordTaskError(it.song.name, it.err || '网易云未搜到可用播客声源')
-    }
-    stepTask(imp.matchDone, `正在匹配 (${imp.matchDone}/${total})：${it.song.name}`)
-    updateSingleImpRow(i)
-    scheduleSaveImpState(false)
   }
+  await Promise.all(Array.from({ length: Math.min(MATCH_CONCURRENCY, imp.items.length) }, () => runWorker()))
   imp.matching = false
   scheduleSaveImpState(true)
   const usable = imp.items.filter((x) => !x.skip && !x.done && !x.suspect && x.pick >= 0 && x.voices && x.voices[x.pick]).length
@@ -580,28 +587,39 @@ export async function importAll() {
   window.__deskImpStop = false
   startTask('impdl', '正在批量下载音频…', `共 ${todo.length} 首待下载`, todo.length, false, '停止')
   if (location.hash === '#/import') render()
-  for (const it of todo) {
-    if (window.__deskImpStop) break
-    await waitNavYield()
-    const v = it.voices[it.pick]
-    if (!v) continue
-    it.running = true
-    it.err = ''
-    updateSingleImpRow(it._idx)
-    stepTask(imp.done, `正在下载 (${imp.done + 1}/${imp.total})：${it.song.name}`)
-    try {
-      await window.api.downloadVoice({ voice: v, song: it.song })
-      it.done = true
-      imp.done++
-    } catch (e) {
-      it.skip = true
-      it.err = e.message || String(e)
-      recordTaskError(it.song.name, '下载失败：' + it.err)
+  const DL_CONCURRENCY = 3
+  let cursor = 0
+  let started = 0
+  const runWorker = async () => {
+    while (!window.__deskImpStop) {
+      const idx = cursor++
+      if (idx >= todo.length) break
+      const it = todo[idx]
+      await waitNavYield()
+      if (window.__deskImpStop) break
+      const v = it.voices[it.pick]
+      if (!v) continue
+      it.running = true
+      it.err = ''
+      started++
+      updateSingleImpRow(it._idx)
+      stepTask(imp.done, `正在下载 (${Math.min(started, imp.total)}/${imp.total})：${it.song.name}`)
+      try {
+        await window.api.downloadVoice({ voice: v, song: it.song })
+        it.done = true
+        imp.done++
+        stepTask(imp.done, `已下载 (${imp.done}/${imp.total})：${it.song.name}`)
+      } catch (e) {
+        it.skip = true
+        it.err = e.message || String(e)
+        recordTaskError(it.song.name, '下载失败：' + it.err)
+      }
+      it.running = false
+      updateSingleImpRow(it._idx)
+      scheduleSaveImpState(false)
     }
-    it.running = false
-    updateSingleImpRow(it._idx)
-    scheduleSaveImpState(false)
   }
+  await Promise.all(Array.from({ length: Math.min(DL_CONCURRENCY, todo.length) }, () => runWorker()))
   imp.busy = false
   scheduleSaveImpState(true)
   await rescan()
