@@ -51,4 +51,8 @@ export const fmtDur = (sec) => {
   return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`
 }
 
-export const fmtPlays = (n) => (n >= 10000 ? (n / 10000).toFixed(1) + '万' : String(n || 0))
+export const fmtPlays = (n) => {
+  const num = Number(n)
+  if (!Number.isFinite(num) || num < 0) return '0'
+  return num >= 10000 ? (num / 10000).toFixed(1) + '万' : String(Math.floor(num))
+}
