@@ -107,7 +107,7 @@ final class BridgeStorage {
         for (File r : roots) {
             if (r == null) continue;
             try {
-                set.add(r.getCanonicalPath());
+                set.add(PlaybackPathGuard.resolveCanonicalPath(r));
             } catch (Exception ignored) { }
         }
         return new ArrayList<String>(set);

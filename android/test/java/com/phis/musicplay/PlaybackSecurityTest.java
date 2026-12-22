@@ -206,13 +206,13 @@ public class PlaybackSecurityTest {
             writeDummy(nestedFile);
             writeDummy(outsideFile);
 
-            List<String> roots = Collections.singletonList(rootDir.getCanonicalPath());
+            List<String> roots = Collections.singletonList(PlaybackPathGuard.resolveCanonicalPath(rootDir));
 
             // Valid regular files inside allowed root
-            assertEquals(insideFile.getCanonicalPath(),
+            assertEquals(PlaybackPathGuard.resolveCanonicalPath(insideFile),
                     PlaybackPathGuard.resolveAllowedPlaybackFile(insideFile.getAbsolutePath(), roots),
                     "inside regular file allowed");
-            assertEquals(nestedFile.getCanonicalPath(),
+            assertEquals(PlaybackPathGuard.resolveCanonicalPath(nestedFile),
                     PlaybackPathGuard.resolveAllowedPlaybackFile(nestedFile.getAbsolutePath(), roots),
                     "nested regular file allowed");
 
@@ -250,9 +250,24 @@ public class PlaybackSecurityTest {
             if (symlinksSupported) {
                 assertNull(PlaybackPathGuard.resolveAllowedPlaybackFile(escapingLink.toString(), roots),
                         "symlink escaping allowed root must be rejected");
-                assertEquals(insideFile.getCanonicalPath(),
+                assertEquals(PlaybackPathGuard.resolveCanonicalPath(insideFile),
                         PlaybackPathGuard.resolveAllowedPlaybackFile(inRootLink.toString(), roots),
                         "symlink staying inside allowed root allowed");
+
+                // Simulate Windows JDK (JDK-8003887) where File.getCanonicalPath() does not resolve symlinks
+                File windowsLikeEscapingLink = new File(escapingLink.toString()) {
+                    @Override
+                    public String getCanonicalPath() {
+                        return getAbsolutePath();
+                    }
+
+                    @Override
+                    public File getCanonicalFile() {
+                        return this;
+                    }
+                };
+                assertFalse(PlaybackPathGuard.isInsideCanonicalRoots(windowsLikeEscapingLink, roots),
+                        "escaping symlink must be rejected even when File.getCanonicalPath() does not resolve symlinks");
             }
         } finally {
             deleteRecursive(base.toFile());

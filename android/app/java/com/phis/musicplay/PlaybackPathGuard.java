@@ -1,6 +1,7 @@
 package com.phis.musicplay;
 
 import java.io.File;
+import java.io.IOException;
 import java.util.List;
 
 /**
@@ -41,6 +42,37 @@ final class PlaybackPathGuard {
     }
 
     /**
+     * 解析规范真实路径：优先使用 java.nio.file.Path.toRealPath()（在 POSIX 与 Windows JVM 上均可解析符号链接，
+     * 规避 Windows JDK-8003887 中 File.getCanonicalPath() 不解析符号链接的问题）；
+     * 对尚不存在的路径或缺少 java.nio.file 的 Android API 24-25，回退到 File.getCanonicalPath()（POSIX realpath）。
+     */
+    static String resolveCanonicalPath(File f) throws IOException {
+        try {
+            if (f.exists()) {
+                return f.toPath().toRealPath().toString();
+            }
+        } catch (LinkageError ignored) {
+            // Android API 24-25 无 java.nio.file，回退到 POSIX realpath 实现的 getCanonicalPath()
+        } catch (Exception ignored) {
+            // 特殊路径或竞态消失时回退到 getCanonicalPath()
+        }
+        return f.getCanonicalPath();
+    }
+
+    private static boolean isCanonicalPathInsideRoots(String canon, List<String> canonicalRoots) {
+        if (canon == null || canon.isEmpty() || canonicalRoots == null || canonicalRoots.isEmpty()) {
+            return false;
+        }
+        for (String rp : canonicalRoots) {
+            if (rp == null || rp.isEmpty()) continue;
+            if (canon.equals(rp)) return true;
+            String prefix = rp.endsWith(File.separator) ? rp : (rp + File.separator);
+            if (canon.startsWith(prefix)) return true;
+        }
+        return false;
+    }
+
+    /**
      * 规范路径边界校验：解析符号链接与 .. 后，确认位于任一允许根目录内。
      */
     static boolean isInsideCanonicalRoots(File f, List<String> canonicalRoots) {
@@ -48,13 +80,7 @@ final class PlaybackPathGuard {
         try {
             String raw = f.getPath();
             if (raw == null || raw.isEmpty() || raw.indexOf('\0') >= 0) return false;
-            String canon = f.getCanonicalPath();
-            for (String rp : canonicalRoots) {
-                if (rp == null || rp.isEmpty()) continue;
-                if (canon.equals(rp)) return true;
-                String prefix = rp.endsWith(File.separator) ? rp : (rp + File.separator);
-                if (canon.startsWith(prefix)) return true;
-            }
+            return isCanonicalPathInsideRoots(resolveCanonicalPath(f), canonicalRoots);
         } catch (Exception ignored) {
         }
         return false;
@@ -69,8 +95,9 @@ final class PlaybackPathGuard {
         if (hasUriScheme(path)) return null;
         try {
             File f = new File(path);
-            if (!isInsideCanonicalRoots(f, canonicalRoots)) return null;
-            File canon = f.getCanonicalFile();
+            String canonPath = resolveCanonicalPath(f);
+            if (!isCanonicalPathInsideRoots(canonPath, canonicalRoots)) return null;
+            File canon = new File(canonPath);
             if (!canon.isFile()) return null;
             return canon.getPath();
         } catch (Exception ignored) {
