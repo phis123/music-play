@@ -9,6 +9,7 @@ import { dismissTask, openTaskErrorDialog } from './core/task.js'
 import { applyTheme, cycleTheme } from './core/theme.js'
 import { markNavTransition } from './core/nav.js'
 import { restoreImpState } from './library/import.js'
+import { bindScanProgress } from './library/scan.js'
 import { doSearch, search, updateHomeSearchBody } from './library/search.js'
 import { applyCurrentTrackGain, formatGainInfoText, stopLoudnessScan } from './player/audio.js'
 import { applyVolume, cyclePlayMode, paintPlayMode, play, playTrack, maybeAutoSavePosition, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
@@ -484,7 +485,7 @@ export function bindGlobal() {
 
 
 /* ---------------- 启动 ---------------- */
-;(async function init() {
+export function init() {
   applyTheme()
   applyLyricsStyle()
   try {
@@ -502,14 +503,6 @@ export function bindGlobal() {
     render()
   })
 
-  try {
-    const on = await window.api.floatIsOpen()
-    if (on) {
-      state.floatOn = true
-      $('#pbFloat')?.classList.add('active')
-      setTimeout(pushFloat, 400)
-    }
-  } catch { }
   window.api.onFloatOpened?.(() => {
     state.floatOn = true
     $('#pbFloat')?.classList.add('active')
@@ -528,18 +521,44 @@ export function bindGlobal() {
     if (state.lpMiniOpen) renderLpMiniPanel()
   })
 
-  try {
-    const info = await window.api.info()
-    state.root = info.root
-    const verEl = $('#pbVer')
-    if (verEl) verEl.textContent = `Electron ${info.electron} · Chromium ${String(info.chrome).split('.')[0]}`
-    const lib = await window.api.scan(info.root)
-    setTracks(lib.tracks)
-    state.root = lib.root
-    await restorePlayerSession()
-  } catch (e) {
-    console.warn('扫描失败', e)
-  }
+  bindScanProgress()
+  state.libraryLoading = true
   renderSidebar()
   render()
-})()
+
+  const floatReady = (async () => {
+    try {
+      const on = await window.api.floatIsOpen()
+      if (on) {
+        state.floatOn = true
+        $('#pbFloat')?.classList.add('active')
+        setTimeout(pushFloat, 400)
+      }
+    } catch { }
+  })()
+
+  const libraryReady = (async () => {
+    try {
+      const info = await window.api.info()
+      state.root = info.root
+      const verEl = $('#pbVer')
+      if (verEl) verEl.textContent = `Electron ${info.electron} · Chromium ${String(info.chrome).split('.')[0]}`
+      const lib = await window.api.scan(info.root)
+      setTracks((lib && lib.tracks) || [])
+      state.root = (lib && lib.root) || state.root
+      state.libraryLoading = false
+      if (state.task.kind === 'scan' && state.task.active) dismissTask()
+      render()
+      restorePlayerSession().catch((e) => console.warn('恢复播放会话失败', e))
+    } catch (e) {
+      state.libraryLoading = false
+      if (state.task.kind === 'scan' && state.task.active) dismissTask()
+      console.warn('扫描失败', e)
+      render()
+    }
+  })()
+
+  return Promise.allSettled([floatReady, libraryReady])
+}
+
+if (!globalThis.__MUSIC_PLAY_SKIP_AUTO_INIT__) init()

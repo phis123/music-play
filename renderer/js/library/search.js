@@ -47,14 +47,16 @@ function homeDashboardHtml() {
   const measured = state.tracks.filter((x) => !!(x && x.loudnessMeasured)).length
   const presetMap = { standard: '-14 LUFS', night: '-17 LUFS', boost: '-12 LUFS' }
   const normLabel = state.normEnabled
-    ? `响度均衡 ${presetMap[state.normPreset] || '-14 LUFS'} · 已测 ${measured}/${total}`
+    ? (state.libraryLoading && !total
+      ? `响度均衡 ${presetMap[state.normPreset] || '-14 LUFS'} · 扫描中…`
+      : `响度均衡 ${presetMap[state.normPreset] || '-14 LUFS'} · 已测 ${measured}/${total}`)
     : '响度均衡已关闭'
 
   const headerHtml = `
     <div class="home-header">
       <div>
         <h1 class="home-greeting">${greetingText()}</h1>
-        <div class="home-meta">本地曲库共 <span class="tnum">${total}</span> 首曲目</div>
+        <div class="home-meta">${state.libraryLoading && !total ? '正在扫描本地曲库…' : `本地曲库共 <span class="tnum">${total}</span> 首曲目`}</div>
       </div>
       <button class="lufs-pill${state.normEnabled ? ' is-on' : ''}" data-home-nav="#/settings" title="前往响度平衡设置">
         ${ico('wave', 'ic--xs')}
@@ -63,6 +65,14 @@ function homeDashboardHtml() {
     </div>`
 
   if (!total) {
+    if (state.libraryLoading) {
+      return headerHtml + `
+        <div class="empty-state is-loading">
+          <div class="empty-medallion">${ico('disc', 'ic--lg')}</div>
+          <div class="empty-title">正在加载本地曲库…</div>
+          <div class="empty-desc">正在后台扫描本地音乐目录，曲目加载完成后会自动显示</div>
+        </div>`
+    }
     return headerHtml + `
       <div class="empty-state">
         <div class="empty-medallion">${ico('disc', 'ic--lg')}</div>

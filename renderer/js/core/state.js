@@ -40,6 +40,7 @@ export const state = {
   floatLocked: false,
   lpMiniOpen: false,
   shownTracks: [],
+  libraryLoading: false,
 }
 
 // O(1) 路径索引：自动与 state.tracks 同步（按数组引用 + 长度校验，自愈防漂移）

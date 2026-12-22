@@ -21,8 +21,12 @@ export function bindScanProgress() {
   if (_scanProgressBound || !window.api || !window.api.onScanProgress) return
   _scanProgressBound = true
   window.api.onScanProgress((p) => {
+    if (!p) return
+    if (state.libraryLoading && (!state.task.active || state.task.kind !== 'scan')) {
+      startTask('scan', '正在扫描本地音乐目录…', `正在读取音频文件与 ID3 标签…`, p.total || 0, !p.total, '取消')
+    }
     const tk = state.task
-    if (!p || tk.kind !== 'scan' || !tk.active) return
+    if (tk.kind !== 'scan' || !tk.active) return
     if (p.total) { tk.total = p.total; tk.indet = false }
     stepTask(p.done || 0, `正在读取音频文件与 ID3 标签 (${p.done || 0}/${p.total || '?'})…`)
   })
@@ -42,6 +46,7 @@ export async function rescan(showFeedback) {
     const lib = await window.api.scan(state.root)
     setTracks(lib.tracks || [])
     state.root = lib.root || state.root
+    state.libraryLoading = false
     if (showFeedback) {
       const diff = state.tracks.length - prevCount
       const diffTxt = diff > 0 ? `新增 ${diff} 首` : diff < 0 ? `减少 ${Math.abs(diff)} 首` : '曲目数量无变化'

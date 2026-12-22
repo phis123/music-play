@@ -256,6 +256,60 @@ function syncFavIcon(el, on) {
 let _playToken = 0
 let _pendingMetaHandler = null
 
+async function loadTrackLyrics(t, myToken) {
+  try {
+    let lyr = await window.api.lyrics(t.path)
+    if (myToken !== _playToken) return
+    if (!lyr || !lyr.lines || !lyr.lines.length) {
+      const lpSrc = $('#lpSrc')
+      if (lpSrc) lpSrc.textContent = '正在搜索歌词…'
+      const auto = await window.api.autoLyric({
+        title: cleanTitle(t.title), artist: t.artist, filePath: t.path,
+      })
+      if (myToken !== _playToken) return
+      if (auto && auto.ok) {
+        lyr = { source: 'netease', lines: auto.lines }
+        t.hasLrc = true
+      }
+    }
+    if (myToken !== _playToken) return
+    state.lines = (lyr && lyr.lines) || []
+    const savedOff = getOffset(t.path)
+    state.offsetMs = savedOff == null ? 0 : savedOff
+    updateOffsetChip()
+    if (savedOff == null && state.lines.length) {
+      measureLeadSilence(t.path).then((lead) => {
+        if (myToken !== _playToken) return
+        if (lead == null) return
+        if (lead < 150) { setOffset(t.path, 0); return }
+        state.offsetMs = Math.round(lead)
+        setOffset(t.path, state.offsetMs)
+        updateOffsetChip()
+        syncLyrics(true)
+      }).catch(() => {})
+    }
+    state.lastUserScrollAt = 0
+    state.activeIdx = -2
+    $('#lpResume')?.classList.add('hidden')
+    const lpSrc = $('#lpSrc')
+    if (lpSrc) {
+      lpSrc.textContent =
+        lyr && lyr.source === 'lrc' ? '旁挂 LRC'
+        : lyr && lyr.source === 'embedded' ? '内嵌歌词'
+        : lyr && lyr.source === 'netease' ? '网易云（已存盘）'
+        : '无歌词'
+    }
+    renderLyrics()
+  } catch (e) {
+    if (myToken !== _playToken) return
+    console.warn('歌词加载失败', e)
+    state.lines = []
+    const lpSrc = $('#lpSrc')
+    if (lpSrc) lpSrc.textContent = '无歌词'
+    renderLyrics()
+  }
+}
+
 export async function playTrack(t, i, opts = {}) {
   if (!t) return
   const myToken = ++_playToken
@@ -268,7 +322,8 @@ export async function playTrack(t, i, opts = {}) {
   pushRecent(t)
 
   stopPreview()
-  if (opts.autoPlay !== false) incPlayCount(t.path)
+  const shouldAutoPlay = opts.autoPlay !== false
+  if (shouldAutoPlay) incPlayCount(t.path)
   let loudnessPromise = null
   if (state.normEnabled && !t.loudnessMeasured) {
     loudnessPromise = analyzeTrackLoudness(t).then(() => {
@@ -278,8 +333,10 @@ export async function playTrack(t, i, opts = {}) {
         if (state.lpMiniOpen) renderLpMiniPanel()
       }
     }).catch(() => {})
-    await Promise.race([loudnessPromise, new Promise((resolve) => setTimeout(resolve, 250))])
-    if (myToken !== _playToken) return
+    if (shouldAutoPlay) {
+      await Promise.race([loudnessPromise, new Promise((resolve) => setTimeout(resolve, 250))])
+      if (myToken !== _playToken) return
+    }
   }
   audio.src = toFileUrl(t.path) + (opts.bustCache ? `?t=${Date.now()}` : '')
   applyVolume(state.vol, state.muted)
@@ -302,7 +359,7 @@ export async function playTrack(t, i, opts = {}) {
     _pendingMetaHandler = onMeta
     audio.addEventListener('loadedmetadata', onMeta)
   }
-  if (opts.autoPlay !== false) {
+  if (shouldAutoPlay) {
     audio.play().catch((e) => console.warn('播放失败', e))
     setTimeout(() => {
       if (myToken !== _playToken) return
@@ -338,43 +395,18 @@ export async function playTrack(t, i, opts = {}) {
   if (state.sheetKind === 'queue') renderSheetDialog()
   renderActiveRowInView()
 
-  let lyr = await window.api.lyrics(t.path)
-  if (myToken !== _playToken) return
-  if (!lyr.lines || !lyr.lines.length) {
-    $('#lpSrc').textContent = '正在搜索歌词…'
-    const auto = await window.api.autoLyric({
-      title: cleanTitle(t.title), artist: t.artist, filePath: t.path,
-    })
-    if (myToken !== _playToken) return
-    if (auto && auto.ok) {
-      lyr = { source: 'netease', lines: auto.lines }
-      t.hasLrc = true
-    }
-  }
-  state.lines = lyr.lines || []
+  state.lines = []
   const savedOff = getOffset(t.path)
   state.offsetMs = savedOff == null ? 0 : savedOff
   updateOffsetChip()
-  if (savedOff == null && state.lines.length) {
-    measureLeadSilence(t.path).then((lead) => {
-      if (myToken !== _playToken) return
-      if (lead == null) return
-      if (lead < 150) { setOffset(t.path, 0); return }
-      state.offsetMs = Math.round(lead)
-      setOffset(t.path, state.offsetMs)
-      updateOffsetChip()
-      syncLyrics(true)
-    }).catch(() => {})
-  }
   state.lastUserScrollAt = 0
   state.activeIdx = -2
   $('#lpResume')?.classList.add('hidden')
-  $('#lpSrc').textContent =
-    lyr.source === 'lrc' ? '旁挂 LRC'
-    : lyr.source === 'embedded' ? '内嵌歌词'
-    : lyr.source === 'netease' ? '网易云（已存盘）'
-    : '无歌词'
+  const lpSrc = $('#lpSrc')
+  if (lpSrc) lpSrc.textContent = '正在加载歌词…'
   renderLyrics()
+
+  loadTrackLyrics(t, myToken)
 }
 
 
