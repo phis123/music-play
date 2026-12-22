@@ -133,8 +133,8 @@ final class BridgeNet {
         }
         URL u = new URL(urlStr.trim());
         String proto = u.getProtocol() == null ? "" : u.getProtocol().toLowerCase(Locale.ROOT);
-        if (!"http".equals(proto) && !"https".equals(proto)) {
-            throw new IOException("不支持的协议: " + proto);
+        if (!"https".equals(proto)) {
+            throw new IOException("仅允许 HTTPS 协议: " + proto);
         }
         String host = u.getHost();
         if (!isAllowedHost(host)) {

@@ -171,6 +171,33 @@
     return parseLoose(await res.text());
   }
 
+  const ALLOWED_NETEASE_SUFFIXES = ['163.com', '126.net', '127.net', '163yun.com', 'netease.com'];
+
+  function isAllowedNeteaseHost(hostname) {
+    const host = String(hostname || '').toLowerCase().replace(/\.$/, '');
+    if (!host) return false;
+    for (let i = 0; i < ALLOWED_NETEASE_SUFFIXES.length; i++) {
+      const suf = ALLOWED_NETEASE_SUFFIXES[i];
+      if (host === suf || host.endsWith('.' + suf)) return true;
+    }
+    return false;
+  }
+
+  /** 将允许的网易云域名上的 http:// 链接升级为 https:// */
+  function upgradeNeteaseHttps(urlStr) {
+    if (typeof urlStr !== 'string' || !urlStr) return '';
+    try {
+      const u = new URL(urlStr);
+      if (u.protocol === 'http:' && !u.username && !u.password && isAllowedNeteaseHost(u.hostname)) {
+        u.protocol = 'https:';
+        return u.toString();
+      }
+      return urlStr;
+    } catch (e) {
+      return urlStr;
+    }
+  }
+
   // ---------------- 业务接口 ----------------
   async function searchSongs(kw, limit) {
     const d = await post('/cloudsearch/pc', { s: kw, type: 1, limit: limit || 20, offset: 0, total: true });
@@ -184,7 +211,7 @@
         artist: ar ? ar.name : '',
         album: al.name || '',
         duration: Math.round((s.dt || s.duration || 0) / 1000),
-        cover: (al.picUrl || '').replace(/^http:/, 'https:'),
+        cover: upgradeNeteaseHttps(al.picUrl || ''),
         fee: s.fee,
         // 别名/译名：本地检索靠它认「rolling girl」这种译文
         alias: [].concat(s.alia || [], s.tns || [], s.alias || []).filter(function (v, i, a) { return v && a.indexOf(v) === i; }),
@@ -212,7 +239,7 @@
         dj: dj.nickname || '',
         plays: bi.listenerCount || bi.adjustedPlayCount || 0,
         duration: Math.round((bi.duration || ms.duration || 0) / 1000),
-        cover: (ui.image && ui.image.imageUrl) || bi.coverUrl || (radio && radio.picUrl) || '',
+        cover: upgradeNeteaseHttps((ui.image && ui.image.imageUrl) || bi.coverUrl || (radio && radio.picUrl) || ''),
       };
     }).filter(function (v) { return v.mainTrackId; });
   }
@@ -237,7 +264,7 @@
       artist: ar,
       album: al.name || '',
       duration: Math.round((x.dt || x.duration || 0) / 1000),
-      cover: al.picUrl || '',
+      cover: upgradeNeteaseHttps(al.picUrl || ''),
       alias: [].concat(x.alia || [], x.tns || [], x.alias || []).filter(function (v, i, a) { return v && a.indexOf(v) === i; }),
     };
   }
@@ -320,7 +347,7 @@
         ids: '[' + id + ']', level: level || 'exhigh', encodeType: 'aac'
       });
       const x = (d.data || [])[0] || {};
-      return { url: x.url || '', br: x.br || 0, size: x.size || 0 };
+      return { url: upgradeNeteaseHttps(x.url || ''), br: x.br || 0, size: x.size || 0 };
     } catch (e) { return { url: '', br: 0, size: 0 }; }
   }
 
@@ -328,7 +355,7 @@
     const d = await post('/song/enhance/player/url', { ids: '[' + id + ']', br: 320000 });
     const arr = d.data || [];
     const x = arr[0] || {};
-    return { url: x.url || '', br: x.br || 0, size: x.size || 0 };
+    return { url: upgradeNeteaseHttps(x.url || ''), br: x.br || 0, size: x.size || 0 };
   }
 
   root.neta = {
@@ -343,5 +370,6 @@
     lyric: lyric,
     songUrl: songUrl,
     songUrlV1: songUrlV1,
+    upgradeNeteaseHttps: upgradeNeteaseHttps,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

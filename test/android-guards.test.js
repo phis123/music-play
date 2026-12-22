@@ -42,6 +42,44 @@ test('Android 安全防线：index.html 具备 CSP、DiagReceiver 具备 DUMP �
   assert.match(npJs, /\$\{esc\(v\.song\.artist \|\| ''\)\}/)
 })
 
+test('HTTPS 传输安全防线：禁止明文 HTTP（Manifest / CSP / BridgeNet / neta.js）', () => {
+  const manifest = fs.readFileSync(path.join(ROOT, 'android/app/AndroidManifest.xml'), 'utf8')
+  assert.match(manifest, /android:usesCleartextTraffic="false"/)
+  assert.doesNotMatch(manifest, /android:usesCleartextTraffic="true"/)
+
+  for (const rel of ['renderer/index.html', 'renderer/float.html', 'android/app/assets/index.html']) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8')
+    const cspMatch = html.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i)
+    assert.ok(cspMatch, `${rel} 应包含 Content-Security-Policy meta 标签`)
+    assert.doesNotMatch(cspMatch[1], /\bhttp:/i, `${rel} CSP 不得允许明文 http:`)
+  }
+
+  const bridgeNet = fs.readFileSync(path.join(JAVA_DIR, 'BridgeNet.java'), 'utf8')
+  const validateBlock = bridgeNet.match(/static\s+URL\s+validateUrl\s*\([\s\S]*?^\s{4}\}/m)
+  assert.ok(validateBlock, 'BridgeNet.java 应定义 validateUrl')
+  assert.match(validateBlock[0], /!"https"\.equals\(proto\)/)
+  assert.doesNotMatch(validateBlock[0], /"http"\.equals\(proto\)/)
+
+  const vm = require('node:vm')
+  const netaSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/neta.js'), 'utf8')
+  const sandbox = { URL, TextEncoder, BigInt, crypto: globalThis.crypto, globalThis: null }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(netaSrc, sandbox)
+  assert.equal(typeof sandbox.neta.upgradeNeteaseHttps, 'function')
+  assert.equal(
+    sandbox.neta.upgradeNeteaseHttps('http://p1.music.126.net/cover.jpg'),
+    'https://p1.music.126.net/cover.jpg'
+  )
+  assert.equal(
+    sandbox.neta.upgradeNeteaseHttps('http://m8.music.126.net/audio.mp3'),
+    'https://m8.music.126.net/audio.mp3'
+  )
+  assert.equal(
+    sandbox.neta.upgradeNeteaseHttps('http://evil.example.com/a.jpg'),
+    'http://evil.example.com/a.jpg'
+  )
+})
+
 test('Android WebView 108 兼容性：mobile.css 不使用 Chromium 111+ 才支持的 color-mix()', () => {
   const css = fs.readFileSync(path.join(ASSETS_DIR, 'css/mobile.css'), 'utf8')
   assert.doesNotMatch(css, /color-mix\s*\(/i)
