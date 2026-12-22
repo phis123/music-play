@@ -181,7 +181,7 @@ public class PlaybackService extends Service {
     // ---------------- 播放内核 ----------------
 
     private void initEngine() {
-        engine = new PlayerEngine();
+        engine = new PlayerEngine(getApplicationContext());
         engine.setCallback(new PlayerEngine.Callback() {
             @Override public void onPrepared(int durationSec) {
                 durSec = durationSec;
@@ -432,15 +432,20 @@ public class PlaybackService extends Service {
 
     private Bitmap coverOf(String path) {
         if (path == null || path.isEmpty()) return null;
-        Bitmap cached = coverCache.get("path:" + path);
+        String safePath = BridgeStorage.resolveAllowedPlaybackFile(this, path);
+        if (safePath == null) {
+            Diag.write(TAG, "coverOf 拒绝越界路径: " + path);
+            return null;
+        }
+        Bitmap cached = coverCache.get("path:" + safePath);
         if (cached != null && !cached.isRecycled()) return cached;
         MediaMetadataRetriever r = new MediaMetadataRetriever();
         try {
-            r.setDataSource(path);
+            r.setDataSource(safePath);
             byte[] pic = r.getEmbeddedPicture();
             if (pic == null || pic.length == 0) return null;
             Bitmap b = decodeSampledBitmap(pic, COVER_MAX_DIM);
-            if (b != null) coverCache.put("path:" + path, b);
+            if (b != null) coverCache.put("path:" + safePath, b);
             return b;
         } catch (Throwable t) {
             return null;
@@ -665,11 +670,42 @@ public class PlaybackService extends Service {
     public void playUrl(String url, String title, String artist, String path, String cover) {
         final int gen = playGen.incrementAndGet();
         Diag.write(TAG, "playUrl gen=" + gen + " thread=" + Thread.currentThread().getName() + " url=" + url);
+        if (url == null || url.trim().isEmpty()) {
+            notifyPlayerError(-1, 0);
+            return;
+        }
+        String trimmedUrl = url.trim();
+        String validatedUrl;
+        if (PlaybackPathGuard.hasUriScheme(trimmedUrl)) {
+            if (!BridgeNet.isAllowedHttpUrlSyntax(trimmedUrl)) {
+                Diag.write(TAG, "playUrl 拒绝非法 URL: " + trimmedUrl);
+                notifyPlayerError(-1, 0);
+                return;
+            }
+            validatedUrl = trimmedUrl;
+        } else {
+            validatedUrl = BridgeStorage.resolveAllowedPlaybackFile(this, trimmedUrl);
+            if (validatedUrl == null) {
+                Diag.write(TAG, "playUrl 拒绝非法本地路径: " + trimmedUrl);
+                notifyPlayerError(-1, 0);
+                return;
+            }
+        }
+        String validatedPath = "";
+        if (path != null && !path.isEmpty()) {
+            String safePath = BridgeStorage.resolveAllowedPlaybackFile(this, path);
+            if (safePath == null) {
+                Diag.write(TAG, "playUrl 拒绝非法封面/曲目路径: " + path);
+                notifyPlayerError(-1, 0);
+                return;
+            }
+            validatedPath = safePath;
+        }
         curTitle = title == null ? "" : title;
         curArtist = artist == null ? "" : artist;
-        curPath = path == null ? "" : path;
+        curPath = validatedPath;
         coverUrl = cover == null ? "" : cover;
-        lastUrl = url == null ? "" : url;
+        lastUrl = validatedUrl;
         lastPosMs = 0;
         coverBmp = null;
         durSec = 0;
@@ -678,7 +714,7 @@ public class PlaybackService extends Service {
         requestFocus();
         if (!hasEngine()) initEngine();
         applyGainInternal();
-        boolean queued = engine.playUrl(url, 0);
+        boolean queued = engine.playUrl(validatedUrl, 0);
         if (!queued) {
             preparing = false;
             notifyPlayerError(-1, 0);

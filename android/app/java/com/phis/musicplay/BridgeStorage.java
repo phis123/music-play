@@ -1,6 +1,7 @@
 package com.phis.musicplay;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
@@ -244,15 +245,13 @@ final class BridgeStorage {
         } catch (Exception ignored) { }
     }
 
-    private List<String> allowedRootPaths() {
-        List<String> cached = cachedRootPaths;
-        if (cached != null) return cached;
+    static List<String> allowedRootPathsForContext(Context ctx) {
         Set<String> set = new LinkedHashSet<String>();
         File pubMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
-        File extFiles = act.getExternalFilesDir(null);
+        File extFiles = ctx != null ? ctx.getExternalFilesDir(null) : null;
         File[] roots = new File[]{
                 AudioStore.rootDir(),
-                new File(pubMusic, "music-play"),
+                pubMusic != null ? new File(pubMusic, "music-play") : null,
                 pubMusic,
                 extFiles != null ? new File(extFiles, "music") : null,
                 extFiles != null ? new File(extFiles, "lyrics") : null,
@@ -260,10 +259,16 @@ final class BridgeStorage {
         for (File r : roots) {
             if (r == null) continue;
             try {
-                set.add(r.getCanonicalPath());
+                set.add(PlaybackPathGuard.resolveCanonicalPath(r));
             } catch (Exception ignored) { }
         }
-        List<String> list = new ArrayList<String>(set);
+        return new ArrayList<String>(set);
+    }
+
+    private List<String> allowedRootPaths() {
+        List<String> cached = cachedRootPaths;
+        if (cached != null) return cached;
+        List<String> list = allowedRootPathsForContext(act);
         cachedRootPaths = list;
         return list;
     }
@@ -273,16 +278,17 @@ final class BridgeStorage {
      * 符号链接逃逸到白名单外时拒绝。
      */
     boolean isInsideAllowedRoot(File f) {
-        try {
-            if (f == null) return false;
-            String canon = f.getCanonicalPath();
-            for (String rp : allowedRootPaths()) {
-                if (canon.equals(rp)) return true;
-                String prefix = rp.endsWith(File.separator) ? rp : (rp + File.separator);
-                if (canon.startsWith(prefix)) return true;
-            }
-        } catch (Exception ignored) { }
-        return false;
+        return PlaybackPathGuard.isInsideCanonicalRoots(f, allowedRootPaths());
+    }
+
+    /** 校验本地播放文件路径：必须是允许根目录内的常规文件，返回规范路径或 null */
+    String resolveAllowedPlaybackFile(String path) {
+        return PlaybackPathGuard.resolveAllowedPlaybackFile(path, allowedRootPaths());
+    }
+
+    /** 供 PlaybackService / PlayerEngine 复用的本地播放/封面路径校验 */
+    static String resolveAllowedPlaybackFile(Context ctx, String path) {
+        return PlaybackPathGuard.resolveAllowedPlaybackFile(path, allowedRootPathsForContext(ctx));
     }
 
     private static boolean isAllowedTextPath(String path) {
