@@ -55,12 +55,12 @@ public class AudioStore {
     private static int tagCacheHit = 0;
     private static int tagCacheMiss = 0;
 
-    private static File publicMusicDir() {
+    static File publicMusicDir() {
         return android.os.Environment.getExternalStoragePublicDirectory(
                 android.os.Environment.DIRECTORY_MUSIC);
     }
 
-    private static boolean isSameOrChild(File candidateCanon, File rootCanon) {
+    static boolean isSameOrChild(File candidateCanon, File rootCanon) {
         if (candidateCanon == null || rootCanon == null) return false;
         if (candidateCanon.equals(rootCanon)) return true;
         String rp = rootCanon.getAbsolutePath();
@@ -181,7 +181,7 @@ public class AudioStore {
         }
     }
 
-    private static boolean isAudio(String name) {
+    static boolean isAudio(String name) {
         if (name == null) return false;
         String low = name.toLowerCase(Locale.ROOT);
         for (String e : EXT) if (low.endsWith(e)) return true;
@@ -314,7 +314,7 @@ public class AudioStore {
     }
 
     /** 去掉被祖先目录覆盖的嵌套扫描根，避免 MediaStore 与磁盘重复扫描 */
-    private static List<File> deduplicateRoots(File... candidates) {
+    static List<File> deduplicateRoots(File... candidates) {
         List<File> valid = new ArrayList<File>();
         for (File f : candidates) {
             if (f == null) continue;
@@ -643,7 +643,7 @@ public class AudioStore {
             o.put("title", title.isEmpty() ? baseName(path) : title);
             o.put("artist", artist);
             o.put("album", album.isEmpty() ? (f.getParentFile() != null ? f.getParentFile().getName() : "") : album);
-            o.put("duration", durMs > 0 ? durMs / 1000.0 : durationOf(path));
+            o.put("duration", durMs > 0 ? durMs / 1000.0 : (tags != null ? 0 : durationOf(path)));
             o.put("path", path);
             o.put("size", f.length());
             o.put("hasLrc", disk.hasLrc(path));

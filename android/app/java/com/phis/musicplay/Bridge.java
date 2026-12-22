@@ -23,7 +23,7 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * JS <-> 原生 薄门面：完整保持原有 64 个 @JavascriptInterface 契约不变，并新增 writeText / httpPostAsync，
+ * JS <-> 原生 薄门面：完整保持原有 64 个 @JavascriptInterface 契约不变，并新增 writeText / httpPostAsync / listAudioAsync / storageInfoAsync，
  * 具体实现按职责下沉至 BridgeStorage / BridgeNet / Mp3LoudnessEstimator。
  */
 public class Bridge {
@@ -119,6 +119,7 @@ public class Bridge {
 
     // ---------------- 曲库与存储（委托 BridgeStorage） ----------------
     @JavascriptInterface public String listAudio() { return storage.listAudio(); }
+    @JavascriptInterface public void listAudioAsync(String reqId) { storage.listAudioAsync(reqId); }
     @JavascriptInterface public String readText(String path) { return storage.readText(path); }
     @JavascriptInterface public boolean writeText(String path, String text) { return storage.writeText(path, text); }
     @JavascriptInterface public boolean lrcExists(String audioPath) { return storage.lrcExists(audioPath); }
@@ -132,6 +133,7 @@ public class Bridge {
     @JavascriptInterface public String loadLyric(String audioPath) { return storage.loadLyric(audioPath); }
     @JavascriptInterface public boolean deletePrivateLyric(String audioPath) { return storage.deletePrivateLyric(audioPath); }
     @JavascriptInterface public String storageInfo() { return storage.storageInfo(); }
+    @JavascriptInterface public void storageInfoAsync(String reqId) { storage.storageInfoAsync(reqId); }
     @JavascriptInterface public boolean hasAllFiles() { return storage.hasAllFiles(); }
     @JavascriptInterface public boolean openAllFilesSettings() { return storage.openAllFilesSettings(); }
     @JavascriptInterface public String removeFile(String path) { return storage.removeFile(path); }

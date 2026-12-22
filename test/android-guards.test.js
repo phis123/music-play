@@ -89,3 +89,192 @@ test('异步封面解码防回归：Bridge 同时保留 cover 与 coverAsync，d
   assert.match(scanJs, /resetCoverRequests\s*\(\s*\)/)
 })
 
+test('异步曲库桥与递归计数防回归：Bridge/BridgeStorage/AudioStore 契约就位', () => {
+  const bridge = fs.readFileSync(path.join(JAVA_DIR, 'Bridge.java'), 'utf8')
+  const storage = fs.readFileSync(path.join(JAVA_DIR, 'BridgeStorage.java'), 'utf8')
+  const audioStore = fs.readFileSync(path.join(JAVA_DIR, 'AudioStore.java'), 'utf8')
+
+  assert.match(bridge, /@JavascriptInterface\s+public\s+String\s+listAudio\s*\(\s*\)/)
+  assert.match(bridge, /@JavascriptInterface\s+public\s+void\s+listAudioAsync\s*\(\s*String\s+reqId\s*\)/)
+  assert.match(bridge, /@JavascriptInterface\s+public\s+String\s+storageInfo\s*\(\s*\)/)
+  assert.match(bridge, /@JavascriptInterface\s+public\s+void\s+storageInfoAsync\s*\(\s*String\s+reqId\s*\)/)
+  assert.match(bridge, /void\s+destroy\s*\(\s*\)\s*\{[\s\S]*?storage\.shutdown\s*\(\s*\)/)
+
+  assert.match(storage, /void\s+listAudioAsync\s*\(\s*final\s+String\s+reqId\s*\)/)
+  assert.match(storage, /void\s+storageInfoAsync\s*\(\s*final\s+String\s+reqId\s*\)/)
+  assert.match(storage, /void\s+shutdown\s*\(\s*\)/)
+  assert.match(storage, /setDaemon\s*\(\s*true\s*\)/)
+  assert.match(storage, /AudioStore\.deduplicateRoots\s*\(/)
+  assert.match(storage, /AudioStore\.isAudio\s*\(/)
+  assert.match(storage, /depth\s*>\s*3/)
+
+  // storageInfo() 不得再调用 pickWritableDir（避免 .wtest 写盘探针）
+  const siBody = storage.slice(storage.indexOf('String storageInfo()'), storage.indexOf('boolean hasAllFiles()'))
+  assert.doesNotMatch(siBody, /pickWritableDir/)
+
+  // AudioStore.buildFromFile：tagsOf 已命中并缓存 0 时长时跳过二次 durationOf()
+  assert.match(audioStore, /durMs\s*>\s*0\s*\?\s*durMs\s*\/\s*1000\.0\s*:\s*\(tags\s*!=\s*null\s*\?\s*0\s*:\s*durationOf\(path\)\)/)
+})
+
+test('WebView 行为回归：异步加载、过期响应丢弃、嵌套目录恢复跳过与单曲下载/手动重扫去重', async () => {
+  const vm = require('node:vm')
+
+  function createHarness(mockAndroid) {
+    const store = new Map()
+    const logs = []
+    let renderCalls = 0
+    const sandbox = {
+      console,
+      setTimeout,
+      clearTimeout,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Map,
+      Set,
+      Array,
+      Object,
+      String,
+      Number,
+      Boolean,
+      Error,
+      RegExp,
+      window: null,
+      document: {
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      localStorage: {
+        get length() { return store.size },
+        key(i) { return [...store.keys()][i] || null },
+        getItem(k) { return store.has(k) ? store.get(k) : null },
+        setItem(k, v) { store.set(k, String(v)) },
+        removeItem(k) { store.delete(k) },
+      },
+      A: mockAndroid,
+      S: {
+        tracks: [],
+        favs: new Set(),
+        covers: new Map(),
+        _libDirty: false,
+        page: { name: 'home' },
+        voices: { busy: {}, activeKey: '' },
+        task: { errors: [] },
+        queuePaths: [],
+        cur: -1,
+        lyrics: [],
+      },
+      imp: { busy: false, doneCount: 0, totalCount: 0, items: [] },
+      _coverMiss: new Set(),
+      grabBridge() { return !!sandbox.A },
+      restorePlayerSession() {},
+      render() { renderCalls++ },
+      diagLog(tag, msg) { logs.push([tag, msg]) },
+      toast() {},
+      startTask(_k, _t, _s) { sandbox.S.task = { errors: [] } },
+      stepTask() {},
+      recordTaskError(a, b) { sandbox.S.task.errors.push([a, b]) },
+      finishTask() {},
+      bgSchedule(fn, ms) { setTimeout(fn, ms) },
+    }
+    sandbox.window = sandbox
+    vm.createContext(sandbox)
+
+    const scanSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/library/scan.js'), 'utf8')
+    const cbSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/native-callbacks.js'), 'utf8')
+    const enrichSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/library/enrich.js'), 'utf8')
+    vm.runInContext(scanSrc, sandbox, { filename: 'scan.js' })
+    vm.runInContext(cbSrc, sandbox, { filename: 'native-callbacks.js' })
+    vm.runInContext(enrichSrc, sandbox, { filename: 'enrich.js' })
+    return { sandbox, getRenderCalls: () => renderCalls, logs }
+  }
+
+  // 1) 嵌套目录计数一致时 maybeRefreshLibraryOnResume 跳过全量扫描，计数变化时触发异步刷新
+  const nestedTracks = [
+    { id: 1, title: 'Root Song', artist: 'A1', path: '/sdcard/Music/root.mp3', duration: 200 },
+    { id: 2, title: 'Sub1 Song', artist: 'A2', path: '/sdcard/Music/music-play/sub1/s1.flac', duration: 210 },
+    { id: 3, title: 'Sub2 Song', artist: 'A3', path: '/sdcard/Music/music-play/sub1/sub2/s2.wma', duration: 220 },
+    { id: 4, title: 'Priv Song', artist: 'A4', path: '/sdcard/Android/data/com.phis.musicplay/files/music/sub/p1.ape', duration: 230 },
+  ]
+  const counts = { listSync: 0, listAsync: 0, infoSync: 0, infoAsync: 0 }
+  let currentPublicAudio = 3
+  let currentPrivateAudio = 1
+  const pendingListCallbacks = []
+
+  const mockA = {
+    listAudio() { counts.listSync++; return JSON.stringify(nestedTracks) },
+    listAudioAsync(reqId) {
+      counts.listAsync++
+      pendingListCallbacks.push(reqId)
+    },
+    storageInfo() {
+      counts.infoSync++
+      return JSON.stringify({ publicAudio: currentPublicAudio, privateAudio: currentPrivateAudio, publicListable: true, allFiles: true })
+    },
+    storageInfoAsync(reqId) {
+      counts.infoAsync++
+      setTimeout(() => {
+        h.sandbox.__onStorageInfoResp(reqId, true, JSON.stringify({
+          publicAudio: currentPublicAudio,
+          privateAudio: currentPrivateAudio,
+          publicListable: true,
+          allFiles: true,
+        }))
+      }, 5)
+    },
+    mediaStoreOk() { return true },
+    rootDir() { return '/sdcard/Music/music-play' },
+    rescan() { return 4 },
+  }
+  const h = createHarness(mockA)
+
+  // 发起两次重叠的 loadLibraryAsync，先完成较新的，再回推过期的 reqId -> 必须丢弃过期响应
+  const pOld = h.sandbox.loadLibraryAsync()
+  const pNew = h.sandbox.loadLibraryAsync()
+  assert.equal(counts.listSync, 0, '异步路径不应调用同步 listAudio()')
+  assert.equal(counts.listAsync, 2)
+  const [reqOld, reqNew] = pendingListCallbacks.splice(0, 2)
+  h.sandbox.__onListAudioResp(reqNew, true, JSON.stringify(nestedTracks))
+  await pNew
+  assert.equal(h.sandbox.S.tracks.length, 4)
+  h.sandbox.__onListAudioResp(reqOld, true, JSON.stringify([nestedTracks[0]]))
+  await pOld
+  assert.equal(h.sandbox.S.tracks.length, 4, '过期异步响应不得覆盖已完成的较新曲库')
+
+  // 切回前台且嵌套曲库计数未变（3 + 1 === 4）：跳过全量扫描
+  const beforeResumeScans = counts.listAsync
+  h.sandbox.maybeRefreshLibraryOnResume()
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(counts.infoAsync, 1)
+  assert.equal(counts.infoSync, 0)
+  assert.equal(counts.listAsync, beforeResumeScans, '嵌套目录文件数未变化时应跳过全量扫描')
+
+  // 2) 单曲非批量下载完成：仅触发 1 次异步扫描（不再 fall-through 调用同步 loadLibrary）
+  counts.listSync = 0
+  counts.listAsync = 0
+  h.sandbox.onDownloadDone(true, '/sdcard/Music/music-play/new.mp3')
+  assert.equal(counts.listSync, 0, '单曲下载回调不应再调用同步 listAudio()')
+  assert.equal(counts.listAsync, 1, '单曲下载回调应只触发 1 次异步刷新')
+  const dlReq = pendingListCallbacks.shift()
+  h.sandbox.__onListAudioResp(dlReq, true, JSON.stringify(nestedTracks))
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(counts.listAsync, 1)
+
+  // 3) 手动重扫 manualRescan：仅触发 1 次异步扫描 + 1 次异步 storageInfo
+  counts.listSync = 0
+  counts.listAsync = 0
+  counts.infoSync = 0
+  counts.infoAsync = 0
+  const rescanPromise = h.sandbox.manualRescan()
+  await new Promise((r) => setTimeout(r, 500))
+  assert.equal(counts.listSync, 0, 'manualRescan 不应调用同步 listAudio()')
+  assert.equal(counts.listAsync, 1, 'manualRescan 应只触发 1 次异步扫描')
+  const rescanReq = pendingListCallbacks.shift()
+  h.sandbox.__onListAudioResp(rescanReq, true, JSON.stringify(nestedTracks))
+  await rescanPromise
+  assert.equal(counts.listAsync, 1)
+  assert.equal(counts.infoSync, 0, 'manualRescan 不应调用同步 storageInfo()')
+  assert.equal(counts.infoAsync, 1)
+})

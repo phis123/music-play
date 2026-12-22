@@ -273,7 +273,6 @@ window.onDownloadDone = function (ok, pathOrMsg) {
     bgSchedule(nextImportDownload, 140);
     return;
   }
-  loadLibrary();
   render();
 };
 

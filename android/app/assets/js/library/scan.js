@@ -7,6 +7,95 @@ window.MP = window.MP || {};
 
 const _trackByPathMap = new Map();
 let _lastResumeAudioTotal = -1;
+let _scanReqSeq = 0;
+let _libGeneration = 0;
+let _appliedLibGeneration = 0;
+const _listAudioPending = new Map();
+const _storageInfoPending = new Map();
+
+window.__onListAudioResp = function (reqId, ok, rawOrErr) {
+  const key = String(reqId);
+  const rec = _listAudioPending.get(key);
+  if (!rec) return;
+  _listAudioPending.delete(key);
+  clearTimeout(rec.timer);
+  if (ok) rec.resolve(rawOrErr);
+  else rec.reject(new Error(String(rawOrErr || '读取本地音频列表失败')));
+};
+
+window.__onStorageInfoResp = function (reqId, ok, rawOrErr) {
+  const key = String(reqId);
+  const rec = _storageInfoPending.get(key);
+  if (!rec) return;
+  _storageInfoPending.delete(key);
+  clearTimeout(rec.timer);
+  if (ok) rec.resolve(rawOrErr);
+  else rec.reject(new Error(String(rawOrErr || '读取存储信息失败')));
+};
+
+function requestListAudioAsync() {
+  if (!A) return Promise.resolve('[]');
+  if (typeof A.listAudioAsync === 'function') {
+    return new Promise((resolve, reject) => {
+      const reqId = 'la' + (++_scanReqSeq) + '_' + Date.now();
+      const timer = setTimeout(() => {
+        if (_listAudioPending.delete(reqId)) reject(new Error('读取本地音频列表超时'));
+      }, 30000);
+      _listAudioPending.set(reqId, { resolve, reject, timer });
+      try {
+        A.listAudioAsync(reqId);
+      } catch (e) {
+        if (_listAudioPending.delete(reqId)) {
+          clearTimeout(timer);
+          if (typeof A.listAudio === 'function') {
+            try { resolve(A.listAudio()); return; } catch (e2) { reject(e2); return; }
+          }
+          reject(e);
+        }
+      }
+    });
+  }
+  if (typeof A.listAudio === 'function') {
+    try {
+      return Promise.resolve(A.listAudio());
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+  return Promise.resolve('[]');
+}
+
+function getStorageInfoAsync() {
+  if (!A) return Promise.resolve({});
+  if (typeof A.storageInfoAsync === 'function') {
+    return new Promise((resolve, reject) => {
+      const reqId = 'si' + (++_scanReqSeq) + '_' + Date.now();
+      const timer = setTimeout(() => {
+        if (_storageInfoPending.delete(reqId)) reject(new Error('读取存储信息超时'));
+      }, 15000);
+      _storageInfoPending.set(reqId, { resolve, reject, timer });
+      try {
+        A.storageInfoAsync(reqId);
+      } catch (e) {
+        if (_storageInfoPending.delete(reqId)) {
+          clearTimeout(timer);
+          if (typeof A.storageInfo === 'function') {
+            try { resolve(A.storageInfo()); return; } catch (e2) { reject(e2); return; }
+          }
+          reject(e);
+        }
+      }
+    }).then((raw) => JSON.parse(raw || '{}'));
+  }
+  if (typeof A.storageInfo === 'function') {
+    try {
+      return Promise.resolve(JSON.parse(A.storageInfo() || '{}'));
+    } catch (e) {
+      return Promise.reject(e);
+    }
+  }
+  return Promise.resolve({});
+}
 
 /* ---------------- 数据 ---------------- */
 /** 构建 basename -> metaKey 单次索引，彻底消除 O(N×M) localStorage 全扫 */
@@ -23,81 +112,81 @@ function buildMetaBaseIndex() {
   return map;
 }
 
-function loadLibrary() {
-  if (!A) return;
-  try {
-    const raw = A.listAudio();
-    const arr = JSON.parse(raw || '[]');
-    S.tracks = arr.filter((t) => t && t.path);
-    _trackByPathMap.clear();
-    const baseIndex = buildMetaBaseIndex();
-    // 立刻套用本地缓存的原歌曲元数据（作者/专辑/封面/歌词）并建立 O(1) 索引与预计算检索串
-    for (let i = 0; i < S.tracks.length; i++) {
-      const t = S.tracks[i];
-      t._idx = i;
-      _trackByPathMap.set(t.path, t);
-      const nativeHasArtist = !!(t.artist && String(t.artist).trim());
-      const nativeHasMeta = !!t.hasMeta;
-      try {
-        let m = null;
-        const exactKey = 'meta:' + t.path;
-        const cached = localStorage.getItem(exactKey);
-        if (cached) { try { m = JSON.parse(cached); } catch (e) { } }
-        if (!m) {
-          const base = String(t.path).split('/').pop();
-          const hitKey = base ? baseIndex.get(base) : '';
-          if (hitKey) {
-            try {
-              m = JSON.parse(localStorage.getItem(hitKey) || 'null');
-              if (m && hitKey !== exactKey) localStorage.setItem(exactKey, JSON.stringify(m));
-            } catch (e) { }
-          }
-        }
-        if (m) {
-          const isAuthLocal = m.source === 'import' || m.source === 'id3';
-          // 优先级护栏：真实内嵌 ID3 或磁盘侧车 .meta.json 优先于历史/自动补齐猜测，防止误配元数据覆盖正确标签
-          const allowOverwriteCore = isAuthLocal || (!nativeHasMeta && !nativeHasArtist);
-          if (allowOverwriteCore) {
-            if (m.title) t.title = m.title;
-            if (m.artist) t.artist = m.artist;
-            if (m.album) t.album = m.album;
-            if (m.cover) t.cover = m.cover;
-          } else {
-            if (!t.title && m.title) t.title = m.title;
-            if (!t.artist && m.artist) t.artist = m.artist;
-            if (!t.album && m.album) t.album = m.album;
-            if (!t.cover && m.cover && isAuthLocal) t.cover = m.cover;
-          }
-          if (m.hasLrc) t.hasLrc = true;
-          if (!(t.metaDuration > 0) && +(m.duration || 0) > 0 && (isAuthLocal || !nativeHasMeta)) {
-            t.metaDuration = Math.round(+(m.duration));
-          }
-          if (!t.songId && m.songId) t.songId = m.songId;
-          if (!t.alias || !t.alias.length) {
-            if (m.alias && allowOverwriteCore) t.alias = String(m.alias).split('|').filter(Boolean);
-          } else if (typeof t.alias === 'string') {
-            t.alias = t.alias.split('|').filter(Boolean);
-          }
-          t._metaSource = nativeHasMeta ? (t.metaSource || 'import') : (m.source || (nativeHasArtist ? 'id3' : 'legacy'));
-          if (m.v >= 2) t._enriched = true;
-        } else {
-          if (typeof t.alias === 'string') t.alias = t.alias.split('|').filter(Boolean);
-          t._metaSource = nativeHasMeta ? (t.metaSource || 'import') : (nativeHasArtist ? 'id3' : '');
-        }
-      } catch (e) { }
-      t._metaLoaded = true;
-      t._searchHay = '';
-      if (typeof trackHay === 'function') trackHay(t);
-    }
-    S._libDirty = false;
+function applyLibraryPayload(raw) {
+  const arr = JSON.parse(raw || '[]');
+  S.tracks = arr.filter((t) => t && t.path);
+  _trackByPathMap.clear();
+  const baseIndex = buildMetaBaseIndex();
+  // 立刻套用本地缓存的原歌曲元数据（作者/专辑/封面/歌词）并建立 O(1) 索引与预计算检索串
+  for (let i = 0; i < S.tracks.length; i++) {
+    const t = S.tracks[i];
+    t._idx = i;
+    _trackByPathMap.set(t.path, t);
+    const nativeHasArtist = !!(t.artist && String(t.artist).trim());
+    const nativeHasMeta = !!t.hasMeta;
     try {
-      if (A && typeof A.storageInfo === 'function') {
-        const si = JSON.parse(A.storageInfo() || '{}');
-        if (typeof si.publicAudio === 'number' || typeof si.privateAudio === 'number') {
-          _lastResumeAudioTotal = (si.publicAudio || 0) + (si.privateAudio || 0);
+      let m = null;
+      const exactKey = 'meta:' + t.path;
+      const cached = localStorage.getItem(exactKey);
+      if (cached) { try { m = JSON.parse(cached); } catch (e) { } }
+      if (!m) {
+        const base = String(t.path).split('/').pop();
+        const hitKey = base ? baseIndex.get(base) : '';
+        if (hitKey) {
+          try {
+            m = JSON.parse(localStorage.getItem(hitKey) || 'null');
+            if (m && hitKey !== exactKey) localStorage.setItem(exactKey, JSON.stringify(m));
+          } catch (e) { }
         }
       }
+      if (m) {
+        const isAuthLocal = m.source === 'import' || m.source === 'id3';
+        // 优先级护栏：真实内嵌 ID3 或磁盘侧车 .meta.json 优先于历史/自动补齐猜测，防止误配元数据覆盖正确标签
+        const allowOverwriteCore = isAuthLocal || (!nativeHasMeta && !nativeHasArtist);
+        if (allowOverwriteCore) {
+          if (m.title) t.title = m.title;
+          if (m.artist) t.artist = m.artist;
+          if (m.album) t.album = m.album;
+          if (m.cover) t.cover = m.cover;
+        } else {
+          if (!t.title && m.title) t.title = m.title;
+          if (!t.artist && m.artist) t.artist = m.artist;
+          if (!t.album && m.album) t.album = m.album;
+          if (!t.cover && m.cover && isAuthLocal) t.cover = m.cover;
+        }
+        if (m.hasLrc) t.hasLrc = true;
+        if (!(t.metaDuration > 0) && +(m.duration || 0) > 0 && (isAuthLocal || !nativeHasMeta)) {
+          t.metaDuration = Math.round(+(m.duration));
+        }
+        if (!t.songId && m.songId) t.songId = m.songId;
+        if (!t.alias || !t.alias.length) {
+          if (m.alias && allowOverwriteCore) t.alias = String(m.alias).split('|').filter(Boolean);
+        } else if (typeof t.alias === 'string') {
+          t.alias = t.alias.split('|').filter(Boolean);
+        }
+        t._metaSource = nativeHasMeta ? (t.metaSource || 'import') : (m.source || (nativeHasArtist ? 'id3' : 'legacy'));
+        if (m.v >= 2) t._enriched = true;
+      } else {
+        if (typeof t.alias === 'string') t.alias = t.alias.split('|').filter(Boolean);
+        t._metaSource = nativeHasMeta ? (t.metaSource || 'import') : (nativeHasArtist ? 'id3' : '');
+      }
     } catch (e) { }
+    t._metaLoaded = true;
+    t._searchHay = '';
+    if (typeof trackHay === 'function') trackHay(t);
+  }
+  S._libDirty = false;
+  _lastResumeAudioTotal = S.tracks.length;
+  return S.tracks.length;
+}
+
+function loadLibrary() {
+  if (!A) return;
+  const gen = ++_libGeneration;
+  try {
+    const raw = A.listAudio();
+    applyLibraryPayload(raw);
+    if (gen > _appliedLibGeneration) _appliedLibGeneration = gen;
   } catch (e) {
     S.tracks = [];
     _trackByPathMap.clear();
@@ -106,45 +195,88 @@ function loadLibrary() {
   return S.tracks.length;
 }
 
-/** 回前台时快速判定曲库是否发生变化，未变则跳过同步扫描避免 UI 卡顿 */
+function loadLibraryAsync() {
+  if (!A) return Promise.resolve(0);
+  const gen = ++_libGeneration;
+  return requestListAudioAsync().then((raw) => {
+    if (gen < _libGeneration || gen < _appliedLibGeneration) {
+      return S.tracks.length;
+    }
+    try {
+      applyLibraryPayload(raw);
+      if (gen > _appliedLibGeneration) _appliedLibGeneration = gen;
+    } catch (e) {
+      S.tracks = [];
+      _trackByPathMap.clear();
+      diagLog('library', 'loadLibraryAsync 解析失败: ' + (e && (e.stack || e.message) || e));
+    }
+    return S.tracks.length;
+  }, (e) => {
+    if (gen < _libGeneration || gen < _appliedLibGeneration) {
+      return S.tracks.length;
+    }
+    diagLog('library', 'loadLibraryAsync 失败: ' + (e && (e.stack || e.message) || e));
+    throw e;
+  });
+}
+
+/** 回前台时快速判定曲库是否发生变化，未变则跳过全量扫描避免 UI 卡顿 */
+let _resumeCheckSeq = 0;
+
 function maybeRefreshLibraryOnResume() {
   grabBridge();
   if (!S.tracks.length || S._libDirty) {
     refreshLibrary([0, 700, 1800]);
     return;
   }
-  try {
-    if (A && typeof A.storageInfo === 'function') {
-      const si = JSON.parse(A.storageInfo() || '{}');
-      const curTotal = (si.publicAudio || 0) + (si.privateAudio || 0);
+  if (A && (typeof A.storageInfoAsync === 'function' || typeof A.storageInfo === 'function')) {
+    const myCheck = ++_resumeCheckSeq;
+    getStorageInfoAsync().then((si) => {
+      if (myCheck !== _resumeCheckSeq) return;
+      if (!S.tracks.length || S._libDirty) {
+        refreshLibrary([0, 700, 1800]);
+        return;
+      }
+      const curTotal = (si && typeof si.publicAudio === 'number' ? si.publicAudio : 0)
+        + (si && typeof si.privateAudio === 'number' ? si.privateAudio : 0);
       if (curTotal === _lastResumeAudioTotal && curTotal === S.tracks.length) {
         return;
       }
-    }
-  } catch (e) { }
+      refreshLibrary([0, 700, 1800]);
+    }).catch(() => {
+      if (myCheck !== _resumeCheckSeq) return;
+      refreshLibrary([0, 700, 1800]);
+    });
+    return;
+  }
   refreshLibrary([0, 700, 1800]);
 }
 
 /** 重新读库并重绘；空了就隔一会儿再试（权限刚批 / 媒体库还没扫完很常见） */
 let libTimer = null;
+let _refreshSeq = 0;
 
 function refreshLibrary(delays) {
   const seq = Array.isArray(delays) && delays.length ? delays : [0, 800, 2000, 4000];
   clearTimeout(libTimer);
+  const myRefresh = ++_refreshSeq;
   let i = 0;
   const step = () => {
+    if (myRefresh !== _refreshSeq) return;
     grabBridge();
-    loadLibrary();
-    restorePlayerSession();
-    render();
-    checkMediaStoreHint();
-    diagLog('library', 'tracks=' + S.tracks.length + ' root=' + (function () { try { return (A && A.rootDir) ? A.rootDir() : ''; } catch (e) { return ''; } })());
-    if (S.tracks.length || i >= seq.length - 1) {
-      if (!S.tracks.length) { try { if (A && A.rescan) A.rescan(); } catch (e) { } }
-      return;
-    }
-    i++;
-    libTimer = setTimeout(step, seq[i] - seq[i - 1]);
+    loadLibraryAsync().catch(() => S.tracks.length).then(() => {
+      if (myRefresh !== _refreshSeq) return;
+      restorePlayerSession();
+      render();
+      checkMediaStoreHint();
+      diagLog('library', 'tracks=' + S.tracks.length + ' root=' + (function () { try { return (A && A.rootDir) ? A.rootDir() : ''; } catch (e) { return ''; } })());
+      if (S.tracks.length || i >= seq.length - 1) {
+        if (!S.tracks.length) { try { if (A && A.rescan) A.rescan(); } catch (e) { } }
+        return;
+      }
+      i++;
+      libTimer = setTimeout(step, seq[i] - seq[i - 1]);
+    });
   };
   step();
 }

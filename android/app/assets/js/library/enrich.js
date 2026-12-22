@@ -21,16 +21,14 @@ async function manualRescan() {
   await new Promise((r) => setTimeout(r, 450));
   stepTask(2, '正在读取音频文件列表与缓存标签…');
   try {
-    loadLibrary();
+    await loadLibraryAsync();
   } catch (e) {
     recordTaskError('读取本地音频列表', e.message || String(e));
   }
-  await new Promise((r) => setTimeout(r, 350));
-  loadLibrary();
   // 检查权限与目录可读性诊断
   try {
-    if (A && A.storageInfo) {
-      const d = JSON.parse(A.storageInfo() || '{}');
+    if (A && (typeof A.storageInfoAsync === 'function' || typeof A.storageInfo === 'function')) {
+      const d = await getStorageInfoAsync();
       if (!d.allFiles) {
         recordTaskError('存储权限提醒', '尚未开启「所有文件访问权限」，Android 11+ 可能无法读写公共 Music 目录（可在「我的 → 存储权限」开启）');
       }
