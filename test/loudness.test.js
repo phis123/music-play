@@ -131,6 +131,60 @@ test('ITU-R BS.1770-4：门控验证（大段静音不拉低响度）与多采�
   assert.equal(measureLufsFromChannels([new Float32Array(sr), new Float32Array(sr)], sr), null)
 })
 
+test('ITU-R BS.1770-4：单声道/立体声/6声道(含LFE)同步与非对齐分块异步完全一致', async () => {
+  const sr = 44100
+  const nFrames = sr * 2 + 137 // 非整秒长度，确保尾部剩余帧与非对齐分块
+  const chunkFrames = 17321 // 质数分块，不整除 hop(4410) 与 nFrames
+
+  // 1) 单声道（nch === 1 快速路径）
+  const mono = new Float32Array(nFrames)
+  for (let i = 0; i < nFrames; i++) {
+    const t = i / sr
+    mono[i] = 0.25 * Math.sin(2 * Math.PI * 520 * t) + 0.1 * Math.sin(2 * Math.PI * 1800 * t)
+  }
+  const monoSync = measureLufsFromChannels([mono], sr)
+  const monoAsync = await measureLufsFromChannelsAsync([mono], sr, chunkFrames)
+  assert.ok(monoSync !== null)
+  assert.deepEqual(monoAsync, monoSync)
+
+  // 2) 非对称立体声（nch === 2 快速路径，验证左右声道滤波状态独立持久化）
+  const left = new Float32Array(nFrames)
+  const right = new Float32Array(nFrames)
+  for (let i = 0; i < nFrames; i++) {
+    const t = i / sr
+    left[i] = 0.3 * Math.sin(2 * Math.PI * 440 * t) + 0.08 * Math.sin(2 * Math.PI * 3000 * t)
+    right[i] = 0.18 * Math.sin(2 * Math.PI * 660 * t + 0.7) + 0.14 * Math.sin(2 * Math.PI * 1500 * t)
+  }
+  const stereoSync = measureLufsFromChannels([left, right], sr)
+  const stereoAsync = await measureLufsFromChannelsAsync([left, right], sr, chunkFrames)
+  assert.ok(stereoSync !== null)
+  assert.deepEqual(stereoAsync, stereoSync)
+
+  // 3) 6 声道含 LFE（nch > 2 通用路径；ch=3 为 LFE 权重 0.0，不计入 LUFS 但计入峰值）
+  const center = new Float32Array(nFrames)
+  const lfe = new Float32Array(nFrames)
+  const ls = new Float32Array(nFrames)
+  const rs = new Float32Array(nFrames)
+  for (let i = 0; i < nFrames; i++) {
+    const t = i / sr
+    center[i] = 0.12 * Math.sin(2 * Math.PI * 1000 * t)
+    lfe[i] = 0.9 * Math.sin(2 * Math.PI * 60 * t) // 强 LFE 信号
+    ls[i] = 0.1 * Math.sin(2 * Math.PI * 800 * t)
+    rs[i] = 0.1 * Math.sin(2 * Math.PI * 1200 * t)
+  }
+  const ch6 = [left, right, center, lfe, ls, rs]
+  const multiSync = measureLufsFromChannels(ch6, sr)
+  const multiAsync = await measureLufsFromChannelsAsync(ch6, sr, chunkFrames)
+  assert.ok(multiSync !== null)
+  assert.deepEqual(multiAsync, multiSync)
+
+  // LFE 通道置零后 LUFS 必须完全不变，而峰值应随强 LFE 移除而下降
+  const ch6SilentLfe = [left, right, center, new Float32Array(nFrames), ls, rs]
+  const multiNoLfe = measureLufsFromChannels(ch6SilentLfe, sr)
+  assert.equal(multiNoLfe.lufs, multiSync.lufs)
+  assert.ok(multiSync.peakDb > multiNoLfe.peakDb, `LFE peak (${multiSync.peakDb}) should exceed non-LFE peak (${multiNoLfe.peakDb})`)
+})
+
 test('computeGainFromLoudness & replayGainToLufs：峰值防削波保护、预设与手动叠加', () => {
   // 极响曲目 -3.1 LUFS / +1.0 dBFS -> -10.9 dB
   const loudTrack = computeGainFromLoudness({ enabled: true, preset: 'standard', lufs: -3.1, peakDb: 1.0 })
