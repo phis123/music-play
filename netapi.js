@@ -10,6 +10,7 @@ const http = require('http')
 const https = require('https')
 const { postWeapi } = require('./lib/weapi')
 const { assertInsideLibrary, assertSafeWriteTarget } = require('./lib/path-guard')
+const { isBlockedIp, createSafeLookup } = require('./lib/net-guard')
 // Electron 只在应用内可用；测试时用 plain node 直接 require 本模块，
 // 此时 require('electron') 不存在（或只返回二进制路径字符串，无 app 对象），
 // 用一个最小的 app 桩代替，让 log() 等用到 app.getPath 的地方不至于在加载期
@@ -294,7 +295,14 @@ async function fetchBuffer(url, opts = {}) {
     let u
     try { u = new URL(url) } catch (e) { return reject(e) }
     const mod = u.protocol === 'https:' ? https : http
-    const req = mod.get(url, { timeout: 30000 }, (res) => {
+    const reqOpts = { timeout: 30000 }
+    if (!opts._allowLoopbackForTest) {
+      reqOpts.lookup = createSafeLookup({
+        code: 'COVER_URL_BLOCKED',
+        message: 'COVER_URL_BLOCKED：不允许的封面地址（解析到内网或环回 IP）',
+      })
+    }
+    const req = mod.get(url, reqOpts, (res) => {
       if (res.statusCode !== 200) {
         res.resume()
         return fail(new Error('HTTP ' + res.statusCode))
@@ -369,9 +377,27 @@ function checkAudioContentType(ct) {
 // 从 map 移除，下次调用可重新下载。只防同一进程内并发，不防多进程。
 const inflightDownloads = new Map()
 
-function downloadTo(url, filePath, onProgress) {
+function downloadTo(url, filePath, onProgress, opts = {}) {
+  let progressCb = onProgress
+  let dlOpts = opts
+  if (typeof progressCb === 'object' && progressCb !== null) {
+    dlOpts = progressCb
+    progressCb = null
+  }
+  dlOpts = dlOpts || {}
   return new Promise((resolve, reject) => {
-    const mod = url.startsWith('https') ? https : http
+    let u
+    try { u = new URL(url) } catch (e) { return reject(e) }
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+      return reject(Object.assign(new Error('DOWNLOAD_URL_BLOCKED：不支持的下载协议 (' + u.protocol + ')'), { code: 'DOWNLOAD_URL_BLOCKED' }))
+    }
+    if (!dlOpts._allowLoopbackForTest) {
+      const bareHost = u.hostname.replace(/^\[|\]$/g, '').split('%')[0]
+      if (net.isIP(bareHost) !== 0 && isBlockedIp(bareHost)) {
+        return reject(Object.assign(new Error('DOWNLOAD_URL_BLOCKED：不允许的下载地址（禁止访问内网或环回 IP）'), { code: 'DOWNLOAD_URL_BLOCKED' }))
+      }
+    }
+    const mod = u.protocol === 'https:' ? https : http
     let out = null
     let settled = false
     // P1-3：Windows 下必须等待 WriteStream 真正关闭文件句柄（'close' 事件）后再删除临时文件，
@@ -411,7 +437,14 @@ function downloadTo(url, filePath, onProgress) {
       try { req.destroy() } catch { /* 尚未建立或已关闭时忽略 */ }
       closeAndCleanup(() => reject(err))
     }
-    const req = mod.get(url, { timeout: 60000 }, (res) => {
+    const reqOpts = { timeout: 60000 }
+    if (!dlOpts._allowLoopbackForTest) {
+      reqOpts.lookup = createSafeLookup({
+        code: 'DOWNLOAD_URL_BLOCKED',
+        message: 'DOWNLOAD_URL_BLOCKED：不允许的下载地址（解析到内网或环回 IP）',
+      })
+    }
+    const req = mod.get(url, reqOpts, (res) => {
       if (res.statusCode !== 200) return fail(new Error('HTTP ' + res.statusCode))
       const total = Number(res.headers['content-length'] || 0)
       // 大小上限：content-length 超限直接拒绝，不建文件、不写盘
@@ -428,7 +461,7 @@ function downloadTo(url, filePath, onProgress) {
         if (got > MAX_DOWNLOAD_BYTES) {
           return fail(new Error('文件过大：已下载 ' + got + ' 字节，超过上限 ' + MAX_DOWNLOAD_BYTES + ' 字节'))
         }
-        if (onProgress && total) onProgress(got / total)
+        if (progressCb && total) progressCb(got / total)
       })
       res.on('error', fail)
       res.on('aborted', () => fail(new Error('下载不完整（aborted）：连接被提前关闭')))

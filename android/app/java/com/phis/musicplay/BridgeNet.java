@@ -15,12 +15,24 @@ import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URL;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.net.ssl.HostnameVerifier;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SNIServerName;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 /**
  * Android 端 HTTP 请求与音频下载（与桌面端 netapi.js 对齐 200MB 上限、网易云域名/IP 白名单与原子落盘）。
@@ -127,14 +139,149 @@ final class BridgeNet {
         return false;
     }
 
-    static URL validateUrl(String urlStr) throws IOException {
+    static final class ValidatedTarget {
+        final URL url;
+        final String host;
+        final int port;
+        final boolean https;
+        final InetAddress[] addresses;
+
+        ValidatedTarget(URL url, String host, int port, boolean https, InetAddress[] addresses) {
+            this.url = url;
+            this.host = host;
+            this.port = port;
+            this.https = https;
+            this.addresses = addresses;
+        }
+    }
+
+    /**
+     * 绑定已校验 IP 的 SSLSocketFactory：
+     * - 底层 TCP 套接字直连 validated InetAddress，不再二次解析 DNS（消除 DNS rebinding TOCTOU）；
+     * - 向上层 TLS 握手传入原始域名并显式设置 SNIHostName，确保服务端 SNI 路由与证书校验正常。
+     */
+    private static final class PinnedSSLSocketFactory extends SSLSocketFactory {
+        private final SSLSocketFactory delegate;
+        private final InetAddress pinnedAddress;
+        private final String originalHost;
+        private final int connectTimeoutMs;
+
+        PinnedSSLSocketFactory(
+                SSLSocketFactory delegate, InetAddress pinnedAddress,
+                String originalHost, int connectTimeoutMs) {
+            this.delegate = delegate;
+            this.pinnedAddress = pinnedAddress;
+            this.originalHost = originalHost;
+            this.connectTimeoutMs = connectTimeoutMs;
+        }
+
+        private Socket configureSni(Socket socket) {
+            if (socket instanceof SSLSocket && originalHost != null && !originalHost.isEmpty()) {
+                SSLSocket ssl = (SSLSocket) socket;
+                SSLParameters params = ssl.getSSLParameters();
+                if (params != null) {
+                    params.setServerNames(Collections.<SNIServerName>singletonList(new SNIHostName(originalHost)));
+                    ssl.setSSLParameters(params);
+                }
+            }
+            return socket;
+        }
+
+        private Socket connectPinnedAndWrap(int port, InetAddress localHost, int localPort) throws IOException {
+            Socket raw = new Socket();
+            boolean ok = false;
+            try {
+                if (localHost != null) {
+                    raw.bind(new InetSocketAddress(localHost, localPort));
+                }
+                raw.connect(new InetSocketAddress(pinnedAddress, port), connectTimeoutMs);
+                Socket ssl = delegate.createSocket(raw, originalHost, port, true);
+                ok = true;
+                return configureSni(ssl);
+            } finally {
+                if (!ok) {
+                    try { raw.close(); } catch (IOException ignored) { }
+                }
+            }
+        }
+
+        @Override
+        public String[] getDefaultCipherSuites() {
+            return delegate.getDefaultCipherSuites();
+        }
+
+        @Override
+        public String[] getSupportedCipherSuites() {
+            return delegate.getSupportedCipherSuites();
+        }
+
+        @Override
+        public Socket createSocket() throws IOException {
+            return configureSni(delegate.createSocket());
+        }
+
+        @Override
+        public Socket createSocket(Socket s, String host, int port, boolean autoClose) throws IOException {
+            return configureSni(delegate.createSocket(s, originalHost, port, autoClose));
+        }
+
+        @Override
+        public Socket createSocket(String host, int port) throws IOException {
+            return connectPinnedAndWrap(port, null, 0);
+        }
+
+        @Override
+        public Socket createSocket(String host, int port, InetAddress localHost, int localPort) throws IOException {
+            return connectPinnedAndWrap(port, localHost, localPort);
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port) throws IOException {
+            return connectPinnedAndWrap(port, null, 0);
+        }
+
+        @Override
+        public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
+            return connectPinnedAndWrap(port, localAddress, localPort);
+        }
+    }
+
+    static String formatIpLiteral(InetAddress addr) {
+        String ip = addr.getHostAddress();
+        int pct = ip.indexOf('%');
+        if (pct >= 0) ip = ip.substring(0, pct);
+        if (addr instanceof Inet6Address && !ip.startsWith("[")) {
+            return "[" + ip + "]";
+        }
+        return ip;
+    }
+
+    static String formatHostHeader(String host, int urlPort, boolean https) {
+        int defaultPort = https ? 443 : 80;
+        if (urlPort > 0 && urlPort != defaultPort) {
+            return host + ":" + urlPort;
+        }
+        return host;
+    }
+
+    static URL buildPinnedUrl(ValidatedTarget target, InetAddress pinned) throws IOException {
+        String ipLiteral = formatIpLiteral(pinned);
+        String file = target.url.getFile();
+        return new URL(target.url.getProtocol(), ipLiteral, target.url.getPort(), file == null ? "" : file);
+    }
+
+    static ValidatedTarget validateUrl(String urlStr) throws IOException {
         if (urlStr == null || urlStr.trim().isEmpty()) {
             throw new IOException("空 URL");
         }
         URL u = new URL(urlStr.trim());
         String proto = u.getProtocol() == null ? "" : u.getProtocol().toLowerCase(Locale.ROOT);
-        if (!"http".equals(proto) && !"https".equals(proto)) {
+        boolean https = "https".equals(proto);
+        if (!"http".equals(proto) && !https) {
             throw new IOException("不支持的协议: " + proto);
+        }
+        if (u.getUserInfo() != null && !u.getUserInfo().isEmpty()) {
+            throw new IOException("禁止 URL 携带认证信息");
         }
         String host = u.getHost();
         if (!isAllowedHost(host)) {
@@ -149,23 +296,42 @@ final class BridgeNet {
                 throw new IOException("禁止访问内网/环回地址: " + host);
             }
         }
-        return u;
+        int port = u.getPort() > 0 ? u.getPort() : (https ? 443 : 80);
+        return new ValidatedTarget(u, host, port, https, addrs);
     }
 
-    private static HttpURLConnection configureConn(URL u, String method, int connectMs, int readMs) throws IOException {
-        HttpURLConnection c = (HttpURLConnection) u.openConnection();
+    private static HttpURLConnection configureConn(
+            final ValidatedTarget target, String method, int connectMs, int readMs) throws IOException {
+        final InetAddress pinned = target.addresses[0];
+        URL pinnedUrl = buildPinnedUrl(target, pinned);
+        HttpURLConnection c = (HttpURLConnection) pinnedUrl.openConnection();
         c.setRequestMethod(method);
         c.setConnectTimeout(connectMs);
         c.setReadTimeout(readMs);
+        c.setRequestProperty("Host", formatHostHeader(target.host, target.url.getPort(), target.https));
         c.setRequestProperty("User-Agent",
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
         c.setRequestProperty("Referer", "https://music.163.com");
         c.setRequestProperty("Accept", "*/*");
         c.setInstanceFollowRedirects(false);
+        if (c instanceof HttpsURLConnection) {
+            HttpsURLConnection httpsConn = (HttpsURLConnection) c;
+            httpsConn.setSSLSocketFactory(new PinnedSSLSocketFactory(
+                    HttpsURLConnection.getDefaultSSLSocketFactory(),
+                    pinned,
+                    target.host,
+                    connectMs));
+            httpsConn.setHostnameVerifier(new HostnameVerifier() {
+                @Override
+                public boolean verify(String hostname, SSLSession session) {
+                    return HttpsURLConnection.getDefaultHostnameVerifier().verify(target.host, session);
+                }
+            });
+        }
         return c;
     }
 
-    /** 供 BridgeNet 与 PlaybackService 共用：带域名/IP 校验与手动重定向跟踪的 HTTP 连接 */
+    /** 供 BridgeNet 与 PlaybackService 共用：带域名/IP 校验、单次 DNS 绑定与手动重定向跟踪的 HTTP 连接 */
     static HttpURLConnection openAllowedConn(
             String urlStr, String method, byte[] body, String contentType,
             int connectMs, int readMs) throws IOException {
@@ -173,8 +339,8 @@ final class BridgeNet {
         String curMethod = method;
         byte[] curBody = body;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            URL u = validateUrl(curUrl);
-            HttpURLConnection c = configureConn(u, curMethod, connectMs, readMs);
+            ValidatedTarget target = validateUrl(curUrl);
+            HttpURLConnection c = configureConn(target, curMethod, connectMs, readMs);
             if ("POST".equals(curMethod) && curBody != null) {
                 c.setDoOutput(true);
                 if (contentType != null) c.setRequestProperty("Content-Type", contentType);
@@ -194,7 +360,7 @@ final class BridgeNet {
                 if (hop >= MAX_REDIRECTS) {
                     throw new IOException("重定向次数过多");
                 }
-                URL next = new URL(u, loc.trim());
+                URL next = new URL(target.url, loc.trim());
                 curUrl = next.toString();
                 if (code == HttpURLConnection.HTTP_MOVED_PERM
                         || code == HttpURLConnection.HTTP_MOVED_TEMP

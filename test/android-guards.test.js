@@ -67,3 +67,20 @@ test('私有歌词清理与元数据校准防回归：Bridge/BridgeStorage/impor
   assert.match(importJs, /lrcSongId/)
   assert.match(enrichJs, /function\s+isMeaningfulLrc\s*\(/)
 })
+
+test('Android SSRF 防重绑定契约：BridgeNet.validateUrl 返回已校验 IP 且 configureConn 绑定 IP 并保留 TLS SNI 与域名校验', () => {
+  const bridgeNet = fs.readFileSync(path.join(JAVA_DIR, 'BridgeNet.java'), 'utf8')
+  // 1. validateUrl 返回包含 URL 与 InetAddress[] 的 ValidatedTarget
+  assert.match(bridgeNet, /static\s+final\s+class\s+ValidatedTarget\b/)
+  assert.match(bridgeNet, /static\s+ValidatedTarget\s+validateUrl\s*\(\s*String\s+urlStr\s*\)/)
+  // 2. configureConn 构造绑定 IP 的 pinnedUrl 并设置原始 Host 头，避免二次 DNS 解析
+  assert.match(bridgeNet, /buildPinnedUrl\s*\(\s*target\s*,\s*pinned\s*\)/)
+  assert.match(bridgeNet, /c\.setRequestProperty\s*\(\s*"Host"\s*,\s*formatHostHeader\s*\(/)
+  // 3. HTTPS 连接使用自定义 PinnedSSLSocketFactory（保留 SNI）+ 默认 HostnameVerifier（校验原始域名）
+  assert.match(bridgeNet, /class\s+PinnedSSLSocketFactory\s+extends\s+SSLSocketFactory/)
+  assert.match(bridgeNet, /new\s+SNIHostName\s*\(\s*originalHost\s*\)/)
+  assert.match(bridgeNet, /httpsConn\.setSSLSocketFactory\s*\(\s*new\s+PinnedSSLSocketFactory\s*\(/)
+  assert.match(bridgeNet, /HttpsURLConnection\.getDefaultHostnameVerifier\s*\(\s*\)\.verify\s*\(\s*target\.host\s*,\s*session\s*\)/)
+  // 4. 重定向解析基于原始 target.url，避免相对路径丢失原始域名
+  assert.match(bridgeNet, /new\s+URL\s*\(\s*target\.url\s*,\s*loc\.trim\s*\(\s*\)\s*\)/)
+})

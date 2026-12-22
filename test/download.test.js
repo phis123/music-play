@@ -36,7 +36,7 @@ test('正常 200：落盘内容一致，返回 bytes，进度回调走到 1', as
   })
   const file = path.join(dir, 'ok.mp3')
   const progress = []
-  const ret = await downloadTo(`${base}/ok`, file, (p) => progress.push(p))
+  const ret = await downloadTo(`${base}/ok`, file, (p) => progress.push(p), { _allowLoopbackForTest: true })
   assert.deepEqual(ret, { bytes: 10 })
   assert.equal(fs.readFileSync(file, 'utf8'), '0123456789')
   assert.ok(progress.length > 0 && progress[progress.length - 1] === 1)
@@ -50,7 +50,7 @@ test('HTTP 500：reject，且不创建文件', async (t) => {
     res.end('err')
   })
   const file = path.join(dir, 'e500.mp3')
-  await assert.rejects(downloadTo(`${base}/x`, file), /HTTP 500/)
+  await assert.rejects(downloadTo(`${base}/x`, file, { _allowLoopbackForTest: true }), /HTTP 500/)
   assert.equal(fs.existsSync(file), false)
 })
 
@@ -60,7 +60,7 @@ test('HTTP 404：reject', async (t) => {
     res.writeHead(404)
     res.end('not found')
   })
-  await assert.rejects(downloadTo(`${base}/x`, path.join(dir, 'e404.mp3')), /HTTP 404/)
+  await assert.rejects(downloadTo(`${base}/x`, path.join(dir, 'e404.mp3'), { _allowLoopbackForTest: true }), /HTTP 404/)
 })
 
 test('无 Content-Length：仍可下载完成，进度回调不触发', async (t) => {
@@ -71,7 +71,7 @@ test('无 Content-Length：仍可下载完成，进度回调不触发', async (t
   })
   const file = path.join(dir, 'nocl.mp3')
   let calls = 0
-  const ret = await downloadTo(`${base}/x`, file, () => { calls += 1 })
+  const ret = await downloadTo(`${base}/x`, file, () => { calls += 1 }, { _allowLoopbackForTest: true })
   assert.deepEqual(ret, { bytes: 5 })
   assert.equal(fs.readFileSync(file, 'utf8'), 'hello')
   assert.equal(calls, 0)
@@ -84,7 +84,7 @@ test('空 body 的 200：resolve { bytes: 0 }，落盘空文件', async (t) => {
     res.end()
   })
   const file = path.join(dir, 'empty.mp3')
-  assert.deepEqual(await downloadTo(`${base}/x`, file), { bytes: 0 })
+  assert.deepEqual(await downloadTo(`${base}/x`, file, { _allowLoopbackForTest: true }), { bytes: 0 })
   assert.equal(fs.statSync(file).size, 0)
 })
 
@@ -101,7 +101,7 @@ test('截断响应：reject，且不残留半截文件（第 5 项已启用）',
     setTimeout(() => res.socket.destroy(), 50)
   })
   const file = path.join(dir, 'trunc.mp3')
-  await assert.rejects(downloadTo(`${base}/x`, file), /不完整|incomplete|ECONNRESET|aborted|socket hang up/i)
+  await assert.rejects(downloadTo(`${base}/x`, file, { _allowLoopbackForTest: true }), /不完整|incomplete|ECONNRESET|aborted|socket hang up/i)
   assert.equal(fs.existsSync(file), false, '失败后不应残留半截文件')
 })
 
@@ -113,7 +113,7 @@ test('中途断开：reject，且不残留半截文件（第 5 项已启用）',
     setTimeout(() => res.socket.destroy(), 50)
   })
   const file = path.join(dir, 'abort.mp3')
-  await assert.rejects(downloadTo(`${base}/x`, file))
+  await assert.rejects(downloadTo(`${base}/x`, file, { _allowLoopbackForTest: true }))
   assert.equal(fs.existsSync(file), false, '失败后不应残留半截文件')
 })
 
@@ -125,7 +125,7 @@ test('P1-3 回归：正常结束流但 got < content-length 时，先关闭写�
     res.socket.end()
   })
   const file = path.join(dir, 'short-fin.mp3.downloading')
-  await assert.rejects(downloadTo(`${base}/x`, file), /下载不完整|aborted|socket|ECONNRESET/i)
+  await assert.rejects(downloadTo(`${base}/x`, file, { _allowLoopbackForTest: true }), /下载不完整|aborted|socket|ECONNRESET/i)
   assert.equal(fs.existsSync(file), false, '写流关闭后临时文件必须被彻底删除')
 })
 
@@ -142,8 +142,8 @@ test('P1-3 回归：拒绝 text/html 与 application/json 错误页且不残留�
   })
   const f1 = path.join(dir, 'bad1.mp3.downloading')
   const f2 = path.join(dir, 'bad2.mp3.downloading')
-  await assert.rejects(downloadTo(`${base}/html`, f1), /不是音频/)
-  await assert.rejects(downloadTo(`${base}/json`, f2), /不是音频/)
+  await assert.rejects(downloadTo(`${base}/html`, f1, { _allowLoopbackForTest: true }), /不是音频/)
+  await assert.rejects(downloadTo(`${base}/json`, f2, { _allowLoopbackForTest: true }), /不是音频/)
   assert.equal(fs.existsSync(f1), false)
   assert.equal(fs.existsSync(f2), false)
 })
