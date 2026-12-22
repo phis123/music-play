@@ -194,6 +194,7 @@ function rebuildTagsAndCovers() {
   const cleared = clearNonAuthoritativeMetaCache();
   S.covers.clear();
   _coverMiss.clear();
+  if (typeof resetCoverRequests === 'function') resetCoverRequests();
   S._libDirty = true;
   try { if (A && A.rescan) A.rescan(); } catch (e) { }
   startTask('enrich', '正在重建歌手与封面', `已清空标签缓存${cleared ? `与 ${cleared} 条自动猜测缓存` : ''}，重新扫描曲库…`, 1, false);

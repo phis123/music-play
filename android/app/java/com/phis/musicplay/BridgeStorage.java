@@ -30,6 +30,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 曲库文件、路径边界校验、封面缩略图缓存、私有歌词与 .meta.json 边车存储。
@@ -41,9 +47,14 @@ final class BridgeStorage {
     private static final int THUMB_MAX_DIM = 160;
     private static final int THUMB_JPEG_QUALITY = 80;
     private static final long MAX_TEXT_FILE_BYTES = 2L * 1024 * 1024;
+    private static final int COVER_WORKER_THREADS = 2;
+    private static final int COVER_QUEUE_CAPACITY = 32;
 
     private final Activity act;
     private final SharedPreferences sp;
+    private final BridgeNet.JsEval js;
+    private final ExecutorService coverPool;
+    private volatile boolean closed = false;
     private final LinkedHashMap<String, String> coverCache =
             new LinkedHashMap<String, String>(200, 0.75f, true) {
                 @Override
@@ -55,9 +66,35 @@ final class BridgeStorage {
     /** 缓存已规范化的白名单根目录路径（在 setRootDir 时失效），避免每次桥调用重复 getCanonicalFile */
     private volatile List<String> cachedRootPaths = null;
 
-    BridgeStorage(Activity act, SharedPreferences sp) {
+    BridgeStorage(Activity act, SharedPreferences sp, BridgeNet.JsEval js) {
         this.act = act;
         this.sp = sp;
+        this.js = js;
+        this.coverPool = new ThreadPoolExecutor(
+                COVER_WORKER_THREADS,
+                COVER_WORKER_THREADS,
+                0L,
+                TimeUnit.MILLISECONDS,
+                new LinkedBlockingQueue<Runnable>(COVER_QUEUE_CAPACITY),
+                namedDaemonFactory("mp-cover-")
+        );
+    }
+
+    private static ThreadFactory namedDaemonFactory(final String prefix) {
+        final AtomicInteger seq = new AtomicInteger(1);
+        return new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, prefix + seq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            }
+        };
+    }
+
+    void shutdown() {
+        closed = true;
+        try { coverPool.shutdownNow(); } catch (Throwable ignored) { }
     }
 
     void invalidateRootCache() {
@@ -353,7 +390,10 @@ final class BridgeStorage {
         if (rawPic != null && rawPic.length > 0) {
             byte[] thumbBytes = encodeThumbJpeg(rawPic);
             if (thumbBytes != null && thumbBytes.length > 0) {
-                File tmpThumb = new File(thumbFile.getParentFile(), thumbFile.getName() + ".tmp");
+                File tmpThumb = new File(
+                        thumbFile.getParentFile(),
+                        thumbFile.getName() + "." + Thread.currentThread().getId() + "." + System.nanoTime() + ".tmp"
+                );
                 FileOutputStream fos = null;
                 try {
                     fos = new FileOutputStream(tmpThumb);
@@ -375,6 +415,35 @@ final class BridgeStorage {
             coverCache.put(path, out);
         }
         return out;
+    }
+
+    void coverAsync(final String reqId, final String path) {
+        final String safeReqId = reqId == null ? "" : reqId;
+        if (closed || js == null) return;
+        try {
+            coverPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (closed) return;
+                    String dataUri = "";
+                    try {
+                        dataUri = cover(path);
+                        if (dataUri == null) dataUri = "";
+                    } catch (Throwable ignored) {
+                        dataUri = "";
+                    }
+                    if (closed) return;
+                    js.eval("window.__onCoverResp&&window.__onCoverResp("
+                            + BridgeNet.jsStr(safeReqId) + ","
+                            + BridgeNet.jsStr(dataUri) + ")");
+                }
+            });
+        } catch (Exception e) {
+            if (!closed) {
+                js.eval("window.__onCoverResp&&window.__onCoverResp("
+                        + BridgeNet.jsStr(safeReqId) + ",\"\")");
+            }
+        }
     }
 
     boolean saveLyric(String audioPath, String text) {

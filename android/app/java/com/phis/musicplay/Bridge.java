@@ -47,19 +47,15 @@ public class Bridge {
         if (savedRoot != null && !savedRoot.isEmpty()) {
             AudioStore.setCustomRootDir(act, savedRoot);
         }
-        this.storage = new BridgeStorage(act, sp);
-        this.net = new BridgeNet(act, new BridgeNet.JsEval() {
+        BridgeNet.JsEval jsEval = new BridgeNet.JsEval() {
             @Override
             public void eval(String code) {
                 js(code);
             }
-        });
-        this.loudness = new Mp3LoudnessEstimator(act, storage, new BridgeNet.JsEval() {
-            @Override
-            public void eval(String code) {
-                js(code);
-            }
-        });
+        };
+        this.storage = new BridgeStorage(act, sp, jsEval);
+        this.net = new BridgeNet(act, jsEval);
+        this.loudness = new Mp3LoudnessEstimator(act, storage, jsEval);
 
         PlaybackService.setListener(new PlaybackService.Listener() {
             @Override
@@ -93,6 +89,7 @@ public class Bridge {
     void destroy() {
         destroyed = true;
         PlaybackService.setListener(null);
+        storage.shutdown();
         net.shutdown();
         loudness.shutdown();
     }
@@ -126,6 +123,7 @@ public class Bridge {
     @JavascriptInterface public boolean writeText(String path, String text) { return storage.writeText(path, text); }
     @JavascriptInterface public boolean lrcExists(String audioPath) { return storage.lrcExists(audioPath); }
     @JavascriptInterface public String cover(String path) { return storage.cover(path); }
+    @JavascriptInterface public void coverAsync(String reqId, String path) { storage.coverAsync(reqId, path); }
     @JavascriptInterface public int rescan() { return storage.rescan(); }
     @JavascriptInterface public boolean mediaStoreOk() { return storage.mediaStoreOk(); }
     @JavascriptInterface public void clearTagCache() { storage.clearTagCache(); }

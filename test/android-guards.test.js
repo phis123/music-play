@@ -67,3 +67,25 @@ test('私有歌词清理与元数据校准防回归：Bridge/BridgeStorage/impor
   assert.match(importJs, /lrcSongId/)
   assert.match(enrichJs, /function\s+isMeaningfulLrc\s*\(/)
 })
+
+test('异步封面解码防回归：Bridge 同时保留 cover 与 coverAsync，destroy 关闭线程池，JS 回调与重置就位', () => {
+  const bridge = fs.readFileSync(path.join(JAVA_DIR, 'Bridge.java'), 'utf8')
+  const storage = fs.readFileSync(path.join(JAVA_DIR, 'BridgeStorage.java'), 'utf8')
+  const coversJs = fs.readFileSync(path.join(ASSETS_DIR, 'js/library/covers.js'), 'utf8')
+  const scanJs = fs.readFileSync(path.join(ASSETS_DIR, 'js/library/scan.js'), 'utf8')
+
+  assert.match(bridge, /@JavascriptInterface[\s\S]*?public\s+String\s+cover\s*\(\s*String\s+path\s*\)/)
+  assert.match(bridge, /@JavascriptInterface[\s\S]*?public\s+void\s+coverAsync\s*\(\s*String\s+reqId\s*,\s*String\s+path\s*\)/)
+  assert.match(bridge, /void\s+destroy\s*\(\s*\)\s*\{[\s\S]*?storage\.shutdown\s*\(\s*\)/)
+
+  assert.match(storage, /void\s+coverAsync\s*\(/)
+  assert.match(storage, /void\s+shutdown\s*\(\s*\)/)
+  assert.match(storage, /window\.__onCoverResp/)
+  assert.match(storage, /setDaemon\s*\(\s*true\s*\)/)
+
+  assert.match(coversJs, /A\.coverAsync\s*\(/)
+  assert.match(coversJs, /window\.__onCoverResp\s*=/)
+  assert.match(coversJs, /function\s+resetCoverRequests\s*\(\s*\)/)
+  assert.match(scanJs, /resetCoverRequests\s*\(\s*\)/)
+})
+
