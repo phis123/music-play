@@ -14,7 +14,7 @@ final class PlaybackPathGuard {
 
     /**
      * 判断路径字符串是否以 RFC 3986 URI scheme 开头（如 http: / https: / file: / content:）。
-     * Android 本地绝对路径以 '/' 开头，不会被误判为 URI scheme。
+     * Android 本地绝对路径以 '/' 开头，Windows 盘符路径（如 C:\... / C:/...）也不会被误判为 URI scheme。
      */
     static boolean hasUriScheme(String raw) {
         if (raw == null) return false;
@@ -22,6 +22,9 @@ final class PlaybackPathGuard {
         if (s.isEmpty()) return false;
         int colon = s.indexOf(':');
         if (colon <= 0) return false;
+        if (colon == 1 && s.length() > 2 && (s.charAt(2) == '\\' || s.charAt(2) == '/')) {
+            return false;
+        }
         char first = s.charAt(0);
         if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z'))) {
             return false;

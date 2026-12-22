@@ -185,6 +185,9 @@ public class PlaybackSecurityTest {
         assertTrue(PlaybackPathGuard.hasUriScheme("javascript:alert(1)"), "javascript scheme");
         assertFalse(PlaybackPathGuard.hasUriScheme("/sdcard/Music/song.mp3"), "unix path is not URI");
         assertFalse(PlaybackPathGuard.hasUriScheme("/sdcard/Music/01:02.mp3"), "unix path with colon is not URI");
+        assertFalse(PlaybackPathGuard.hasUriScheme("C:\\Users\\runner\\Music\\song.mp3"), "windows backslash path is not URI");
+        assertFalse(PlaybackPathGuard.hasUriScheme("D:/Music/song.mp3"), "windows slash path is not URI");
+        assertTrue(PlaybackPathGuard.hasUriScheme("file:///C:/Users/runner/Music/song.mp3"), "file URI with windows drive is URI");
         assertFalse(PlaybackPathGuard.hasUriScheme(null), "null is not URI");
         assertFalse(PlaybackPathGuard.hasUriScheme(""), "empty is not URI");
 
