@@ -12,6 +12,7 @@ const https = require('https')
 const weapi = require('./lib/weapi')
 const postWeapi = (...args) => weapi.postWeapi(...args)
 const { assertInsideLibrary, assertSafeWriteTarget } = require('./lib/path-guard')
+const { isBlockedIp, createSafeLookup } = require('./lib/net-guard')
 // Electron 只在应用内可用；测试时用 plain node 直接 require 本模块，
 // 此时 require('electron') 不存在（或只返回二进制路径字符串，无 app 对象），
 // 用一个最小的 app 桩代替，让 log() 等用到 app.getPath 的地方不至于在加载期
@@ -304,123 +305,7 @@ function isAllowedAudioUrl(urlStr) {
   return isAllowedNeteaseUrl(urlStr)
 }
 
-function parseIpv6Bytes(ip) {
-  const clean = String(ip || '').split('%')[0].toLowerCase()
-  if (!net.isIPv6(clean)) return null
-  let addr = clean
-  const lastColon = addr.lastIndexOf(':')
-  const tail = lastColon >= 0 ? addr.slice(lastColon + 1) : ''
-  if (tail.includes('.')) {
-    if (!net.isIPv4(tail)) return null
-    const octets = tail.split('.').map(Number)
-    const hi = ((octets[0] << 8) | octets[1]).toString(16)
-    const lo = ((octets[2] << 8) | octets[3]).toString(16)
-    addr = addr.slice(0, lastColon + 1) + hi + ':' + lo
-  }
-  const halves = addr.split('::')
-  if (halves.length > 2) return null
-  const left = halves[0] ? halves[0].split(':') : []
-  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : []
-  const missing = 8 - (left.length + right.length)
-  if ((halves.length === 1 && missing !== 0) || missing < 0) return null
-  const groups = halves.length === 2
-    ? [...left, ...Array(missing).fill('0'), ...right]
-    : left
-  if (groups.length !== 8) return null
-  const bytes = new Uint8Array(16)
-  for (let i = 0; i < 8; i++) {
-    const v = parseInt(groups[i], 16)
-    if (!Number.isFinite(v) || v < 0 || v > 0xffff) return null
-    bytes[i * 2] = (v >> 8) & 0xff
-    bytes[i * 2 + 1] = v & 0xff
-  }
-  return bytes
-}
-
-/**
- * 校验解析后的 IP 地址是否为回环、私网、链路本地、CGNAT、组播、保留或 IPv6 ULA 地址
- * （对齐 Android BridgeNet.java:L91-L128）。
- */
-function isBlockedIpAddress(ip) {
-  if (typeof ip !== 'string' || !ip) return true
-  const clean = ip.split('%')[0].trim()
-  if (net.isIPv4(clean)) {
-    const parts = clean.split('.').map(Number)
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true
-    const [b0, b1, b2] = parts
-    // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10 (CGNAT), 127.0.0.0/8 (loopback)
-    if (b0 === 0 || b0 === 10 || b0 === 127) return true
-    if (b0 === 100 && (b1 & 0xc0) === 64) return true
-    // 169.254.0.0/16 (link-local), 172.16.0.0/12 (private)
-    if (b0 === 169 && b1 === 254) return true
-    if (b0 === 172 && b1 >= 16 && b1 <= 31) return true
-    // 192.0.0.0/24, 192.168.0.0/16 (private), 198.18.0.0/15 (benchmarking)
-    if (b0 === 192 && b1 === 0 && b2 === 0) return true
-    if (b0 === 192 && b1 === 168) return true
-    if (b0 === 198 && (b1 === 18 || b1 === 19)) return true
-    // 224.0.0.0/4 (multicast) & 240.0.0.0/4 (reserved/broadcast)
-    if (b0 >= 224) return true
-    return false
-  }
-  const raw = parseIpv6Bytes(clean)
-  if (!raw) return true
-  // :: (unspecified) or ::1 (loopback)
-  let allZeroPrefix = true
-  for (let i = 0; i < 15; i++) {
-    if (raw[i] !== 0) { allZeroPrefix = false; break }
-  }
-  if (allZeroPrefix && (raw[15] === 0 || raw[15] === 1)) return true
-  // IPv4-mapped ::ffff:a.b.c.d
-  let v4Mapped = true
-  for (let i = 0; i < 10; i++) {
-    if (raw[i] !== 0) { v4Mapped = false; break }
-  }
-  if (v4Mapped && raw[10] === 0xff && raw[11] === 0xff) {
-    return isBlockedIpAddress(`${raw[12]}.${raw[13]}.${raw[14]}.${raw[15]}`)
-  }
-  const b0 = raw[0]
-  const b1 = raw[1]
-  // fc00::/7 (Unique Local)
-  if ((b0 & 0xfe) === 0xfc) return true
-  // fe80::/10 (Link-Local) & fec0::/10 (Site-Local)
-  if (b0 === 0xfe && ((b1 & 0xc0) === 0x80 || (b1 & 0xc0) === 0xc0)) return true
-  // ff00::/8 (Multicast)
-  if (b0 === 0xff) return true
-  return false
-}
-
-/**
- * 构造建连前 DNS 解析校验包装器，拒绝解析到回环/私网/链路本地/ULA 等危险地址的域名，
- * 防止 DNS 重绑定或内网域名绕过白名单。
- */
-function createSafeLookup(baseLookup = dns.lookup, errorCode = 'AUDIO_URL_BLOCKED') {
-  return function safeLookup(hostname, options, callback) {
-    let opts = options
-    let cb = callback
-    if (typeof opts === 'function') {
-      cb = opts
-      opts = {}
-    }
-    const wantAll = Boolean(opts && opts.all)
-    baseLookup(hostname, { ...opts, all: true }, (err, addresses) => {
-      if (err) return cb(err)
-      const list = Array.isArray(addresses) ? addresses : []
-      if (!list.length) {
-        return cb(Object.assign(new Error(`${errorCode}：域名解析结果为空`), { code: errorCode }))
-      }
-      for (const item of list) {
-        if (!item || isBlockedIpAddress(item.address)) {
-          return cb(Object.assign(
-            new Error(`${errorCode}：禁止访问内网或回环地址 (${hostname})`),
-            { code: errorCode }
-          ))
-        }
-      }
-      if (wantAll) return cb(null, list)
-      return cb(null, list[0].address, list[0].family)
-    })
-  }
-}
+const isBlockedIpAddress = isBlockedIp
 
 /** 取歌曲封面图片（尽量高清）；没有 cover 或 cover 不在白名单时按歌名再搜一次 */
 async function coverBuffer(song) {
@@ -460,7 +345,11 @@ async function fetchBuffer(url, opts = {}) {
     const mod = isHttps ? https : http
     const reqOpts = { timeout: 30000 }
     if (!allowLoopback) {
-      reqOpts.lookup = createSafeLookup(opts._lookupForTest || dns.lookup, 'COVER_URL_BLOCKED')
+      reqOpts.lookup = createSafeLookup({
+        code: 'COVER_URL_BLOCKED',
+        message: 'COVER_URL_BLOCKED：不允许的封面地址（解析到内网或环回 IP）',
+        lookup: opts._lookupForTest,
+      })
     }
     const req = mod.get(url, reqOpts, (res) => {
       if (res.statusCode !== 200) {
@@ -538,11 +427,13 @@ function checkAudioContentType(ct) {
 const inflightDownloads = new Map()
 
 function downloadTo(url, filePath, onProgress, opts) {
-  if (typeof onProgress === 'object' && onProgress !== null && opts === undefined) {
-    opts = onProgress
-    onProgress = undefined
+  let progressCb = onProgress
+  let options = opts
+  if (typeof progressCb === 'object' && progressCb !== null && options === undefined) {
+    options = progressCb
+    progressCb = undefined
   }
-  const options = opts && typeof opts === 'object' ? opts : {}
+  options = options && typeof options === 'object' ? options : {}
   const allowLoopback = Boolean(options._allowLoopbackForTest)
   let u
   try {
@@ -562,7 +453,11 @@ function downloadTo(url, filePath, onProgress, opts) {
     const mod = isHttps ? https : http
     const reqOpts = { timeout: 60000 }
     if (!allowLoopback) {
-      reqOpts.lookup = createSafeLookup(options._lookupForTest || dns.lookup, 'AUDIO_URL_BLOCKED')
+      reqOpts.lookup = createSafeLookup({
+        code: 'AUDIO_URL_BLOCKED',
+        message: 'AUDIO_URL_BLOCKED：不允许的音频地址（解析到内网或环回 IP）',
+        lookup: options._lookupForTest,
+      })
     }
     let out = null
     let settled = false
@@ -623,7 +518,7 @@ function downloadTo(url, filePath, onProgress, opts) {
         if (got > MAX_DOWNLOAD_BYTES) {
           return fail(new Error('文件过大：已下载 ' + got + ' 字节，超过上限 ' + MAX_DOWNLOAD_BYTES + ' 字节'))
         }
-        if (onProgress && total) onProgress(got / total)
+        if (progressCb && total) progressCb(got / total)
       })
       res.on('error', fail)
       res.on('aborted', () => fail(new Error('下载不完整（aborted）：连接被提前关闭')))

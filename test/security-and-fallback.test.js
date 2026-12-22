@@ -1,6 +1,7 @@
 'use strict'
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const dns = require('node:dns')
 const fs = require('node:fs')
 const http = require('node:http')
 const os = require('node:os')
@@ -37,6 +38,10 @@ const {
   sidecarLrcPath,
 } = netapi
 const weapi = require('../lib/weapi')
+const {
+  isBlockedIp,
+  createSafeLookup,
+} = require('../lib/net-guard')
 
 function tmpDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'music-play-sec-'))
@@ -220,6 +225,146 @@ test('P1-5：isAllowedCoverUrl 与 fetchBuffer 防 SSRF、强制 HTTPS、非图�
   )
   const img = await fetchBuffer(`${base}/ok`, { _allowLoopbackForTest: true, maxBytes: 512 })
   assert.deepEqual(img, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+})
+
+test('SSRF DNS 校验：isBlockedIp 覆盖全部 IPv4/IPv6 保留与私网段，放行公网 IP', () => {
+  for (const blocked of [
+    '0.0.0.0',
+    '0.1.2.3',
+    '10.0.0.1',
+    '10.255.255.255',
+    '100.64.0.1',
+    '100.127.255.254',
+    '127.0.0.1',
+    '127.255.255.254',
+    '169.254.169.254',
+    '172.16.0.1',
+    '172.31.255.254',
+    '192.0.0.1',
+    '192.168.0.1',
+    '198.18.0.1',
+    '198.19.255.254',
+    '224.0.0.1',
+    '239.255.255.255',
+    '240.0.0.1',
+    '255.255.255.255',
+    '::',
+    '::1',
+    '[::1]',
+    'fc00::1',
+    'fd12:3456::1',
+    'fe80::1',
+    'fe80::1%eth0',
+    'ff02::1',
+    '::ffff:127.0.0.1',
+    '::ffff:10.0.0.1',
+    '::ffff:169.254.169.254',
+    '::ffff:7f00:1',
+    '',
+    'not-an-ip',
+  ]) {
+    assert.equal(isBlockedIp(blocked), true, `应拦截 IP ${blocked}`)
+  }
+
+  for (const allowed of [
+    '1.1.1.1',
+    '8.8.8.8',
+    '59.111.181.38',
+    '100.63.255.255',
+    '100.128.0.1',
+    '172.15.255.255',
+    '172.32.0.1',
+    '192.0.1.1',
+    '198.17.255.255',
+    '198.20.0.1',
+    '223.255.255.254',
+    '2606:4700:4700::1111',
+    '::ffff:8.8.8.8',
+  ]) {
+    assert.equal(isBlockedIp(allowed), false, `应放行公网 IP ${allowed}`)
+  }
+})
+
+test('SSRF DNS 绑定：fetchBuffer 与 downloadTo 拒绝白名单域名解析到回环/私网 IP 且零请求触达本地服务', async (t) => {
+  const PROBE_HOST = 'rebind-probe.126.net'
+  let loopbackHits = 0
+  const server = http.createServer((_req, res) => {
+    loopbackHits += 1
+    res.writeHead(200, { 'content-type': 'image/jpeg' })
+    res.end(Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+  })
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+
+  const origLookup = dns.lookup
+  const origPromisesLookup = dns.promises.lookup
+  let mockRecords = [{ address: '127.0.0.1', family: 4 }]
+
+  t.after(() => {
+    dns.lookup = origLookup
+    dns.promises.lookup = origPromisesLookup
+  })
+
+  dns.lookup = (hostname, options, cb) => {
+    const callback = typeof options === 'function' ? options : cb
+    const opts = typeof options === 'function' ? {} : (options || {})
+    if (hostname === PROBE_HOST) {
+      if (opts.all) return process.nextTick(() => callback(null, mockRecords))
+      return process.nextTick(() => callback(null, mockRecords[0].address, mockRecords[0].family))
+    }
+    return origLookup.call(dns, hostname, options, cb)
+  }
+  dns.promises.lookup = async (hostname, options) => {
+    if (hostname === PROBE_HOST) {
+      return options && options.all ? mockRecords : mockRecords[0]
+    }
+    return origPromisesLookup.call(dns.promises, hostname, options)
+  }
+
+  // 1. rebind-probe.126.net -> 127.0.0.1 必须被 fetchBuffer 拒绝，且 0 次触达本地 server
+  const probeUrl = `https://${PROBE_HOST}:${port}/cover.jpg`
+  await assert.rejects(fetchBuffer(probeUrl), /COVER_URL_BLOCKED/)
+  assert.equal(loopbackHits, 0, 'fetchBuffer 绝不能向回环地址发起任何 HTTP 请求')
+
+  // 2. ::1 / 169.254.169.254 / 10.0.0.1 / ::ffff:127.0.0.1 / 混合公网+私网记录全部在建连前拒绝
+  const cases = [
+    [{ address: '::1', family: 6 }],
+    [{ address: '169.254.169.254', family: 4 }],
+    [{ address: '10.0.0.1', family: 4 }],
+    [{ address: '::ffff:127.0.0.1', family: 6 }],
+    [{ address: '59.111.181.38', family: 4 }, { address: '127.0.0.1', family: 4 }],
+  ]
+  for (const records of cases) {
+    mockRecords = records
+    await assert.rejects(fetchBuffer(probeUrl), /COVER_URL_BLOCKED/)
+  }
+  assert.equal(loopbackHits, 0)
+
+  // 3. downloadTo 同样拒绝回环 IP 字面量与解析到 127.0.0.1 的域名
+  const dir = tmpDir(t)
+  const outFile = path.join(dir, 'rebind.mp3')
+  mockRecords = [{ address: '127.0.0.1', family: 4 }]
+  await assert.rejects(downloadTo(`https://127.0.0.1:${port}/a.mp3`, outFile), /AUDIO_URL_BLOCKED/)
+  await assert.rejects(downloadTo(`https://${PROBE_HOST}:${port}/a.mp3`, outFile), /AUDIO_URL_BLOCKED/)
+  assert.equal(loopbackHits, 0, 'downloadTo 绝不能向回环地址发起任何 HTTP 请求')
+  assert.equal(fs.existsSync(outFile), false)
+
+  // 4. createSafeLookup 兼容 options.all === true 与单地址回调两种模式
+  mockRecords = [
+    { address: '59.111.181.38', family: 4 },
+    { address: '2606:4700:4700::1111', family: 6 },
+  ]
+  const safeLookup = createSafeLookup({ code: 'COVER_URL_BLOCKED' })
+  const allRes = await new Promise((resolve, reject) => {
+    safeLookup(PROBE_HOST, { all: true }, (err, list) => (err ? reject(err) : resolve(list)))
+  })
+  assert.deepEqual(allRes, mockRecords)
+
+  const singleRes = await new Promise((resolve, reject) => {
+    safeLookup(PROBE_HOST, { family: 4 }, (err, addr, fam) => (err ? reject(err) : resolve({ addr, fam })))
+  })
+  assert.deepEqual(singleRes, { addr: '59.111.181.38', fam: 4 })
 })
 
 test('P2-12：曲库根为盘符根/系统根时 _isInside 放行根下音频文件', () => {

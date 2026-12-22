@@ -55,7 +55,7 @@ test('HTTPS 传输安全防线：禁止明文 HTTP（Manifest / CSP / BridgeNet 
   }
 
   const bridgeNet = fs.readFileSync(path.join(JAVA_DIR, 'BridgeNet.java'), 'utf8')
-  const validateBlock = bridgeNet.match(/static\s+URL\s+validateUrl\s*\([\s\S]*?^\s{4}\}/m)
+  const validateBlock = bridgeNet.match(/static\s+ValidatedTarget\s+validateUrl\s*\(\s*String\s+urlStr\s*\)\s*throws\s+IOException\s*\{[\s\S]*?^\s{4}\}/m)
   assert.ok(validateBlock, 'BridgeNet.java 应定义 validateUrl')
   assert.match(validateBlock[0], /!"https"\.equals\(proto\)/)
   assert.doesNotMatch(validateBlock[0], /"http"\.equals\(proto\)/)
@@ -315,4 +315,21 @@ test('WebView 行为回归：异步加载、过期响应丢弃、嵌套目录恢
   assert.equal(counts.listAsync, 1)
   assert.equal(counts.infoSync, 0, 'manualRescan 不应调用同步 storageInfo()')
   assert.equal(counts.infoAsync, 1)
+})
+
+test('Android SSRF 防重绑定契约：BridgeNet.validateUrl 返回已校验 IP 且 configureConn 绑定 IP 并保留 TLS SNI 与域名校验', () => {
+  const bridgeNet = fs.readFileSync(path.join(JAVA_DIR, 'BridgeNet.java'), 'utf8')
+  // 1. validateUrl 返回包含 URL 与 InetAddress[] 的 ValidatedTarget
+  assert.match(bridgeNet, /static\s+final\s+class\s+ValidatedTarget\b/)
+  assert.match(bridgeNet, /static\s+ValidatedTarget\s+validateUrl\s*\(\s*String\s+urlStr\s*\)/)
+  // 2. configureConn 构造绑定 IP 的 pinnedUrl 并设置原始 Host 头，避免二次 DNS 解析
+  assert.match(bridgeNet, /buildPinnedUrl\s*\(\s*target\s*,\s*pinned\s*\)/)
+  assert.match(bridgeNet, /c\.setRequestProperty\s*\(\s*"Host"\s*,\s*formatHostHeader\s*\(/)
+  // 3. HTTPS 连接使用自定义 PinnedSSLSocketFactory（保留 SNI）+ 默认 HostnameVerifier（校验原始域名）
+  assert.match(bridgeNet, /class\s+PinnedSSLSocketFactory\s+extends\s+SSLSocketFactory/)
+  assert.match(bridgeNet, /new\s+SNIHostName\s*\(\s*originalHost\s*\)/)
+  assert.match(bridgeNet, /httpsConn\.setSSLSocketFactory\s*\(\s*new\s+PinnedSSLSocketFactory\s*\(/)
+  assert.match(bridgeNet, /HttpsURLConnection\.getDefaultHostnameVerifier\s*\(\s*\)\.verify\s*\(\s*target\.host\s*,\s*session\s*\)/)
+  // 4. 重定向解析基于原始 target.url，避免相对路径丢失原始域名
+  assert.match(bridgeNet, /new\s+URL\s*\(\s*target\.url\s*,\s*loc\.trim\s*\(\s*\)\s*\)/)
 })
