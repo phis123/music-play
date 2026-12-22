@@ -23,11 +23,19 @@ const {
   parseId3v2Tags,
   fallbackReadMp3Meta,
 } = require('../lib/loudness')
+const netapi = require('../netapi')
 const {
   isAllowedCoverUrl,
+  isAllowedAudioUrl,
+  isAllowedNeteaseUrl,
+  isBlockedIpAddress,
   fetchBuffer,
+  downloadTo,
+  downloadVoice,
+  trackUrl,
   sidecarLrcPath,
-} = require('../netapi')
+} = netapi
+const weapi = require('../lib/weapi')
 
 function tmpDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'music-play-sec-'))
@@ -219,4 +227,162 @@ test('MpegContentError 兜底：纯 JS 解析 ID3v2.3 标签 + MPEG 帧估算时
   const syncGain = estimateFileGainDbSync(mp3Path)
   const asyncGain = await estimateFileGainDb(mp3Path)
   assert.equal(asyncGain, syncGain)
+})
+
+test('SSRF 防护：isAllowedAudioUrl / isBlockedIpAddress / downloadTo 拦截非白名单与危险 IP', async (t) => {
+  // 允许合法网易云音频 CDN 域名
+  for (const ok of [
+    'https://m7.music.126.net/20260101/abc/track.mp3',
+    'http://m801.music.126.net/20260101/abc/track.flac',
+    'https://music.163.com/song/media/outer/url?id=123.mp3',
+    'https://nos.netease.com/music/audio.mp3',
+    'https://nos-jd.163yun.com/music/audio.mp3',
+    'https://cdn.127.net/audio.mp3',
+  ]) {
+    assert.equal(isAllowedAudioUrl(ok), true, `应允许 ${ok}`)
+    assert.equal(isAllowedNeteaseUrl(ok), true, `应允许 ${ok}`)
+  }
+
+  // 拒绝回环、私网、云元数据、localhost、file://、带 userinfo 与任意外域
+  const dir = tmpDir(t)
+  for (const bad of [
+    'http://127.0.0.1:3300/audio.mp3',
+    'http://localhost:8080/audio.mp3',
+    'http://[::1]:3000/audio.mp3',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://10.0.0.1/internal.mp3',
+    'http://172.16.0.1/internal.mp3',
+    'http://192.168.1.1/admin.mp3',
+    'file:///etc/passwd',
+    'file:///C:/Windows/win.ini',
+    'https://user:pass@m7.music.126.net/audio.mp3',
+    'https://evil.example.com/audio.mp3',
+  ]) {
+    assert.equal(isAllowedAudioUrl(bad), false, `应拒绝 ${bad}`)
+    const target = path.join(dir, 'blocked.mp3')
+    await assert.rejects(
+      downloadTo(bad, target),
+      (err) => err && err.code === 'AUDIO_URL_BLOCKED',
+      `downloadTo 应以 AUDIO_URL_BLOCKED 拒绝 ${bad}`
+    )
+    assert.equal(fs.existsSync(target), false, '被拦截的下载不得创建目标文件')
+  }
+
+  // IP 地址段校验（对齐 Android BridgeNet.java）
+  for (const blockedIp of [
+    '0.0.0.0',
+    '10.1.2.3',
+    '100.64.0.1',
+    '100.127.255.254',
+    '127.0.0.1',
+    '169.254.169.254',
+    '172.16.0.1',
+    '172.31.255.255',
+    '192.0.0.1',
+    '192.168.0.1',
+    '198.18.0.1',
+    '224.0.0.1',
+    '240.0.0.1',
+    '::',
+    '::1',
+    'fc00::1',
+    'fd12:3456::1',
+    'fe80::1',
+    'ff02::1',
+    '::ffff:127.0.0.1',
+    '::ffff:169.254.169.254',
+    '::ffff:10.0.0.1',
+  ]) {
+    assert.equal(isBlockedIpAddress(blockedIp), true, `应拦截 IP ${blockedIp}`)
+  }
+  for (const publicIp of [
+    '1.1.1.1',
+    '8.8.8.8',
+    '59.111.181.38',
+    '100.63.255.255',
+    '100.128.0.1',
+    '172.15.255.255',
+    '172.32.0.1',
+    '2001:4860:4860::8888',
+    '::ffff:8.8.8.8',
+  ]) {
+    assert.equal(isBlockedIpAddress(publicIp), false, `应放行公网 IP ${publicIp}`)
+  }
+
+  // DNS 解析到危险 IP（防 DNS 重绑定）：即使域名在白名单内也必须在建连前拦截
+  for (const resolved of [
+    [{ address: '127.0.0.1', family: 4 }],
+    [{ address: '169.254.169.254', family: 4 }],
+    [{ address: '10.0.0.5', family: 4 }],
+    [{ address: '100.64.1.2', family: 4 }],
+    [{ address: '::1', family: 6 }],
+    [{ address: 'fc00::1', family: 6 }],
+    [{ address: '::ffff:127.0.0.1', family: 6 }],
+    [{ address: '59.111.181.38', family: 4 }, { address: '127.0.0.1', family: 4 }],
+  ]) {
+    const fakeLookup = (_host, _opts, cb) => cb(null, resolved)
+    const target = path.join(dir, 'dns-blocked.mp3')
+    await assert.rejects(
+      downloadTo('http://m7.music.126.net/song.mp3', target, { _lookupForTest: fakeLookup }),
+      (err) => err && err.code === 'AUDIO_URL_BLOCKED'
+    )
+    assert.equal(fs.existsSync(target), false)
+  }
+
+  // 3xx 重定向直接拒绝，不跟随跳转到任意目标
+  const redirBase = await serve(t, (_req, res) => {
+    res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' })
+    res.end()
+  })
+  await assert.rejects(
+    downloadTo(`${redirBase}/redirect`, path.join(dir, 'redir.mp3'), { _allowLoopbackForTest: true }),
+    /HTTP 302/
+  )
+})
+
+test('SSRF 防护端到端：downloadVoice 与 trackUrl 拦截回环地址且零请求触达监听器', async (t) => {
+  const libDir = tmpDir(t)
+  const receivedRequests = []
+  const canary = Buffer.alloc(2048, 0x41)
+  const base = await serve(t, (req, res) => {
+    receivedRequests.push(req.url)
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': canary.length,
+    })
+    res.end(canary)
+  })
+  const probeUrl = `${base}/ssrf-probe`
+
+  const origPostWeapi = weapi.postWeapi
+  t.after(() => { weapi.postWeapi = origPostWeapi })
+  weapi.postWeapi = async () => ({
+    data: [{ url: probeUrl, br: 128000, size: 2048 }],
+  })
+
+  await assert.rejects(
+    downloadVoice({
+      voice: { mainTrackId: 999999, title: 'ssrf-test' },
+      song: { name: 'ssrf-test' },
+      dir: libDir,
+    }),
+    (err) => err && err.code === 'AUDIO_URL_BLOCKED'
+  )
+
+  await assert.rejects(
+    trackUrl(999999),
+    (err) => err && err.code === 'AUDIO_URL_BLOCKED'
+  )
+
+  assert.equal(receivedRequests.length, 0, '任何被拦截的音频地址都不得发出回环请求')
+  assert.deepEqual(fs.readdirSync(libDir), [], '被拦截的下载不得在曲库目录写入文件')
+
+  // 确认合法的空 URL（如 VIP 限制）仍按既有行为返回空串/提示，不误报 AUDIO_URL_BLOCKED
+  weapi.postWeapi = async () => ({ data: [{ url: null, br: 0, size: 0 }] })
+  assert.equal(await trackUrl(999999), '')
+
+  // 确认合法网易云音频 URL 仍可正常返回
+  const validUrl = 'https://m7.music.126.net/20260101/test/song.mp3'
+  weapi.postWeapi = async () => ({ data: [{ url: validUrl, br: 320000, size: 4096 }] })
+  assert.equal(await trackUrl(999999), validUrl)
 })
