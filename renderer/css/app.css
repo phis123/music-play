@@ -1016,6 +1016,8 @@ button:disabled {
   border-radius: var(--r-md);
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-std);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 54px;
 }
 .track-row:hover { background: var(--bg-surface); }
 .track-row.active {
@@ -1943,6 +1945,8 @@ dialog.sheet-dlg.is-modal .sheet-panel {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 9px 10px; border-radius: var(--r-sm); cursor: pointer;
   transition: background var(--dur-fast) var(--ease-std);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 54px;
 }
 .q-item:hover { background: var(--bg-hover); }
 .q-item.cur { background: var(--accent-soft); }

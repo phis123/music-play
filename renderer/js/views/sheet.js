@@ -1,9 +1,10 @@
 /**
  * views/sheet.js — 播放队列抽屉与换声源弹窗
  */
-import { $, audio, cleanTitle, esc, fmt, fmtPlays, ico, safeCssUrl } from '../core/dom.js'
+import { $, audio, cleanTitle, esc, fmt, fmtPlays, ico, MODE_ICONS, safeCssUrl } from '../core/dom.js'
 import { state } from '../core/state.js'
 import { toast } from '../core/ui.js'
+import { cancelQueueChunks, getQueueChunkToken, nextQueueChunkToken } from '../core/nav.js'
 import { coverCache } from '../library/cover.js'
 import { stopPreview } from '../library/search.js'
 import { firstArtistClean } from '../library/import.js'
@@ -143,19 +144,9 @@ export function sheetDialogHtml() {
     const modeIcon = state.mode === 'shuffle' ? 'shuffle' : state.mode === 'one' ? 'repeat-one' : 'repeat'
     const modeText = state.mode === 'shuffle' ? '随机播放' : state.mode === 'one' ? '单曲循环' : '顺序循环'
     const paused = !audio || audio.paused
-    const items = state.queuePaths.map((p, i) => {
-      const t = trackByPath(p)
-      if (!t) return ''
-      const isCur = i === state.qPos
-      const eq = isCur ? `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>` : ''
-      return `<div class="q-item${isCur ? ' cur' : ''}" data-q-jump="${i}">
-        <div class="q-item-main">
-          <div class="q-item-title">${eq}<span class="tnum">${i + 1}.</span> ${esc(cleanTitle(t.title))}</div>
-          <div class="q-item-sub">${esc(t.artist || '未知艺人')} · <span class="tnum">${fmt(t.duration || 0)}</span></div>
-        </div>
-        <button class="q-item-rm" data-q-rm="${i}" title="从队列移除">${ico('close', 'ic--xs')}</button>
-      </div>`
-    }).join('')
+    const firstSlice = state.queuePaths.slice(0, QUEUE_FIRST_CHUNK)
+    _queueMountedOffset = firstSlice.length
+    const items = firstSlice.map((p, i) => queueItemHtml(p, i, paused)).join('')
     return `<div class="sheet-panel">
       <div class="sheet-head-row">
         <div class="sheet-title">播放队列 <span class="tnum">(${state.queuePaths.length})</span></div>
@@ -263,17 +254,179 @@ export function sheetDialogHtml() {
 }
 
 
-export function renderSheetDialog() {
+const QUEUE_FIRST_CHUNK = 40
+const QUEUE_NEXT_CHUNK = 50
+const QUEUE_FRAME_BUDGET_MS = 12
+let _queueMountedOffset = 0
+
+function queueItemHtml(p, i, paused) {
+  const t = trackByPath(p)
+  if (!t) return ''
+  const isCur = i === state.qPos
+  const eq = isCur ? `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>` : ''
+  return `<div class="q-item${isCur ? ' cur' : ''}" data-q-jump="${i}">
+    <div class="q-item-main">
+      <div class="q-item-title">${eq}<span class="tnum">${i + 1}.</span> ${esc(cleanTitle(t.title))}</div>
+      <div class="q-item-sub">${esc(t.artist || '未知艺人')} · <span class="tnum">${fmt(t.duration || 0)}</span></div>
+    </div>
+    <button class="q-item-rm" data-q-rm="${i}" title="从队列移除">${ico('close', 'ic--xs')}</button>
+  </div>`
+}
+
+
+export async function mountQueueRowsChunked(opts = {}) {
+  const token = nextQueueChunkToken()
+  if (state.sheetKind !== 'queue') return
+  if (state.queuePaths.length <= _queueMountedOffset) return
+  let scrolledToCur = !opts.scrollToCur || (state.qPos >= 0 && state.qPos < _queueMountedOffset)
+  await new Promise((resolve) => requestAnimationFrame(resolve))
+  if (token !== getQueueChunkToken() || state.sheetKind !== 'queue') return
+  let deadline = performance.now() + QUEUE_FRAME_BUDGET_MS
+  while (_queueMountedOffset < state.queuePaths.length) {
+    if (token !== getQueueChunkToken() || state.sheetKind !== 'queue') return
+    const box = document.getElementById('qListBox')
+    if (!box) return
+    const start = _queueMountedOffset
+    const end = Math.min(start + QUEUE_NEXT_CHUNK, state.queuePaths.length)
+    const paused = !audio || audio.paused
+    let html = ''
+    for (let i = start; i < end; i++) {
+      html += queueItemHtml(state.queuePaths[i], i, paused)
+    }
+    if (html) box.insertAdjacentHTML('beforeend', html)
+    _queueMountedOffset = end
+    if (!scrolledToCur && state.qPos >= 0 && _queueMountedOffset > state.qPos) {
+      scrolledToCur = true
+      const curEl = box.querySelector('.q-item.cur')
+      if (curEl && curEl.scrollIntoView) curEl.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    }
+    if (_queueMountedOffset < state.queuePaths.length && performance.now() >= deadline) {
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      deadline = performance.now() + QUEUE_FRAME_BUDGET_MS
+    }
+  }
+}
+
+
+export function patchQueueMode() {
+  if (state.sheetKind !== 'queue') return
+  const btn = document.querySelector('#sheetDlg [data-q-mode]')
+  if (!btn) return
+  const modeText = state.mode === 'shuffle' ? '随机播放' : state.mode === 'one' ? '单曲循环' : '顺序循环'
+  const href = MODE_ICONS[state.mode] || MODE_ICONS.loop
+  const use = btn.querySelector('use')
+  if (use) use.setAttribute('href', href)
+  const span = btn.querySelector('span')
+  if (span) span.textContent = modeText
+}
+
+
+export function patchQueueCount() {
+  if (state.sheetKind !== 'queue') return
+  const cnt = document.querySelector('#sheetDlg .sheet-title .tnum')
+  if (cnt) cnt.textContent = `(${state.queuePaths.length})`
+}
+
+
+export function patchQueueActive() {
+  if (state.sheetKind !== 'queue') return
+  const box = document.getElementById('qListBox')
+  if (!box) return
+  const paused = !audio || audio.paused
+  const targetIdx = String(state.qPos)
+  box.querySelectorAll('.q-item.cur').forEach((el) => {
+    if (el.dataset.qJump !== targetIdx) {
+      el.classList.remove('cur')
+      el.querySelector('.eq-bars')?.remove()
+    }
+  })
+  if (state.qPos < 0) return
+  const curEl = box.querySelector(`.q-item[data-q-jump="${state.qPos}"]`)
+  if (!curEl) return
+  curEl.classList.add('cur')
+  const titleEl = curEl.querySelector('.q-item-title')
+  if (titleEl) {
+    const oldEq = titleEl.querySelector('.eq-bars')
+    if (!oldEq) {
+      titleEl.insertAdjacentHTML('afterbegin', `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>`)
+    } else {
+      oldEq.classList.toggle('paused', paused)
+    }
+  }
+}
+
+
+function reindexQueueSiblings(startSib, startIdx, token) {
+  let sib = startSib
+  let idx = startIdx
+  let count = 0
+  while (sib) {
+    if (sib.classList && sib.classList.contains('q-item')) {
+      sib.dataset.qJump = String(idx)
+      const rmBtn = sib.lastElementChild
+      if (rmBtn && rmBtn.dataset && rmBtn.dataset.qRm !== undefined) rmBtn.dataset.qRm = String(idx)
+      else {
+        const fb = sib.querySelector('[data-q-rm]')
+        if (fb) fb.dataset.qRm = String(idx)
+      }
+      const numEl = sib.querySelector('.q-item-title .tnum')
+      if (numEl) numEl.textContent = `${idx + 1}.`
+      idx++
+      count++
+      if (count >= 60 && sib.nextElementSibling) {
+        const nextSib = sib.nextElementSibling
+        requestAnimationFrame(() => {
+          if (token !== getQueueChunkToken() || state.sheetKind !== 'queue') return
+          reindexQueueSiblings(nextSib, idx, token)
+        })
+        return
+      }
+    }
+    sib = sib.nextElementSibling
+  }
+}
+
+
+export function patchQueueRemove(rmIdx) {
+  if (state.sheetKind !== 'queue') return
+  patchQueueCount()
+  const box = document.getElementById('qListBox')
+  if (!box) return
+  if (!state.queuePaths.length) {
+    cancelQueueChunks()
+    _queueMountedOffset = 0
+    box.innerHTML = '<div class="search-hint">播放队列为空</div>'
+    return
+  }
+  if (rmIdx >= 0 && rmIdx < _queueMountedOffset) {
+    _queueMountedOffset = Math.max(0, _queueMountedOffset - 1)
+  }
+  const row = box.querySelector(`.q-item[data-q-jump="${rmIdx}"]`)
+  if (row) {
+    const firstSib = row.nextElementSibling
+    row.remove()
+    if (firstSib) reindexQueueSiblings(firstSib, rmIdx, getQueueChunkToken())
+  }
+  patchQueueActive()
+}
+
+
+export function renderSheetDialog(opts = {}) {
   const dlg = $('#sheetDlg')
   if (!dlg || !state.sheetKind) return
+  cancelQueueChunks()
   dlg.classList.toggle('is-drawer', state.sheetKind === 'queue')
   dlg.classList.toggle('is-modal', state.sheetKind !== 'queue')
   dlg.innerHTML = sheetDialogHtml()
   if (!dlg.open) dlg.showModal()
+  if (state.sheetKind === 'queue' && state.queuePaths.length > QUEUE_FIRST_CHUNK) {
+    mountQueueRowsChunked(opts)
+  }
 }
 
 
 export function closeSheetDialog() {
+  cancelQueueChunks()
   const dlg = $('#sheetDlg')
   if (state.sheetKind === 'source' && state.srcSwitch.prevId) {
     restoreSourceOriginal()
@@ -285,7 +438,7 @@ export function closeSheetDialog() {
 
 export function openQueueDialog() {
   state.sheetKind = 'queue'
-  renderSheetDialog()
+  renderSheetDialog({ scrollToCur: true })
   setTimeout(() => {
     const curEl = document.querySelector('#qListBox .q-item.cur')
     if (curEl && curEl.scrollIntoView) curEl.scrollIntoView({ block: 'center', behavior: 'smooth' })

@@ -10,7 +10,7 @@ import { loadCover, setCover } from '../library/cover.js'
 import { stopPreview } from '../library/search.js'
 import { analyzeTrackLoudness, applyCurrentTrackGain, prefetchNextTrackLoudness } from './audio.js'
 import { measureLeadSilence, renderLpMiniPanel, renderLyrics, syncLyrics, updateOffsetChip } from './lyrics.js'
-import { renderSheetDialog } from '../views/sheet.js'
+import { patchQueueActive, patchQueueMode } from '../views/sheet.js'
 import { pickNextShuffleIndex } from '../app.js'
 
 export async function playPath(p) {
@@ -57,7 +57,7 @@ export function setPlayMode(mode) {
   try { localStorage.setItem('desk:mode', mode) } catch { }
   paintPlayMode()
   savePlayerSession()
-  if (state.sheetKind === 'queue') renderSheetDialog()
+  if (state.sheetKind === 'queue') patchQueueMode()
 }
 
 
@@ -392,7 +392,7 @@ export async function playTrack(t, i, opts = {}) {
     if (typeof extractAmbientColor === 'function') extractAmbientColor(url, t.path)
   })
 
-  if (state.sheetKind === 'queue') renderSheetDialog()
+  if (state.sheetKind === 'queue') patchQueueActive()
   renderActiveRowInView()
 
   state.lines = []

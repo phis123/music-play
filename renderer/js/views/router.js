@@ -11,11 +11,11 @@ import { observeCovers } from '../library/cover.js'
 import { deleteTrack, fixCovers, pickRoot, rescan } from '../library/scan.js'
 import { bindHomeBodyEvents, doSearch, search, stopPreview, updateHomeSearchBody, viewHome } from '../library/search.js'
 import { doImportParse, firstArtistClean, imp, importAll, importInlineSearch, importRekw, importSwap, matchAllImport, mountImportRowsChunked, refreshOpenImpPanel, scheduleSaveImpState, updateSingleImpRow, viewImport } from '../library/import.js'
-import { healthFixAll, viewHealth } from '../library/health.js'
+import { healthFixAll, mountHealthRowsChunked, updateHealthTabBody, viewHealth } from '../library/health.js'
 import { analyzeAllUncachedLoudness, applyCurrentTrackGain } from '../player/audio.js'
 import { paintPlayMode, play, playNextInsert, playPath, playTrack, setPlayMode } from '../player/queue.js'
 import { applyLyricsStyle, openLyrics } from '../player/lyrics.js'
-import { bindListBodyEvents, currentListBaseTracks, deletePlaylist, filterAndSortTracks, mountListRowsChunked, openAddMenu, renderSidebar, toggleFav, updateListBody, viewLiked, viewLocal, viewPlaylist, viewRecent } from './lists.js'
+import { bindListBodyEvents, currentListBaseTracks, deletePlaylist, filterAndSortTracks, mountListRowsChunked, openAddMenu, patchSidebarPlaylistCount, removePlaylistTrackInView, renderSidebar, toggleFav, updateListBody, viewLiked, viewLocal, viewPlaylist, viewRecent } from './lists.js'
 import { viewSettings } from './settings.js'
 
 
@@ -108,10 +108,11 @@ export function bindRowActions() {
       const v = getPlaylists()
       const p2 = v.find((x) => x.id === id)
       if (p2) {
-        p2.tracks = p2.tracks.filter((x) => x.path !== plRm.dataset.plrmPath)
+        const rmPath = plRm.dataset.plrmPath
+        p2.tracks = p2.tracks.filter((x) => x.path !== rmPath)
         savePlaylists(v)
-        renderSidebar()
-        render()
+        patchSidebarPlaylistCount(id, p2.tracks.length)
+        removePlaylistTrackInView(p2, rmPath, plRm.closest('.track-row'))
       }
       return
     }
@@ -166,7 +167,7 @@ export function bindRowActions() {
     if (hTab) {
       e.stopPropagation()
       state.healthTab = hTab.dataset.healthTab || 'dup'
-      render()
+      updateHealthTabBody()
       return
     }
     if (e.target.closest('#btnHealthFixAll')) {
@@ -334,6 +335,7 @@ export function render() {
   $('#view').innerHTML = fn()
   $('#view').scrollTop = 0
   if (hash === '#/import') mountImportRowsChunked()
+  if (hash === '#/health') mountHealthRowsChunked()
   if (hash.startsWith('#/playlist/') || hash === '#/recent' || hash === '#/liked' || hash === '#/local') {
     mountListRowsChunked()
   }

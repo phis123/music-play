@@ -1,24 +1,49 @@
 /**
  * library/health.js — 曲库体检（重复/缺歌词/缺标签/异常短音频）与一键修复
  */
-import { $, cleanTitle, esc, ico } from '../core/dom.js'
+import { $, $$, cleanTitle, esc, ico } from '../core/dom.js'
 import { getTrackIndex, state } from '../core/state.js'
 import { finishTask, recordTaskError, startTask, stepTask } from '../core/task.js'
-import { waitNavYield } from '../core/nav.js'
-import { coverCache } from './cover.js'
+import { getSongChunkToken, nextSongChunkToken, waitNavYield } from '../core/nav.js'
+import { coverCache, observeCovers } from './cover.js'
 import { rescan } from './scan.js'
 import { trackRowHtml } from '../views/lists.js'
 import { normKey } from '../views/sheet.js'
 import { render } from '../views/router.js'
 
 
+const HEALTH_FIRST_CHUNK = 40
+const HEALTH_NEXT_CHUNK = 50
+const HEALTH_FRAME_BUDGET_MS = 12
+const HEALTH_DESC_MAP = {
+  dup: '同名或高度相似的本地音频文件，可对比时长/码率后清理多余副本',
+  lrc: '尚未匹配到旁挂 .lrc 歌词的曲目，可点右上角「一键补齐缺失歌词与封面」',
+  meta: '缺少歌手标签或码率低于 128kbps 的曲目，可播放后点「换源」替换为高音质版本',
+  short: '时长不足 25 秒的音频（可能是试听片段或损坏文件），可播放后点「换源」重下',
+}
+
+let _healthCacheRef = null
+let _healthCacheLen = -1
+let _healthCacheVal = null
+let _pendingHealthRows = []
+
+export function invalidateHealthCache() {
+  _healthCacheRef = null
+  _healthCacheLen = -1
+  _healthCacheVal = null
+}
+
 export function analyzeLibraryHealth() {
+  const arr = state.tracks
+  if (_healthCacheVal && arr === _healthCacheRef && arr.length === _healthCacheLen) {
+    return _healthCacheVal
+  }
   const byKey = new Map()
   const dupSet = new Set()
   const noLrc = []
   const noMeta = []
   const shortClips = []
-  for (const t of state.tracks) {
+  for (const t of arr) {
     const k = normKey(cleanTitle(t.title))
     if (k) {
       if (!byKey.has(k)) byKey.set(k, [])
@@ -35,7 +60,77 @@ export function analyzeLibraryHealth() {
       group.forEach((x) => { if (!dupSet.has(x.path)) { dupSet.add(x.path); dups.push(x) } })
     }
   }
-  return { dups, noLrc, noMeta, shortClips }
+  const res = { dups, noLrc, noMeta, shortClips }
+  _healthCacheRef = arr
+  _healthCacheLen = arr.length
+  _healthCacheVal = res
+  return res
+}
+
+
+function getHealthTabList(h, tab) {
+  return tab === 'dup' ? h.dups : tab === 'lrc' ? h.noLrc : tab === 'meta' ? h.noMeta : h.shortClips
+}
+
+
+function renderHealthSliceHtml(slice, startOffset) {
+  return slice.map((t, k) => trackRowHtml(t, getTrackIndex(t.path), startOffset + k + 1)).join('')
+}
+
+
+function renderHealthListBodyHtml(curList) {
+  _pendingHealthRows = curList || []
+  if (!_pendingHealthRows.length) {
+    return `<div class="empty-state">
+      <div class="empty-medallion">${ico('check', 'ic--lg')}</div>
+      <div class="empty-title">这一项没有发现问题</div>
+      <div class="empty-desc">曲库状态非常健康</div>
+    </div>`
+  }
+  const firstSlice = _pendingHealthRows.slice(0, HEALTH_FIRST_CHUNK)
+  return `<div class="tracklist" id="healthTrackList">${renderHealthSliceHtml(firstSlice, 0)}</div>`
+}
+
+
+export async function mountHealthRowsChunked() {
+  const token = nextSongChunkToken()
+  const list = _pendingHealthRows
+  if (!list || list.length <= HEALTH_FIRST_CHUNK) return
+  await new Promise((resolve) => requestAnimationFrame(resolve))
+  if (token !== getSongChunkToken()) return
+  let offset = HEALTH_FIRST_CHUNK
+  let deadline = performance.now() + HEALTH_FRAME_BUDGET_MS
+  while (offset < list.length) {
+    if (token !== getSongChunkToken()) return
+    const box = document.getElementById('healthTrackList')
+    if (!box) return
+    const slice = list.slice(offset, offset + HEALTH_NEXT_CHUNK)
+    if (!slice.length) break
+    box.insertAdjacentHTML('beforeend', renderHealthSliceHtml(slice, offset))
+    observeCovers(box)
+    offset += slice.length
+    if (offset < list.length && performance.now() >= deadline) {
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      deadline = performance.now() + HEALTH_FRAME_BUDGET_MS
+    }
+  }
+}
+
+
+export function updateHealthTabBody() {
+  const body = $('#healthListBody')
+  if (!body) { render(); return }
+  const h = analyzeLibraryHealth()
+  const tab = state.healthTab || 'dup'
+  const curList = getHealthTabList(h, tab)
+  $$('.health-stat[data-health-tab]').forEach((el) => {
+    el.classList.toggle('on', el.dataset.healthTab === tab)
+  })
+  const descEl = $('#healthTabDesc')
+  if (descEl) descEl.textContent = HEALTH_DESC_MAP[tab] || ''
+  body.innerHTML = renderHealthListBodyHtml(curList)
+  observeCovers(body)
+  mountHealthRowsChunked()
 }
 
 
@@ -48,13 +143,7 @@ export function viewHealth() {
     ['meta', '缺歌手/低码率', h.noMeta.length],
     ['short', '异常短音频(<25s)', h.shortClips.length],
   ]
-  const curList = tab === 'dup' ? h.dups : tab === 'lrc' ? h.noLrc : tab === 'meta' ? h.noMeta : h.shortClips
-  const descMap = {
-    dup: '同名或高度相似的本地音频文件，可对比时长/码率后清理多余副本',
-    lrc: '尚未匹配到旁挂 .lrc 歌词的曲目，可点右上角「一键补齐缺失歌词与封面」',
-    meta: '缺少歌手标签或码率低于 128kbps 的曲目，可播放后点「换源」替换为高音质版本',
-    short: '时长不足 25 秒的音频（可能是试听片段或损坏文件），可播放后点「换源」重下',
-  }
+  const curList = getHealthTabList(h, tab)
   return `<div class="health-wrap">
     <div class="page-head">
       <div>
@@ -72,14 +161,8 @@ export function viewHealth() {
           <div class="health-stat-label">${lbl}</div>
         </div>`).join('')}
     </div>
-    <div class="page-sub" style="margin-bottom:12px">${descMap[tab] || ''}</div>
-    ${curList.length
-      ? `<div class="tracklist">${curList.map((t, i) => trackRowHtml(t, getTrackIndex(t.path), i + 1)).join('')}</div>`
-      : `<div class="empty-state">
-          <div class="empty-medallion">${ico('check', 'ic--lg')}</div>
-          <div class="empty-title">这一项没有发现问题</div>
-          <div class="empty-desc">曲库状态非常健康</div>
-        </div>`}
+    <div class="page-sub" id="healthTabDesc" style="margin-bottom:12px">${HEALTH_DESC_MAP[tab] || ''}</div>
+    <div id="healthListBody">${renderHealthListBodyHtml(curList)}</div>
   </div>`
 }
 
@@ -123,6 +206,7 @@ export async function healthFixAll() {
     }
   }
   await rescan(false)
+  invalidateHealthCache()
   finishTask(
     window.__deskHealthStop ? '曲库修复已停止' : '曲库体检修复完成',
     `新补齐歌词 ${lrcDone} 首，高清封面 ${covDone} 张${state.task.errors.length ? ` · 异常/未匹配 ${state.task.errors.length} 项` : ''}`,

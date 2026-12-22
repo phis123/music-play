@@ -15,7 +15,7 @@ import { applyCurrentTrackGain, formatGainInfoText, stopLoudnessScan } from './p
 import { applyVolume, cyclePlayMode, paintPlayMode, play, playTrack, maybeAutoSavePosition, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
 import { applyLyricsStyle, closeLyrics, nudgeOffset, openLyrics, pushFloat, pushFloatStyle, renderLpMiniPanel, syncLyrics, toggleLpMiniPanel, updateOffsetChip } from './player/lyrics.js'
 import { openAddMenu, renderSidebar, toggleFav } from './views/lists.js'
-import { applySourceDialogCand, closeSheetDialog, openQueueDialog, openSourceDialog, previewSourceDialogCand, renderSheetDialog, restoreSourceOriginal, searchSourceDialogCands } from './views/sheet.js'
+import { applySourceDialogCand, closeSheetDialog, openQueueDialog, openSourceDialog, patchQueueActive, patchQueueRemove, previewSourceDialogCand, restoreSourceOriginal, searchSourceDialogCands } from './views/sheet.js'
 import { render } from './views/router.js'
 
 
@@ -197,8 +197,8 @@ export function bindGlobal() {
         const jt = trackByPath(p)
         if (jt) {
           state.qPos = jIdx
+          patchQueueActive()
           playTrack(jt, state.tracks.indexOf(jt), { keepQueue: true })
-          renderSheetDialog()
         }
         return
       }
@@ -222,7 +222,7 @@ export function bindGlobal() {
           }
           paintPlayMode()
           savePlayerSession()
-          renderSheetDialog()
+          patchQueueRemove(rmIdx)
         }
         return
       }
