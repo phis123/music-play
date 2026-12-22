@@ -56,7 +56,7 @@ function loadSheetRenderer({ dom, state, dlg }) {
   const start = raw.indexOf('export function sheetDialogHtml()')
   const end = raw.indexOf('export function closeSheetDialog()')
   assert.ok(start >= 0 && end > start, '未找到 renderer/js/views/sheet.js 中的 sheetDialogHtml/renderSheetDialog')
-  const slice = raw.slice(start, end).replace(/\bexport\s+function\s+/g, 'function ')
+  const slice = raw.slice(start, end).replace(/\bexport\s+(async\s+)?function\s+/g, '$1function ')
   const ctx = {
     $: (sel) => (sel === '#sheetDlg' ? dlg : null),
     state,
@@ -65,8 +65,15 @@ function loadSheetRenderer({ dom, state, dlg }) {
     fmtPlays: dom.fmtPlays,
     cleanTitle: dom.cleanTitle,
     ico: dom.ico,
+    MODE_ICONS: dom.MODE_ICONS || {},
     safeCssUrl: dom.safeCssUrl,
     trackByPath: () => null,
+    cancelQueueChunks: () => {},
+    getQueueChunkToken: () => 0,
+    nextQueueChunkToken: () => 1,
+    audio: null,
+    document: { getElementById: () => null, querySelector: () => null },
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
     console,
   }
   vm.createContext(ctx)
