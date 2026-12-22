@@ -1,6 +1,6 @@
 # music-play
 
-**v1.0.18 · 正式版**
+**v1.0.19 · 正式版**
 
 一个专注**双语歌词**的本地音乐播放器——原文一行、译文一行，跟着播放平滑滚动。支持 Windows 桌面端（Electron 45）与 Android 移动端（原生 Java + WebView）。
 
@@ -30,7 +30,7 @@ I can't be helped because I love to play the victim
 <堕落天使手持剪刀狂奔，剪断我的三根手指>
 ```
 
-## 功能特性（v1.0.18）
+## 功能特性（v1.0.19）
 
 - **本地曲库管理**：递归扫描音频目录，支持 `mp3 / flac / wav / m4a / ogg / aac / opus`，自动记忆自定义音乐目录；增量扫描缓存（`scan-cache.json`）+ 封面缩略图 LRU，数百首曲库秒开；支持侧车 `<base>.meta.json` 持久化元信息，跨重装/拷机不丢歌手与封面
 - **播放控制与队列**：顺序循环 / 单曲循环 / 随机播放，内置可视化播放队列抽屉（当前曲目动态声波指示、插队「下一首播放」、移除与清空）；桌面端顶栏支持全局搜索（`Ctrl+K`）与三档响应式侧栏（`960px` 窄屏收起为 `68px` 图标栏），防碰撞三列播放栏与音量悬停桥接
@@ -55,9 +55,20 @@ I can't be helped because I love to play the victim
   - 纯 SDK 34 Edge-to-Edge 透明状态栏与导航栏，`WindowInsets` 自动注入 `--safe-top / --safe-bottom` 并随主题动态同步深浅色图标
   - 通知栏与 MediaSession（Android 13+ / MagicOS / 旧版同步）五键联动：`[喜欢 | 上一首 | 播放/暂停 | 下一首 | 词]`
   - 桌面悬浮歌词支持三态循环（关 → 开 → 锁定穿透 `词🔒` → 关，`FLAG_NOT_TOUCHABLE`），未锁定时轻点弹出锁/关迷你条
-- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、下载/换源白名单校验、WebView 导航白名单与 CSP；**117 项单元测试** + 语法检查 + 共享资产守门 + GitHub Actions CI
+- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、双端强制 HTTPS 与 DNS IP 绑定防 SSRF/重绑定、Android 播放 URL 与本地路径白名单、WebView 导航白名单与 CSP、播放次数数值强转与渲染转义；**180 项单元测试**（含 Android JVM 单测）+ 语法检查 + 共享资产守门 + GitHub Actions CI
 
 ## 更新记录
+
+### v1.0.19
+- **全链路安全加固（PR #18 / #19 / #21 / #22 / #23）**：
+  - 双端强制 HTTPS（网易云 CDN 自动升级 HTTPS、拒绝明文 HTTP、收紧 `AndroidManifest.xml` 与桌面/移动端 CSP）
+  - 新增 `lib/net-guard.js` 覆盖 IPv4/IPv6 保留与私网段黑名单 + 单次 DNS 校验绑定；Android `BridgeNet` 使用 `PinnedSSLSocketFactory` 绑定校验后 IP 并保留 TLS SNI 与主机名校验
+  - Android `Bridge` / `PlaybackService` / `PlayerEngine` 全面接入 `PlaybackPathGuard` 与重定向逻辑 URL 校验；修复播放次数（`normVoice` / `fmtPlays`）数值强转与渲染层 `esc()` 转义
+- **双端性能深度优化（PR #13–#17 / #20 / #24–#27）**：
+  - 单遍遍历顺带收集 `.lrc` 侧车、扫描缓存脏标记与响度 NDJSON 追加日志（Android 切换 `ConcurrentHashMap`）、LUFS 立体声/单声道标量快路径
+  - 桌面端主进程 I/O、`zlib` 解压与 `node-id3` 写入全面异步化（修复 Windows 8.3 短路径不一致）；JS 有界并发与 Android 批量下载预取流水线
+  - Android 新增 `coverAsync` 异步封面解码、`listAudioAsync` / `storageInfoAsync` 异步曲库桥与 `mob:playCounts` O(1) 内存缓存
+  - 桌面端解耦冷启动首屏渲染与扫库/会话恢复；列表/队列/体检页支持局部 DOM 修补、分片挂载与 CSS `content-visibility: auto`
 
 ### v1.0.18
 - **桌面端去依赖直连重构**：移除已归档废弃的 `@neteasecloudmusicapienhanced/api` 及本地 Express 子服务，新增零外部依赖纯 Node 协议模块 `lib/weapi.js`（与 Android 端 `neta.js` 同源 `AES-128-CBC + RSA`，自动解压 `gzip / deflate / br`、16MB 响应上限与 25s 超时保护）
@@ -107,9 +118,9 @@ I can't be helped because I love to play the victim
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| Windows 10/11 x64 | `music-play-Setup-1.0.18.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
-| Android 7.0+ | `music-play-1.0.18.apk` | 正式签名包（`versionCode 118`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
-| 源码 | `music-play-src-1.0.18.zip` | 桌面端 + Android 端完整源码（`v1.0.18`） |
+| Windows 10/11 x64 | `music-play-Setup-1.0.19.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
+| Android 7.0+ | `music-play-1.0.19.apk` | 正式签名包（`versionCode 119`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
+| 源码 | `music-play-src-1.0.19.zip` | 桌面端 + Android 端完整源码（`v1.0.19`） |
 
 Android 首次使用请允许「所有文件访问权限」（用于删除 / 写入 `Music/` 目录）与「显示在其他应用上层」（悬浮歌词）；Android 13+ 还需允许通知权限以显示播放控制。
 
@@ -124,7 +135,7 @@ pnpm start
 单元测试与守门检查：
 
 ```bash
-npm test                 # node --test，117 项全绿
+npm test                 # node --test，180 项全绿
 npm run lint:syntax      # 全部 JS/MJS 语法校验
 npm run verify:assets    # 校验双端 UMD 同步副本逐字节一致与页面引用
 ```
