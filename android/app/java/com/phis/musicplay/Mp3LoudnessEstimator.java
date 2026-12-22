@@ -22,9 +22,13 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 全格式音频真实响度测算器（MediaExtractor + MediaCodec PCM 解码 + ITU-R BS.1770-4 K-weighted Gated LUFS）。
@@ -36,6 +40,8 @@ final class Mp3LoudnessEstimator {
 
     private static final String TAG = "MusicPlay";
     private static final String CACHE_FILE = "loudness-cache-v1.json";
+    private static final String JOURNAL_FILE = "loudness-cache-v1.ndjson";
+    private static final int JOURNAL_COMPACT_THRESHOLD = 500;
 
     private static final double DEFAULT_TARGET_LUFS = -14.0;
     private static final double MIN_AUTO_GAIN_DB = -14.0;
@@ -67,10 +73,10 @@ final class Mp3LoudnessEstimator {
     private final BridgeStorage storage;
     private final BridgeNet.JsEval jsEval;
 
-    private final Object cacheLock = new Object();
-    private JSONObject diskCache = null;
-    private boolean cacheDirty = false;
-    private int unsavedAdds = 0;
+    private final Object loadLock = new Object();
+    private final Object ioLock = new Object();
+    private volatile ConcurrentHashMap<String, Result> cacheMap = null;
+    private final AtomicInteger journalEntries = new AtomicInteger(0);
 
     private final Object queueLock = new Object();
     private final Deque<String> prioQueue = new ArrayDeque<>();
@@ -136,7 +142,6 @@ final class Mp3LoudnessEstimator {
                         pendingPrio.remove(prioPath);
                     }
                 }
-                saveCacheIfDirty(false);
                 continue;
             }
 
@@ -178,13 +183,11 @@ final class Mp3LoudnessEstimator {
                             + d + "," + tot + "," + k + "," + fl + ")");
                 }
                 if (isEnd) {
-                    saveCacheIfDirty(true);
+                    compactCache(true);
                     if (jsEval != null && !workerShutdown) {
                         jsEval.eval("window.onLoudnessScanDone&&window.onLoudnessScanDone("
                                 + d + "," + tot + "," + k + "," + fl + ")");
                     }
-                } else if (unsavedAdds >= 5) {
-                    saveCacheIfDirty(false);
                 }
             }
         }
@@ -200,7 +203,7 @@ final class Mp3LoudnessEstimator {
             k = batchOk;
             fl = batchFail;
         }
-        saveCacheIfDirty(true);
+        compactCache(true);
         if (jsEval != null && !workerShutdown) {
             jsEval.eval("window.onLoudnessScanDone&&window.onLoudnessScanDone("
                     + d + "," + tot + "," + k + "," + fl + ")");
@@ -299,23 +302,20 @@ final class Mp3LoudnessEstimator {
     }
 
     void clearCache() {
-        synchronized (cacheLock) {
-            diskCache = new JSONObject();
-            cacheDirty = false;
-            unsavedAdds = 0;
-            try {
-                File f = new File(ctx.getFilesDir(), CACHE_FILE);
-                if (f.exists()) f.delete();
-            } catch (Throwable ignored) { }
+        synchronized (loadLock) {
+            synchronized (ioLock) {
+                if (cacheMap != null) cacheMap.clear();
+                else cacheMap = new ConcurrentHashMap<>();
+                journalEntries.set(0);
+                deleteQuietly(new File(ctx.getFilesDir(), CACHE_FILE));
+                deleteQuietly(new File(ctx.getFilesDir(), JOURNAL_FILE));
+                deleteQuietly(new File(ctx.getFilesDir(), CACHE_FILE + ".tmp"));
+            }
         }
     }
 
     String statsJson() {
-        int count = 0;
-        synchronized (cacheLock) {
-            ensureCacheLoaded();
-            count = diskCache != null ? diskCache.length() : 0;
-        }
+        int count = ensureCacheLoaded().size();
         try {
             return new JSONObject()
                     .put("cached", count)
@@ -332,27 +332,89 @@ final class Mp3LoudnessEstimator {
         synchronized (queueLock) {
             queueLock.notifyAll();
         }
-        saveCacheIfDirty(true);
+        compactCache(true);
     }
 
-    // ---------------- 磁盘缓存 ----------------
+    // ---------------- 磁盘缓存（ConcurrentHashMap + 追加式 NDJSON 日志） ----------------
 
-    private void ensureCacheLoaded() {
-        if (diskCache != null) return;
-        diskCache = new JSONObject();
-        File f = new File(ctx.getFilesDir(), CACHE_FILE);
-        if (!f.exists()) return;
-        BufferedReader r = null;
+    private static void deleteQuietly(File f) {
         try {
-            r = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = r.readLine()) != null) sb.append(line);
-            diskCache = new JSONObject(sb.toString());
-        } catch (Throwable ignored) {
-            diskCache = new JSONObject();
-        } finally {
-            if (r != null) try { r.close(); } catch (Throwable ignored) { }
+            if (f != null && f.exists()) f.delete();
+        } catch (Throwable ignored) { }
+    }
+
+    private ConcurrentHashMap<String, Result> ensureCacheLoaded() {
+        ConcurrentHashMap<String, Result> map = cacheMap;
+        if (map != null) return map;
+        synchronized (loadLock) {
+            map = cacheMap;
+            if (map != null) return map;
+            ConcurrentHashMap<String, Result> loaded = new ConcurrentHashMap<>();
+            File snapshot = new File(ctx.getFilesDir(), CACHE_FILE);
+            if (snapshot.exists()) {
+                BufferedReader r = null;
+                try {
+                    r = new BufferedReader(new InputStreamReader(new FileInputStream(snapshot), "UTF-8"));
+                    StringBuilder sb = new StringBuilder();
+                    String line;
+                    while ((line = r.readLine()) != null) sb.append(line);
+                    JSONObject raw = new JSONObject(sb.toString());
+                    Iterator<String> keys = raw.keys();
+                    while (keys.hasNext()) {
+                        String key = keys.next();
+                        JSONObject o = raw.optJSONObject(key);
+                        if (o == null || !o.has("lufs") || !o.has("gainDb")) continue;
+                        double lufs = o.optDouble("lufs", Double.NaN);
+                        double peakDb = o.optDouble("peakDb", Double.NaN);
+                        double gainDb = o.optDouble("gainDb", Double.NaN);
+                        if (Double.isNaN(lufs) || Double.isNaN(gainDb)) continue;
+                        loaded.put(key, new Result((float) lufs, Double.isNaN(peakDb) ? -1.0f : (float) peakDb, (float) gainDb));
+                    }
+                } catch (Throwable ignored) {
+                    loaded.clear();
+                } finally {
+                    if (r != null) try { r.close(); } catch (Throwable ignored) { }
+                }
+            }
+            int replayed = 0;
+            File journal = new File(ctx.getFilesDir(), JOURNAL_FILE);
+            if (journal.exists()) {
+                BufferedReader jr = null;
+                try {
+                    jr = new BufferedReader(new InputStreamReader(new FileInputStream(journal), "UTF-8"));
+                    String line;
+                    while ((line = jr.readLine()) != null) {
+                        if (line.isEmpty()) continue;
+                        try {
+                            JSONObject rec = new JSONObject(line);
+                            String op = rec.optString("op", "set");
+                            String key = rec.optString("k", "");
+                            if (key.isEmpty()) continue;
+                            if ("del".equals(op)) {
+                                loaded.remove(key);
+                                replayed++;
+                            } else if ("set".equals(op)) {
+                                if (!rec.has("lufs") || !rec.has("gainDb")) continue;
+                                double lufs = rec.optDouble("lufs", Double.NaN);
+                                double peakDb = rec.optDouble("peakDb", Double.NaN);
+                                double gainDb = rec.optDouble("gainDb", Double.NaN);
+                                if (Double.isNaN(lufs) || Double.isNaN(gainDb)) continue;
+                                loaded.put(key, new Result((float) lufs, Double.isNaN(peakDb) ? -1.0f : (float) peakDb, (float) gainDb));
+                                replayed++;
+                            }
+                        } catch (Throwable ignored) {
+                            // 静默丢弃崩溃时截断或损坏的日志行
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // 忽略日志读取异常，保留已加载的基础快照
+                } finally {
+                    if (jr != null) try { jr.close(); } catch (Throwable ignored) { }
+                }
+            }
+            journalEntries.set(replayed);
+            cacheMap = loaded;
+            return loaded;
         }
     }
 
@@ -364,63 +426,94 @@ final class Mp3LoudnessEstimator {
         if (path == null || path.isEmpty()) return null;
         File f = new File(path);
         if (!storage.isInsideAllowedRoot(f) || !f.isFile()) return null;
-        String key = cacheKey(f);
-        synchronized (cacheLock) {
-            ensureCacheLoaded();
-            JSONObject o = diskCache.optJSONObject(key);
-            if (o == null || !o.has("lufs") || !o.has("gainDb")) return null;
-            double lufs = o.optDouble("lufs", Double.NaN);
-            double peakDb = o.optDouble("peakDb", Double.NaN);
-            double gainDb = o.optDouble("gainDb", Double.NaN);
-            if (Double.isNaN(lufs) || Double.isNaN(gainDb)) return null;
-            return new Result((float) lufs, Double.isNaN(peakDb) ? -1.0f : (float) peakDb, (float) gainDb);
-        }
+        return ensureCacheLoaded().get(cacheKey(f));
     }
 
     private void putCache(File f, Result res) {
         if (f == null || res == null) return;
+        if (Float.isNaN(res.lufs) || Float.isInfinite(res.lufs)
+                || Float.isNaN(res.gainDb) || Float.isInfinite(res.gainDb)) return;
         String key = cacheKey(f);
-        synchronized (cacheLock) {
-            ensureCacheLoaded();
+        ensureCacheLoaded().put(key, res);
+        appendJournalEntry(key, res);
+    }
+
+    private void appendJournalEntry(String key, Result res) {
+        byte[] lineBytes;
+        try {
+            JSONObject rec = new JSONObject();
+            rec.put("op", "set");
+            rec.put("k", key);
+            rec.put("lufs", res.lufs);
+            rec.put("peakDb", Float.isNaN(res.peakDb) || Float.isInfinite(res.peakDb) ? -1.0f : res.peakDb);
+            rec.put("gainDb", res.gainDb);
+            lineBytes = (rec.toString() + "\n").getBytes("UTF-8");
+        } catch (Throwable ignored) {
+            return;
+        }
+        int count;
+        synchronized (ioLock) {
+            File dir = ctx.getFilesDir();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            File journal = new File(dir, JOURNAL_FILE);
+            FileOutputStream fos = null;
             try {
-                JSONObject o = new JSONObject();
-                o.put("lufs", res.lufs);
-                o.put("peakDb", res.peakDb);
-                o.put("gainDb", res.gainDb);
-                diskCache.put(key, o);
-                cacheDirty = true;
-                unsavedAdds++;
-            } catch (Throwable ignored) { }
+                fos = new FileOutputStream(journal, true);
+                fos.write(lineBytes);
+                fos.flush();
+                count = journalEntries.incrementAndGet();
+            } catch (Throwable ignored) {
+                return;
+            } finally {
+                if (fos != null) try { fos.close(); } catch (Throwable ignored2) { }
+            }
+        }
+        if (count >= JOURNAL_COMPACT_THRESHOLD) {
+            compactCache(false);
         }
     }
 
-    private void saveCacheIfDirty(boolean force) {
-        String payload;
-        synchronized (cacheLock) {
-            if (!cacheDirty || diskCache == null) return;
-            if (!force && unsavedAdds < 1) return;
-            payload = diskCache.toString();
-            cacheDirty = false;
-            unsavedAdds = 0;
-        }
-        File target = new File(ctx.getFilesDir(), CACHE_FILE);
-        File tmp = new File(target.getParentFile(), CACHE_FILE + ".tmp");
-        FileOutputStream fos = null;
-        try {
-            fos = new FileOutputStream(tmp);
-            fos.write(payload.getBytes("UTF-8"));
-            fos.flush();
-            fos.close();
-            fos = null;
-            if (!tmp.renameTo(target)) {
-                throw new java.io.IOException("rename 失败");
+    private void compactCache(boolean force) {
+        synchronized (ioLock) {
+            ConcurrentHashMap<String, Result> map = cacheMap;
+            if (map == null) return;
+            File dir = ctx.getFilesDir();
+            File journal = new File(dir, JOURNAL_FILE);
+            if (!force && journalEntries.get() < JOURNAL_COMPACT_THRESHOLD) return;
+            if (journalEntries.get() == 0 && !journal.exists()) return;
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            JSONObject snapshot = new JSONObject();
+            try {
+                for (Map.Entry<String, Result> entry : map.entrySet()) {
+                    Result r = entry.getValue();
+                    if (r == null) continue;
+                    JSONObject o = new JSONObject();
+                    o.put("lufs", r.lufs);
+                    o.put("peakDb", r.peakDb);
+                    o.put("gainDb", r.gainDb);
+                    snapshot.put(entry.getKey(), o);
+                }
+            } catch (Throwable ignored) {
+                return;
             }
-        } catch (Throwable ignored) {
-            synchronized (cacheLock) {
-                cacheDirty = true;
+            File target = new File(dir, CACHE_FILE);
+            File tmp = new File(dir, CACHE_FILE + ".tmp");
+            FileOutputStream fos = null;
+            try {
+                fos = new FileOutputStream(tmp);
+                fos.write(snapshot.toString().getBytes("UTF-8"));
+                fos.flush();
+                fos.close();
+                fos = null;
+                if (!tmp.renameTo(target)) {
+                    throw new java.io.IOException("rename 失败");
+                }
+                deleteQuietly(journal);
+                journalEntries.set(0);
+            } catch (Throwable ignored) {
+                if (fos != null) try { fos.close(); } catch (Throwable ignored2) { }
+                deleteQuietly(tmp);
             }
-            if (fos != null) try { fos.close(); } catch (Throwable ignored2) { }
-            try { if (tmp.exists()) tmp.delete(); } catch (Throwable ignored2) { }
         }
     }
 

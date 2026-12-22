@@ -63,7 +63,9 @@ const SCAN_MAX_TRACKS = DEFAULT_SCAN_MAX_TRACKS
 const SCAN_CACHE_FILE = 'scan-cache.json'
 const SCAN_CACHE_VERSION = 3
 const LOUDNESS_CACHE_FILE = 'loudness-cache.json'
+const LOUDNESS_JOURNAL_FILE = 'loudness-cache.ndjson'
 const LOUDNESS_CACHE_VERSION = 1
+const LOUDNESS_JOURNAL_COMPACT_THRESHOLD = 500
 const MAX_AUDIO_DECODE_BYTES = 120 * 1024 * 1024
 // 由渲染层“取消”按钮经 'library:scan-cancel' 置位；扫描在每批处理间隙检查。
 let scanCancelRequested = false
@@ -73,69 +75,121 @@ let scanGen = 0
 function loudnessCachePath() {
   return path.join(app.getPath('userData'), LOUDNESS_CACHE_FILE)
 }
+function loudnessJournalPath() {
+  return path.join(app.getPath('userData'), LOUDNESS_JOURNAL_FILE)
+}
 function loudnessKey(filePath) {
   const abs = path.resolve(String(filePath || ''))
   return process.platform === 'win32' ? abs.toLowerCase() : abs
 }
 let loudnessCacheMap = null
-let loudnessSaveTimer = null
-let loudnessCacheWriting = false
-let loudnessCachePending = false
+let loudnessCacheLoadPromise = null
+let loudnessJournalCount = 0
+let loudnessCacheGen = 0
+let loudnessIoChain = Promise.resolve()
+
+function enqueueLoudnessIo(task) {
+  const next = loudnessIoChain.then(task, task)
+  loudnessIoChain = next.catch(() => {})
+  return next
+}
 
 async function loadLoudnessCache() {
   if (loudnessCacheMap) return loudnessCacheMap
-  try {
-    const raw = JSON.parse(await fsp.readFile(loudnessCachePath(), 'utf8'))
-    if (raw && raw.version === LOUDNESS_CACHE_VERSION && raw.entries && typeof raw.entries === 'object') {
-      loudnessCacheMap = raw.entries
-      return loudnessCacheMap
+  if (loudnessCacheLoadPromise) return loudnessCacheLoadPromise
+  const gen = loudnessCacheGen
+  loudnessCacheLoadPromise = (async () => {
+    let map = {}
+    let replayed = 0
+    try {
+      const raw = JSON.parse(await fsp.readFile(loudnessCachePath(), 'utf8'))
+      if (raw && raw.version === LOUDNESS_CACHE_VERSION && raw.entries && typeof raw.entries === 'object') {
+        map = raw.entries
+      }
+    } catch { /* 首次运行或损坏时初始化空缓存 */ }
+    try {
+      const journalRaw = await fsp.readFile(loudnessJournalPath(), 'utf8')
+      const lines = journalRaw.split(/\r?\n/)
+      for (const line of lines) {
+        if (!line) continue
+        try {
+          const rec = JSON.parse(line)
+          if (!rec || typeof rec !== 'object' || typeof rec.k !== 'string' || !rec.k) continue
+          if (rec.op === 'set' && rec.v && typeof rec.v === 'object') {
+            if (Number.isFinite(rec.v.lufs) && Number.isFinite(rec.v.gainDb)) {
+              map[rec.k] = rec.v
+              replayed++
+            }
+          } else if (rec.op === 'del') {
+            delete map[rec.k]
+            replayed++
+          }
+        } catch { /* 静默丢弃崩溃时截断或损坏的日志行 */ }
+      }
+    } catch { /* 无侧车日志或读取失败时保持基础快照 */ }
+    if (gen === loudnessCacheGen) {
+      loudnessCacheMap = map
+      loudnessJournalCount = replayed
     }
-  } catch { /* 首次运行或损坏时初始化空缓存 */ }
-  loudnessCacheMap = {}
-  return loudnessCacheMap
+    return loudnessCacheMap || map
+  })().finally(() => {
+    loudnessCacheLoadPromise = null
+  })
+  return loudnessCacheLoadPromise
 }
 
-async function flushLoudnessCache() {
-  if (!loudnessCacheMap) return
-  if (loudnessCacheWriting) {
-    loudnessCachePending = true
-    return
-  }
-  loudnessCacheWriting = true
+async function writeLoudnessSnapshot(entries) {
   const target = loudnessCachePath()
+  const journal = loudnessJournalPath()
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
   try {
     await fsp.mkdir(path.dirname(target), { recursive: true })
     await fsp.writeFile(tmp, JSON.stringify({
       version: LOUDNESS_CACHE_VERSION,
       updatedAt: Date.now(),
-      entries: loudnessCacheMap,
+      entries,
     }), 'utf8')
     await fsp.rename(tmp, target)
+    try { await fsp.unlink(journal) } catch { /* 忽略 ENOENT */ }
+    loudnessJournalCount = 0
   } catch {
     try { await fsp.unlink(tmp) } catch { /* 忽略 */ }
-  } finally {
-    loudnessCacheWriting = false
-    if (loudnessCachePending) {
-      loudnessCachePending = false
-      scheduleSaveLoudnessCache()
-    }
   }
 }
 
-function scheduleSaveLoudnessCache() {
-  clearTimeout(loudnessSaveTimer)
-  loudnessSaveTimer = setTimeout(() => {
-    loudnessSaveTimer = null
-    flushLoudnessCache().catch(() => {})
-  }, 1200)
+function appendLoudnessJournal(records) {
+  if (!Array.isArray(records) || records.length === 0) return Promise.resolve()
+  const gen = loudnessCacheGen
+  let payload = ''
+  for (const rec of records) {
+    payload += JSON.stringify(rec) + '\n'
+  }
+  return enqueueLoudnessIo(async () => {
+    if (gen !== loudnessCacheGen || !loudnessCacheMap) return
+    const journal = loudnessJournalPath()
+    try {
+      await fsp.appendFile(journal, payload, 'utf8')
+    } catch (e) {
+      if (e && e.code === 'ENOENT') {
+        try {
+          await fsp.mkdir(path.dirname(journal), { recursive: true })
+          await fsp.appendFile(journal, payload, 'utf8')
+        } catch { return }
+      } else {
+        return
+      }
+    }
+    loudnessJournalCount += records.length
+    if (loudnessJournalCount >= LOUDNESS_JOURNAL_COMPACT_THRESHOLD) {
+      await writeLoudnessSnapshot(loudnessCacheMap)
+    }
+  })
 }
 
 function flushLoudnessCacheSync() {
-  if (!loudnessSaveTimer || !loudnessCacheMap) return
-  clearTimeout(loudnessSaveTimer)
-  loudnessSaveTimer = null
-  loudnessCachePending = false
+  if (!loudnessCacheMap) return
+  const journal = loudnessJournalPath()
+  if (loudnessJournalCount === 0 && !fs.existsSync(journal)) return
   const target = loudnessCachePath()
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
   try {
@@ -146,6 +200,8 @@ function flushLoudnessCacheSync() {
       entries: loudnessCacheMap,
     }), 'utf8')
     fs.renameSync(tmp, target)
+    try { if (fs.existsSync(journal)) fs.unlinkSync(journal) } catch { /* 忽略 */ }
+    loudnessJournalCount = 0
   } catch {
     try { fs.unlinkSync(tmp) } catch { /* 忽略 */ }
   }
@@ -157,31 +213,39 @@ function invalidateLoudness(filePath) {
   if (loudnessCacheMap) {
     if (Object.prototype.hasOwnProperty.call(loudnessCacheMap, k)) {
       delete loudnessCacheMap[k]
-      scheduleSaveLoudnessCache()
+      appendLoudnessJournal([{ op: 'del', k }]).catch(() => {})
     }
     return
   }
   loadLoudnessCache().then((map) => {
     if (Object.prototype.hasOwnProperty.call(map, k)) {
       delete map[k]
-      scheduleSaveLoudnessCache()
+      appendLoudnessJournal([{ op: 'del', k }]).catch(() => {})
     }
   }).catch(() => {})
 }
+
+let scanCacheMap = null
 
 function scanCachePath() {
   return path.join(app.getPath('userData'), SCAN_CACHE_FILE)
 }
 // 增量缓存：{ [绝对路径]: { size, mtimeMs, title, artist, album, duration, bitrate, hasLrc, gainDb } }
-// 读写失败一律降级为空缓存 / 跳过写盘，绝不因此让扫描失败。
+// 首次加载后常驻内存；读写失败一律降级为空缓存 / 跳过写盘，绝不因此让扫描失败。
 async function loadScanCache() {
+  if (scanCacheMap) return scanCacheMap
   try {
     const raw = JSON.parse(await fsp.readFile(scanCachePath(), 'utf8'))
-    if (raw && raw.version === SCAN_CACHE_VERSION && raw.entries && typeof raw.entries === 'object') return raw.entries
+    if (raw && raw.version === SCAN_CACHE_VERSION && raw.entries && typeof raw.entries === 'object') {
+      scanCacheMap = raw.entries
+      return scanCacheMap
+    }
   } catch { /* 缓存损坏或不存在：全量扫描 */ }
-  return {}
+  scanCacheMap = {}
+  return scanCacheMap
 }
 async function saveScanCache(entries) {
+  scanCacheMap = entries
   const target = scanCachePath()
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
   try {
@@ -383,7 +447,8 @@ async function handleScan(event, dir) {
   }
   const cache = await loadScanCache()
   const loudCache = await loadLoudnessCache()
-  let loudDirty = false
+  const loudJournalBatch = []
+  let scanDirty = false
   const mm = await mmModule().catch(() => null)
   const tracks = []
   const newCache = {}
@@ -422,10 +487,12 @@ async function handleScan(event, dir) {
     const needsMp3Heal = !!(cached && !cached.artist && !(cached.duration > 0) && path.extname(f).toLowerCase() === '.mp3')
     if (cached && !needsMp3Heal) {
       const c = cached
+      if (c.hasLrc !== hasLrc) scanDirty = true
       const loud = readCachedLoudness(f, stat)
       newCache[f] = { size: stat.size, mtimeMs: stat.mtimeMs, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc }
       return { path: f, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc, ...loud }
     }
+    scanDirty = true
     const baseName = path.basename(f, path.extname(f))
     let title = baseName
     let artist = '', album = '', duration = 0, bitrate = 0, tagGain = null, tagPeakRatio = null
@@ -478,14 +545,16 @@ async function handleScan(event, dir) {
         const computed = computeGainFromLoudness({ enabled: true, preset: 'standard', lufs, peakDb })
         loud = { lufs, peakDb, gainDb: computed.autoDb, loudnessMeasured: true }
         if (stat) {
-          loudCache[loudnessKey(f)] = {
+          const k = loudnessKey(f)
+          const entry = {
             size: stat.size,
             mtimeMs: stat.mtimeMs,
             lufs,
             peakDb,
             gainDb: computed.autoDb,
           }
-          loudDirty = true
+          loudCache[k] = entry
+          loudJournalBatch.push({ op: 'set', k, v: entry })
         }
       }
     }
@@ -502,10 +571,19 @@ async function handleScan(event, dir) {
   }, () => scanCancelRequested || scanGen !== myGen)
   if (scanCancelRequested && scanGen === myGen) emitProgress()
   const stillCurrent = mergeScanGen(scanGen, myGen)
+  // 检测已删除的曲目键（若旧缓存里有任意键未出现在 newCache 中，标记脏以写盘清理）
+  if (stillCurrent && !scanDirty) {
+    for (const k of Object.keys(cache)) {
+      if (!Object.prototype.hasOwnProperty.call(newCache, k)) {
+        scanDirty = true
+        break
+      }
+    }
+  }
   // 只保留本次扫描到的文件条目（已删除文件的旧缓存随之丢弃，避免缓存文件无界增长）；
-  // 取消时只保存已处理部分的条目，未处理文件下次重新解析。
-  if (stillCurrent) await saveScanCache(newCache)
-  if (loudDirty) scheduleSaveLoudnessCache()
+  // 零变更扫描跳过写盘；取消时只保存已处理部分的条目，未处理文件下次重新解析。
+  if (stillCurrent && scanDirty) await saveScanCache(newCache)
+  if (loudJournalBatch.length > 0) await appendLoudnessJournal(loudJournalBatch)
   sortTracksByTitle(tracks)
   return { root: target, tracks, total, truncated, cancelled: scanCancelRequested || !stillCurrent }
 }
@@ -642,14 +720,16 @@ async function handleSaveLoudness(payload) {
     if (!Number.isFinite(gainDb) || gainDb < -15 || gainDb > 15) return { ok: false, reason: 'INVALID_GAIN' }
     const st = await fsp.stat(checked)
     const loudCache = await loadLoudnessCache()
-    loudCache[loudnessKey(checked)] = {
+    const k = loudnessKey(checked)
+    const entry = {
       size: st.size,
       mtimeMs: st.mtimeMs,
       lufs: Math.round(lufs * 10) / 10,
       peakDb: peakDb === null ? null : Math.round(peakDb * 10) / 10,
       gainDb: Math.round(gainDb * 10) / 10,
     }
-    scheduleSaveLoudnessCache()
+    loudCache[k] = entry
+    await appendLoudnessJournal([{ op: 'set', k, v: entry }])
     return { ok: true }
   } catch (e) {
     return { ok: false, reason: String((e && e.message) || e) }
@@ -657,13 +737,18 @@ async function handleSaveLoudness(payload) {
 }
 
 async function handleClearLoudnessCache() {
-  clearTimeout(loudnessSaveTimer)
-  loudnessSaveTimer = null
-  loudnessCachePending = false
+  loudnessCacheGen++
+  loudnessCacheLoadPromise = null
   loudnessCacheMap = {}
-  try {
-    if (fs.existsSync(loudnessCachePath())) await fsp.unlink(loudnessCachePath())
-  } catch { /* 忽略 */ }
+  loudnessJournalCount = 0
+  await enqueueLoudnessIo(async () => {
+    try {
+      if (fs.existsSync(loudnessCachePath())) await fsp.unlink(loudnessCachePath())
+    } catch { /* 忽略 */ }
+    try {
+      if (fs.existsSync(loudnessJournalPath())) await fsp.unlink(loudnessJournalPath())
+    } catch { /* 忽略 */ }
+  })
   return { ok: true }
 }
 
