@@ -29,20 +29,35 @@ function clearAllUserTrackGains() {
   try { localStorage.removeItem('mob:trackGainMap'); } catch (e) { }
 }
 
+let _playCountsCache = null;
+
 function getPlayCounts() {
-  try { return JSON.parse(localStorage.getItem('mob:playCounts') || '{}'); } catch (e) { return {}; }
+  if (_playCountsCache) return { ..._playCountsCache };
+  try {
+    const parsed = JSON.parse(localStorage.getItem('mob:playCounts') || '{}');
+    _playCountsCache = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+  } catch (e) {
+    _playCountsCache = {};
+  }
+  return { ..._playCountsCache };
 }
 
 function getPlayCount(path) {
   if (!path) return 0;
-  return +(getPlayCounts()[path] || 0);
+  if (!_playCountsCache) getPlayCounts();
+  return +(_playCountsCache[path] || 0);
 }
 
 function incPlayCount(path) {
   if (!path) return;
-  const m = getPlayCounts();
-  m[path] = (m[path] || 0) + 1;
-  try { localStorage.setItem('mob:playCounts', JSON.stringify(m)); } catch (e) { }
+  if (!_playCountsCache) getPlayCounts();
+  _playCountsCache[path] = (_playCountsCache[path] || 0) + 1;
+  try { localStorage.setItem('mob:playCounts', JSON.stringify(_playCountsCache)); } catch (e) { }
+}
+
+function clearPlayCounts() {
+  _playCountsCache = {};
+  try { localStorage.removeItem('mob:playCounts'); } catch (e) { }
 }
 
 const _pendingLoudness = new Set();
@@ -237,6 +252,7 @@ function clearSearchHist() {
 }
 
 window.MP.store = { getTrackGainMap: getTrackGainMap, setUserTrackGain: setUserTrackGain,
-  getPlayCount: getPlayCount, incPlayCount: incPlayCount, getRecentPaths: getRecentPaths,
+  getPlayCounts: getPlayCounts, getPlayCount: getPlayCount, incPlayCount: incPlayCount,
+  clearPlayCounts: clearPlayCounts, getRecentPaths: getRecentPaths,
   pushRecent: pushRecent, loadFavs: loadFavs, saveFavs: saveFavs, loadPlaylists: loadPlaylists,
   savePlaylists: savePlaylists, trimMetaKeys: trimMetaKeys };
