@@ -351,6 +351,13 @@ export function viewLiked() {
       <button class="btn-sm" data-list-shuffle="1">${ico('shuffle', 'ic--xs')}<span>随机播放</span></button>`,
   })
   if (!list.length) {
+    if (state.libraryLoading) {
+      return hero + `<div class="empty-state is-loading">
+        <div class="empty-medallion">${ico('disc', 'ic--lg')}</div>
+        <div class="empty-title">正在加载本地曲库…</div>
+        <div class="empty-desc">正在后台扫描本地音乐目录，收藏曲目加载完成后会自动显示</div>
+      </div>`
+    }
     return hero + `<div class="empty-state">
       <div class="empty-medallion">${ico('heart', 'ic--lg')}</div>
       <div class="empty-title">还没有喜欢的歌曲</div>
@@ -413,6 +420,13 @@ export function viewLocal() {
       <button id="btnGoSettings" class="btn-sm">${ico('settings', 'ic--xs')}<span>目录与设置</span></button>`,
   })
   if (!list.length) {
+    if (state.libraryLoading) {
+      return hero + `<div class="empty-state is-loading">
+        <div class="empty-medallion">${ico('disc', 'ic--lg')}</div>
+        <div class="empty-title">正在扫描本地曲库…</div>
+        <div class="empty-desc">正在后台扫描本地音乐目录，曲目加载完成后会自动显示</div>
+      </div>`
+    }
     return hero + `<div class="empty-state">
       <div class="empty-medallion">${ico('folder', 'ic--lg')}</div>
       <div class="empty-title">当前目录还没有音频文件</div>
