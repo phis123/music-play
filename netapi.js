@@ -61,6 +61,42 @@ async function ensureServer() {
 }
 
 /* ---------------- 归一化 ---------------- */
+function isAllowedNeteaseHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/\.$/, '')
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return false
+  const bare = host.replace(/^\[|\]$/g, '')
+  if (net.isIP(bare) !== 0) return false
+  return (
+    host === '163.com' ||
+    host.endsWith('.163.com') ||
+    host === '126.net' ||
+    host.endsWith('.126.net') ||
+    host === '127.net' ||
+    host.endsWith('.127.net') ||
+    host === '163yun.com' ||
+    host.endsWith('.163yun.com') ||
+    host === 'netease.com' ||
+    host.endsWith('.netease.com')
+  )
+}
+
+function isLoopbackHost(hostname) {
+  const bare = String(hostname || '').toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '')
+  return bare === '127.0.0.1' || bare === '::1' || bare === 'localhost'
+}
+
+/** 将允许的网易云域名上的 http:// 链接升级为 https:// */
+function upgradeNeteaseHttps(urlStr) {
+  if (typeof urlStr !== 'string' || !urlStr) return ''
+  let u
+  try { u = new URL(urlStr) } catch { return urlStr }
+  if (u.protocol === 'http:' && !u.username && !u.password && isAllowedNeteaseHost(u.hostname)) {
+    u.protocol = 'https:'
+    return u.toString()
+  }
+  return urlStr
+}
+
 function normSong(s) {
   const ar = (s.ar || s.artists || []).map((a) => a && a.name).filter(Boolean).join(' / ')
   const al = s.al || s.album || {}
@@ -70,7 +106,7 @@ function normSong(s) {
     artist: ar || (al.artist && al.artist.name) || '',
     album: al.name || '',
     duration: Math.round((s.dt || s.duration || 0) / 1000),
-    cover: al.picUrl || al.blurPicUrl || '',
+    cover: upgradeNeteaseHttps(al.picUrl || al.blurPicUrl || ''),
     fee: s.fee == null ? 0 : s.fee,
     alias: [].concat(s.alia || [], s.tns || [], s.alias || []).filter((v, i, a) => v && a.indexOf(v) === i),
   }
@@ -86,7 +122,7 @@ function normVoice(r) {
   const rawPlays = Number(bi.listenerCount ?? bi.adjustedPlayCount)
   const plays = Number.isFinite(rawPlays) && rawPlays > 0 ? rawPlays : 0
   return {
-    cover: thumb(bi.coverUrl || (radio && radio.picUrl) || (ui.image && ui.image.imageUrl) || ''),
+    cover: thumb(upgradeNeteaseHttps(bi.coverUrl || (radio && radio.picUrl) || (ui.image && ui.image.imageUrl) || '')),
     voiceId: r.resourceId || bi.id || ms.id,
     title: String(rawTitle).replace(/^声音[:：]?\s*/, '').trim(),
     sub: (ui.subTitle && ui.subTitle.title) || ui.subTitle || '',
@@ -115,7 +151,7 @@ async function fillCovers(songs) {
     const map = new Map()
     for (const raw of list) {
       const al = raw.al || raw.album || {}
-      map.set(raw.id, al.picUrl || al.blurPicUrl || '')
+      map.set(raw.id, upgradeNeteaseHttps(al.picUrl || al.blurPicUrl || ''))
     }
     for (const s of songs) {
       if (!s.cover) s.cover = thumb(map.get(s.id) || '')
@@ -168,7 +204,7 @@ async function trackInfo(trackId) {
       if (Array.isArray(arr1) && arr1[0] && arr1[0].url) first = arr1[0]
     } catch { /* v1 兜底失败保留原始结果 */ }
   }
-  const url = (first && first.url) || ''
+  const url = upgradeNeteaseHttps((first && first.url) || '')
   if (url && !isAllowedAudioUrl(url)) {
     throw Object.assign(new Error('AUDIO_URL_BLOCKED：不允许的音频地址'), { code: 'AUDIO_URL_BLOCKED' })
   }
@@ -246,8 +282,8 @@ function hiResCover(url, size = 600) {
 const MAX_COVER_BYTES = 15 * 1024 * 1024
 
 /**
- * 网易云资源 URL 白名单校验（防 SSRF，封面与音频共用）：
- * - 仅允许 http/https，禁止携带 userinfo；
+ * 网易云资源 URL 白名单校验（防 SSRF + 强制 HTTPS，封面与音频共用）：
+ * - 仅允许 https，禁止携带 userinfo；
  * - 拒绝 IP 字面量（回环/私网/链路本地）与 localhost/.local；
  * - 仅允许网易云图片/音乐域名（*.music.126.net / *.126.net / *.163.com / *.127.net / *.163yun.com / *.netease.com）。
  */
@@ -255,24 +291,9 @@ function isAllowedNeteaseUrl(urlStr) {
   if (typeof urlStr !== 'string' || !urlStr) return false
   let u
   try { u = new URL(urlStr) } catch { return false }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
+  if (u.protocol !== 'https:') return false
   if (u.username || u.password) return false
-  const host = u.hostname.toLowerCase().replace(/\.+$/, '')
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return false
-  const bare = host.replace(/^\[|\]$/g, '')
-  if (net.isIP(bare) !== 0) return false
-  return (
-    host === '163.com' ||
-    host.endsWith('.163.com') ||
-    host === '126.net' ||
-    host.endsWith('.126.net') ||
-    host === '127.net' ||
-    host.endsWith('.127.net') ||
-    host === '163yun.com' ||
-    host.endsWith('.163yun.com') ||
-    host === 'netease.com' ||
-    host.endsWith('.netease.com')
-  )
+  return isAllowedNeteaseHost(u.hostname)
 }
 
 function isAllowedCoverUrl(urlStr) {
@@ -417,7 +438,8 @@ async function coverBuffer(song) {
 
 async function fetchBuffer(url, opts = {}) {
   const maxBytes = (Number.isFinite(opts.maxBytes) && opts.maxBytes > 0) ? opts.maxBytes : MAX_COVER_BYTES
-  if (!opts._allowLoopbackForTest && !isAllowedCoverUrl(url)) {
+  const allowLoopback = Boolean(opts && opts._allowLoopbackForTest)
+  if (!allowLoopback && !isAllowedCoverUrl(url)) {
     throw Object.assign(new Error('COVER_URL_BLOCKED：不允许的封面地址'), { code: 'COVER_URL_BLOCKED' })
   }
   return new Promise((resolve, reject) => {
@@ -430,9 +452,14 @@ async function fetchBuffer(url, opts = {}) {
     }
     let u
     try { u = new URL(url) } catch (e) { return reject(e) }
-    const mod = u.protocol === 'https:' ? https : http
+    const isHttps = u.protocol === 'https:'
+    const isTestLoopback = allowLoopback && u.protocol === 'http:' && isLoopbackHost(u.hostname)
+    if (!isHttps && !isTestLoopback) {
+      return reject(Object.assign(new Error('COVER_URL_BLOCKED：仅允许 HTTPS 封面地址'), { code: 'COVER_URL_BLOCKED' }))
+    }
+    const mod = isHttps ? https : http
     const reqOpts = { timeout: 30000 }
-    if (!opts._allowLoopbackForTest) {
+    if (!allowLoopback) {
       reqOpts.lookup = createSafeLookup(opts._lookupForTest || dns.lookup, 'COVER_URL_BLOCKED')
     }
     const req = mod.get(url, reqOpts, (res) => {
@@ -516,22 +543,25 @@ function downloadTo(url, filePath, onProgress, opts) {
     onProgress = undefined
   }
   const options = opts && typeof opts === 'object' ? opts : {}
-  if (!options._allowLoopbackForTest && !isAllowedAudioUrl(url)) {
-    return Promise.reject(Object.assign(new Error('AUDIO_URL_BLOCKED：不允许的音频地址'), { code: 'AUDIO_URL_BLOCKED' }))
-  }
+  const allowLoopback = Boolean(options._allowLoopbackForTest)
   let u
   try {
-    u = new URL(url)
+    u = new URL(String(url || ''))
   } catch {
     return Promise.reject(Object.assign(new Error('AUDIO_URL_BLOCKED：无效的音频地址'), { code: 'AUDIO_URL_BLOCKED' }))
   }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
-    return Promise.reject(Object.assign(new Error('AUDIO_URL_BLOCKED：不支持的音频协议'), { code: 'AUDIO_URL_BLOCKED' }))
+  const isHttps = u.protocol === 'https:'
+  const isTestLoopback = allowLoopback && u.protocol === 'http:' && isLoopbackHost(u.hostname)
+  if (!isHttps && !isTestLoopback) {
+    return Promise.reject(Object.assign(new Error('AUDIO_URL_BLOCKED：仅允许 HTTPS 协议下载'), { code: 'AUDIO_URL_BLOCKED' }))
+  }
+  if (!allowLoopback && !isAllowedAudioUrl(url)) {
+    return Promise.reject(Object.assign(new Error('AUDIO_URL_BLOCKED：不允许的音频地址'), { code: 'AUDIO_URL_BLOCKED' }))
   }
   return new Promise((resolve, reject) => {
-    const mod = u.protocol === 'https:' ? https : http
+    const mod = isHttps ? https : http
     const reqOpts = { timeout: 60000 }
-    if (!options._allowLoopbackForTest) {
+    if (!allowLoopback) {
       reqOpts.lookup = createSafeLookup(options._lookupForTest || dns.lookup, 'AUDIO_URL_BLOCKED')
     }
     let out = null
@@ -993,7 +1023,7 @@ async function playlistSongs(id, max = 1000) {
   const d = await postWeapi('/v6/playlist/detail', { id, n: 1000, s: 8 })
   const pl = (d && d.playlist) || {}
   const name = pl.name || ''
-  const cover = pl.coverImgUrl || ''
+  const cover = upgradeNeteaseHttps(pl.coverImgUrl || '')
   const ids = (pl.trackIds || []).map((x) => x && x.id).filter(Boolean)
   const limit = Math.min(max || 1000, ids.length)
   if (!limit) {
@@ -1049,6 +1079,7 @@ module.exports = {
   isAllowedCoverUrl,
   isAllowedAudioUrl,
   isBlockedIpAddress,
+  upgradeNeteaseHttps,
   fetchBuffer,
   sidecarLrcPath,
   MAX_COVER_BYTES,

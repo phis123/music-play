@@ -29,6 +29,7 @@ const {
   isAllowedAudioUrl,
   isAllowedNeteaseUrl,
   isBlockedIpAddress,
+  upgradeNeteaseHttps,
   fetchBuffer,
   downloadTo,
   downloadVoice,
@@ -143,16 +144,38 @@ test('P0-4：sidecarLrcPath 对非 .mp3 音频生成旁挂 .lrc 且永不与原�
   assert.throws(() => sidecarLrcPath('/music/song.lrc'), /LRC_PATH_COLLISION/)
 })
 
-test('P1-5：isAllowedCoverUrl 与 fetchBuffer 防 SSRF、非图片 Content-Type 与超大响应', async (t) => {
-  // 允许网易云图片域名（含 NOS / 163yun / netease CDN）
+test('P1-5：isAllowedCoverUrl 与 fetchBuffer 防 SSRF、强制 HTTPS、非图片 Content-Type 与超大响应', async (t) => {
+  // 允许网易云图片域名（仅 HTTPS，含 NOS / 163yun / netease CDN）
   assert.equal(isAllowedCoverUrl('https://p2.music.126.net/abc/123.jpg?param=600y600'), true)
-  assert.equal(isAllowedCoverUrl('http://p1.music.126.net/x.jpg'), true)
+  assert.equal(isAllowedCoverUrl('https://p1.music.126.net/probe.jpg'), true)
+  assert.equal(isAllowedCoverUrl('http://p1.music.126.net/x.jpg'), false)
+  assert.equal(isAllowedCoverUrl('http://p1.music.126.net/probe.jpg'), false)
   assert.equal(isAllowedCoverUrl('https://music.163.com/cover.jpg'), true)
   assert.equal(isAllowedCoverUrl('https://nos.netease.com/music/cover.jpg'), true)
   assert.equal(isAllowedCoverUrl('https://nos-jd.163yun.com/music/cover.jpg'), true)
 
-  // 拒绝回环/私网/元数据 IP、localhost、非白名单域名、非 http(s) 协议、带凭证 URL
+  // upgradeNeteaseHttps 仅将允许的网易云域名 http:// 升级为 https://
+  assert.equal(
+    upgradeNeteaseHttps('http://p1.music.126.net/probe.jpg?param=140y140'),
+    'https://p1.music.126.net/probe.jpg?param=140y140'
+  )
+  assert.equal(
+    upgradeNeteaseHttps('http://m7.music.126.net/track.mp3'),
+    'https://m7.music.126.net/track.mp3'
+  )
+  assert.equal(
+    upgradeNeteaseHttps('https://p2.music.126.net/already.jpg'),
+    'https://p2.music.126.net/already.jpg'
+  )
+  assert.equal(
+    upgradeNeteaseHttps('http://evil.example.com/probe.jpg'),
+    'http://evil.example.com/probe.jpg'
+  )
+  assert.equal(upgradeNeteaseHttps(''), '')
+
+  // 拒绝明文 http、回环/私网/元数据 IP、localhost、非白名单域名、非 https 协议、带凭证 URL
   for (const bad of [
+    'http://p1.music.126.net/probe.jpg',
     'http://127.0.0.1:3300/search',
     'http://localhost:8080/a.jpg',
     'http://[::1]:3000/a.jpg',
@@ -166,6 +189,12 @@ test('P1-5：isAllowedCoverUrl 与 fetchBuffer 防 SSRF、非图片 Content-Type
     assert.equal(isAllowedCoverUrl(bad), false, `应拒绝 ${bad}`)
     await assert.rejects(fetchBuffer(bad), /COVER_URL_BLOCKED/)
   }
+
+  // 即便传入 _allowLoopbackForTest，也不允许对非回环主机发起明文 HTTP
+  await assert.rejects(
+    fetchBuffer('http://p1.music.126.net/probe.jpg', { _allowLoopbackForTest: true }),
+    /COVER_URL_BLOCKED/
+  )
 
   // 本地模拟测试：校验 Content-Type 必须是 image/*，且超过 maxBytes 立即拒绝
   const base = await serve(t, (req, res) => {
@@ -230,10 +259,10 @@ test('MpegContentError 兜底：纯 JS 解析 ID3v2.3 标签 + MPEG 帧估算时
 })
 
 test('SSRF 防护：isAllowedAudioUrl / isBlockedIpAddress / downloadTo 拦截非白名单与危险 IP', async (t) => {
-  // 允许合法网易云音频 CDN 域名
+  // 允许合法网易云音频 CDN 域名（强制 HTTPS）
   for (const ok of [
     'https://m7.music.126.net/20260101/abc/track.mp3',
-    'http://m801.music.126.net/20260101/abc/track.flac',
+    'https://m801.music.126.net/20260101/abc/track.flac',
     'https://music.163.com/song/media/outer/url?id=123.mp3',
     'https://nos.netease.com/music/audio.mp3',
     'https://nos-jd.163yun.com/music/audio.mp3',
@@ -242,6 +271,11 @@ test('SSRF 防护：isAllowedAudioUrl / isBlockedIpAddress / downloadTo 拦截�
     assert.equal(isAllowedAudioUrl(ok), true, `应允许 ${ok}`)
     assert.equal(isAllowedNeteaseUrl(ok), true, `应允许 ${ok}`)
   }
+  assert.equal(isAllowedAudioUrl('http://m801.music.126.net/20260101/abc/track.flac'), false)
+  assert.equal(
+    upgradeNeteaseHttps('http://m801.music.126.net/20260101/abc/track.flac'),
+    'https://m801.music.126.net/20260101/abc/track.flac'
+  )
 
   // 拒绝回环、私网、云元数据、localhost、file://、带 userinfo 与任意外域
   const dir = tmpDir(t)
@@ -323,7 +357,7 @@ test('SSRF 防护：isAllowedAudioUrl / isBlockedIpAddress / downloadTo 拦截�
     const fakeLookup = (_host, _opts, cb) => cb(null, resolved)
     const target = path.join(dir, 'dns-blocked.mp3')
     await assert.rejects(
-      downloadTo('http://m7.music.126.net/song.mp3', target, { _lookupForTest: fakeLookup }),
+      downloadTo('https://m7.music.126.net/song.mp3', target, { _lookupForTest: fakeLookup }),
       (err) => err && err.code === 'AUDIO_URL_BLOCKED'
     )
     assert.equal(fs.existsSync(target), false)
