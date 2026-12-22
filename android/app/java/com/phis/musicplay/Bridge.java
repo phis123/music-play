@@ -23,7 +23,7 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * JS <-> 原生 薄门面：完整保持原有 64 个 @JavascriptInterface 契约不变，并新增 writeText / httpPostAsync，
+ * JS <-> 原生 薄门面：完整保持原有 64 个 @JavascriptInterface 契约不变，并新增 writeText / httpPostAsync / listAudioAsync / storageInfoAsync，
  * 具体实现按职责下沉至 BridgeStorage / BridgeNet / Mp3LoudnessEstimator。
  */
 public class Bridge {
@@ -47,19 +47,15 @@ public class Bridge {
         if (savedRoot != null && !savedRoot.isEmpty()) {
             AudioStore.setCustomRootDir(act, savedRoot);
         }
-        this.storage = new BridgeStorage(act, sp);
-        this.net = new BridgeNet(act, new BridgeNet.JsEval() {
+        BridgeNet.JsEval jsEval = new BridgeNet.JsEval() {
             @Override
             public void eval(String code) {
                 js(code);
             }
-        });
-        this.loudness = new Mp3LoudnessEstimator(act, storage, new BridgeNet.JsEval() {
-            @Override
-            public void eval(String code) {
-                js(code);
-            }
-        });
+        };
+        this.storage = new BridgeStorage(act, sp, jsEval);
+        this.net = new BridgeNet(act, jsEval);
+        this.loudness = new Mp3LoudnessEstimator(act, storage, jsEval);
 
         PlaybackService.setListener(new PlaybackService.Listener() {
             @Override
@@ -93,6 +89,7 @@ public class Bridge {
     void destroy() {
         destroyed = true;
         PlaybackService.setListener(null);
+        storage.shutdown();
         net.shutdown();
         loudness.shutdown();
     }
@@ -122,6 +119,7 @@ public class Bridge {
 
     // ---------------- 曲库与存储（委托 BridgeStorage） ----------------
     @JavascriptInterface public String listAudio() { return storage.listAudio(); }
+    @JavascriptInterface public void listAudioAsync(String reqId) { storage.listAudioAsync(reqId); }
     @JavascriptInterface public String readText(String path) { return storage.readText(path); }
     @JavascriptInterface public boolean writeText(String path, String text) { return storage.writeText(path, text); }
     @JavascriptInterface public boolean lrcExists(String audioPath) { return storage.lrcExists(audioPath); }
@@ -134,6 +132,7 @@ public class Bridge {
     @JavascriptInterface public String loadLyric(String audioPath) { return storage.loadLyric(audioPath); }
     @JavascriptInterface public boolean deletePrivateLyric(String audioPath) { return storage.deletePrivateLyric(audioPath); }
     @JavascriptInterface public String storageInfo() { return storage.storageInfo(); }
+    @JavascriptInterface public void storageInfoAsync(String reqId) { storage.storageInfoAsync(reqId); }
     @JavascriptInterface public boolean hasAllFiles() { return storage.hasAllFiles(); }
     @JavascriptInterface public boolean openAllFilesSettings() { return storage.openAllFilesSettings(); }
     @JavascriptInterface public String removeFile(String path) { return storage.removeFile(path); }

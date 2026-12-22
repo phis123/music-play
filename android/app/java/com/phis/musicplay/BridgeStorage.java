@@ -24,12 +24,17 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 曲库文件、路径边界校验、封面缩略图缓存、私有歌词与 .meta.json 边车存储。
@@ -44,6 +49,14 @@ final class BridgeStorage {
 
     private final Activity act;
     private final SharedPreferences sp;
+    private final BridgeNet.JsEval js;
+    private final ExecutorService scanPool;
+    private final Object listScanLock = new Object();
+    private boolean listScanRunning = false;
+    private final List<String> pendingListReqIds = new ArrayList<String>();
+    private final Object storageInfoLock = new Object();
+    private boolean storageInfoRunning = false;
+    private final List<String> pendingStorageInfoReqIds = new ArrayList<String>();
     private final LinkedHashMap<String, String> coverCache =
             new LinkedHashMap<String, String>(200, 0.75f, true) {
                 @Override
@@ -55,9 +68,27 @@ final class BridgeStorage {
     /** 缓存已规范化的白名单根目录路径（在 setRootDir 时失效），避免每次桥调用重复 getCanonicalFile */
     private volatile List<String> cachedRootPaths = null;
 
-    BridgeStorage(Activity act, SharedPreferences sp) {
+    BridgeStorage(Activity act, SharedPreferences sp, BridgeNet.JsEval js) {
         this.act = act;
         this.sp = sp;
+        this.js = js;
+        this.scanPool = Executors.newSingleThreadExecutor(namedDaemonFactory("mp-scan-"));
+    }
+
+    private static ThreadFactory namedDaemonFactory(final String prefix) {
+        final AtomicInteger seq = new AtomicInteger(1);
+        return new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable r) {
+                Thread t = new Thread(r, prefix + seq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            }
+        };
+    }
+
+    void shutdown() {
+        try { scanPool.shutdownNow(); } catch (Throwable ignored) { }
     }
 
     void invalidateRootCache() {
@@ -66,6 +97,110 @@ final class BridgeStorage {
 
     String listAudio() {
         return AudioStore.listJson(act);
+    }
+
+    void listAudioAsync(final String reqId) {
+        final String safeReqId = reqId == null ? "" : reqId;
+        synchronized (listScanLock) {
+            pendingListReqIds.add(safeReqId);
+            if (listScanRunning) return;
+            listScanRunning = true;
+        }
+        try {
+            scanPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    boolean ok = false;
+                    String payloadOrErr;
+                    try {
+                        payloadOrErr = AudioStore.listJson(act);
+                        ok = true;
+                    } catch (Throwable t) {
+                        payloadOrErr = t.getMessage() != null ? t.getMessage() : String.valueOf(t);
+                    }
+                    List<String> reqIds;
+                    synchronized (listScanLock) {
+                        reqIds = new ArrayList<String>(pendingListReqIds);
+                        pendingListReqIds.clear();
+                        listScanRunning = false;
+                    }
+                    if (js != null) {
+                        String quotedPayload = BridgeNet.jsStr(payloadOrErr);
+                        String okStr = ok ? "true" : "false";
+                        for (String id : reqIds) {
+                            js.eval("window.__onListAudioResp&&window.__onListAudioResp("
+                                    + BridgeNet.jsStr(id) + "," + okStr + "," + quotedPayload + ")");
+                        }
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            List<String> reqIds;
+            synchronized (listScanLock) {
+                reqIds = new ArrayList<String>(pendingListReqIds);
+                pendingListReqIds.clear();
+                listScanRunning = false;
+            }
+            if (js != null) {
+                String err = BridgeNet.jsStr(t.getMessage() != null ? t.getMessage() : String.valueOf(t));
+                for (String id : reqIds) {
+                    js.eval("window.__onListAudioResp&&window.__onListAudioResp("
+                            + BridgeNet.jsStr(id) + ",false," + err + ")");
+                }
+            }
+        }
+    }
+
+    void storageInfoAsync(final String reqId) {
+        final String safeReqId = reqId == null ? "" : reqId;
+        synchronized (storageInfoLock) {
+            pendingStorageInfoReqIds.add(safeReqId);
+            if (storageInfoRunning) return;
+            storageInfoRunning = true;
+        }
+        try {
+            scanPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    boolean ok = false;
+                    String payloadOrErr;
+                    try {
+                        payloadOrErr = storageInfo();
+                        ok = true;
+                    } catch (Throwable t) {
+                        payloadOrErr = t.getMessage() != null ? t.getMessage() : String.valueOf(t);
+                    }
+                    List<String> reqIds;
+                    synchronized (storageInfoLock) {
+                        reqIds = new ArrayList<String>(pendingStorageInfoReqIds);
+                        pendingStorageInfoReqIds.clear();
+                        storageInfoRunning = false;
+                    }
+                    if (js != null) {
+                        String quotedPayload = BridgeNet.jsStr(payloadOrErr);
+                        String okStr = ok ? "true" : "false";
+                        for (String id : reqIds) {
+                            js.eval("window.__onStorageInfoResp&&window.__onStorageInfoResp("
+                                    + BridgeNet.jsStr(id) + "," + okStr + "," + quotedPayload + ")");
+                        }
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            List<String> reqIds;
+            synchronized (storageInfoLock) {
+                reqIds = new ArrayList<String>(pendingStorageInfoReqIds);
+                pendingStorageInfoReqIds.clear();
+                storageInfoRunning = false;
+            }
+            if (js != null) {
+                String err = BridgeNet.jsStr(t.getMessage() != null ? t.getMessage() : String.valueOf(t));
+                for (String id : reqIds) {
+                    js.eval("window.__onStorageInfoResp&&window.__onStorageInfoResp("
+                            + BridgeNet.jsStr(id) + ",false," + err + ")");
+                }
+            }
+        }
     }
 
     int rescan() {
@@ -468,21 +603,32 @@ final class BridgeStorage {
         boolean listable;
     }
 
-    private static AudioCount countAudio(File d) {
-        AudioCount r = new AudioCount();
+    private static void countAudioRecursive(File d, AudioCount r, Set<String> visitedCanonDirs, int depth) {
+        if (d == null || depth > 3) return;
+        String canon;
+        try {
+            canon = d.getCanonicalPath();
+        } catch (Exception e) {
+            canon = d.getAbsolutePath();
+        }
+        if (!visitedCanonDirs.add(canon)) return;
         try {
             File[] fs = d.listFiles();
-            if (fs == null) return r;
-            r.listable = true;
+            if (fs == null) return;
+            if (depth == 0) r.listable = true;
             for (File f : fs) {
-                String n = f.getName().toLowerCase(Locale.ROOT);
-                if (n.endsWith(".mp3") || n.endsWith(".flac") || n.endsWith(".m4a")
-                        || n.endsWith(".wav") || n.endsWith(".ogg") || n.endsWith(".aac")
-                        || n.endsWith(".opus")) {
+                if (f.isDirectory()) {
+                    countAudioRecursive(f, r, visitedCanonDirs, depth + 1);
+                } else if (AudioStore.isAudio(f.getName()) && f.length() > 0) {
                     r.n++;
                 }
             }
         } catch (Exception ignored) { }
+    }
+
+    private static AudioCount countAudio(File d, Set<String> visitedCanonDirs) {
+        AudioCount r = new AudioCount();
+        countAudioRecursive(d, r, visitedCanonDirs, 0);
         return r;
     }
 
@@ -490,18 +636,40 @@ final class BridgeStorage {
         JSONObject o = new JSONObject();
         try {
             File pub = AudioStore.rootDir();
+            File pubMusic = AudioStore.publicMusicDir();
             File pri = AudioStore.privateDir(act);
             o.put("public", pub.getAbsolutePath());
             o.put("publicExists", pub.exists());
-            o.put("publicPick", AudioStore.pickWritableDir(act).getAbsolutePath());
+            o.put("publicPick", (pub.exists() && pub.canWrite() ? pub : pri).getAbsolutePath());
             o.put("private", pri.getAbsolutePath());
             o.put("privateExists", pri.exists());
-            AudioCount c1 = countAudio(pub);
-            AudioCount c2 = countAudio(pri);
-            o.put("publicAudio", c1.n);
-            o.put("privateAudio", c2.n);
-            o.put("publicListable", c1.listable);
-            o.put("privateListable", c2.listable);
+
+            List<File> roots = AudioStore.deduplicateRoots(pub, pubMusic, pri);
+            File priCanon;
+            try {
+                priCanon = pri.getCanonicalFile();
+            } catch (Exception e) {
+                priCanon = pri.getAbsoluteFile();
+            }
+            Set<String> visitedCanonDirs = new HashSet<String>();
+            int publicAudio = 0;
+            int privateAudio = 0;
+            boolean publicListable = false;
+            boolean privateListable = false;
+            for (File root : roots) {
+                AudioCount c = countAudio(root, visitedCanonDirs);
+                if (AudioStore.isSameOrChild(root, priCanon)) {
+                    privateAudio += c.n;
+                    if (c.listable) privateListable = true;
+                } else {
+                    publicAudio += c.n;
+                    if (c.listable) publicListable = true;
+                }
+            }
+            o.put("publicAudio", publicAudio);
+            o.put("privateAudio", privateAudio);
+            o.put("publicListable", publicListable);
+            o.put("privateListable", privateListable);
             o.put("allFiles", hasAllFiles());
             o.put("sdk", Build.VERSION.SDK_INT);
         } catch (Exception e) {
