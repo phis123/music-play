@@ -8,10 +8,10 @@
  *   validateReplaceSourcePayload 归一化后再交给 netapi，杜绝渲染层透传任意写入路径；
  * - 自动抓词写旁挂 .lrc 前做 assertInsideLibrary + assertSafeWriteTarget 校验。
  */
-const fs = require('fs')
+const fsp = require('fs').promises
 const netapi = require('../netapi')
 const { parseLrc } = require('../lib/lrc')
-const { validateDownloadPayload, validateReplaceSourcePayload } = require('../lib/path-guard')
+const { validateDownloadPayloadAsync, validateReplaceSourcePayloadAsync } = require('../lib/path-guard')
 const library = require('./library')
 const diag = require('./diag')
 
@@ -43,14 +43,14 @@ function handlePreview(trackId) {
 }
 
 /** 普通下载：禁止透传 overwritePath / targetPath，只能写入授权曲库根目录（P0-1） */
-function handleDownload(payload) {
-  const cleanOpts = validateDownloadPayload(payload, library.getRoot())
+async function handleDownload(payload) {
+  const cleanOpts = await validateDownloadPayloadAsync(payload, library.getRoot())
   return netapi.downloadVoice(cleanOpts)
 }
 
 /** 替换音源：目标必须过曲库白名单校验，参数统一为 targetPath（P0-1） */
 async function handleReplaceSource(payload) {
-  const cleanOpts = validateReplaceSourcePayload(payload, library.getRoot())
+  const cleanOpts = await validateReplaceSourcePayloadAsync(payload, library.getRoot())
   const res = await netapi.downloadVoice(cleanOpts)
   if (cleanOpts.targetPath) {
     library.invalidateCover(cleanOpts.targetPath)
@@ -72,12 +72,12 @@ async function handleLyricsAuto({ title, artist, filePath }) {
     if (filePath) {
       let side = ''
       try {
-        const checkedAudio = library.assertInsideLibrary(filePath)
-        side = library.assertSafeWriteTarget(checkedAudio.replace(/\.[^.]+$/, '') + '.lrc')
+        const checkedAudio = await library.assertInsideLibraryAsync(filePath)
+        side = await library.assertSafeWriteTargetAsync(checkedAudio.replace(/\.[^.]+$/, '') + '.lrc')
       } catch {
         return { ok: false, reason: 'PATH_OUTSIDE_LIBRARY：路径不在曲库授权目录内' }
       }
-      try { fs.writeFileSync(side, r.text, 'utf8') }
+      try { await fsp.writeFile(side, r.text, 'utf8') }
       catch (e) { return { ok: false, reason: 'WRITE_FAILED' + (e.code ? '(' + e.code + ')' : '') + '：写入歌词文件失败' } }
     }
     const lines = parseLrc(r.text.replace(/^\uFEFF/, ''))

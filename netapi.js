@@ -9,7 +9,7 @@ const net = require('net')
 const http = require('http')
 const https = require('https')
 const { postWeapi } = require('./lib/weapi')
-const { assertInsideLibrary, assertSafeWriteTarget } = require('./lib/path-guard')
+const { assertInsideLibraryAsync, assertSafeWriteTargetAsync } = require('./lib/path-guard')
 // Electron 只在应用内可用；测试时用 plain node 直接 require 本模块，
 // 此时 require('electron') 不存在（或只返回二进制路径字符串，无 app 对象），
 // 用一个最小的 app 桩代替，让 log() 等用到 app.getPath 的地方不至于在加载期
@@ -26,11 +26,15 @@ if (!app || typeof app.getPath !== 'function') {
 const BOOT_START_PORT = 3300
 const BOOT_MAX_PORT_TRIES = 100
 
-// 诊断日志（应用自带目录，不写系统 TEMP）
+// 诊断日志（应用自带目录，不写系统 TEMP；按序异步追加，避免阻塞事件循环）
+let _logQueue = Promise.resolve()
 function log(msg) {
   try {
     const f = path.join(app.getPath('userData'), 'netease.log')
-    fs.appendFileSync(f, `[${new Date().toISOString()}] ${msg}\n`)
+    const line = `[${new Date().toISOString()}] ${msg}\n`
+    _logQueue = _logQueue
+      .then(() => fsp.appendFile(f, line))
+      .catch(() => { /* 忽略 */ })
   } catch { /* 忽略 */ }
 }
 
@@ -378,9 +382,12 @@ function downloadTo(url, filePath, onProgress) {
     // 否则 out.destroy() 刚触发时尚未释放底层 fd，同步 unlinkSync 可能因 EBUSY/EPERM 失败残留 .downloading。
     const closeAndCleanup = (done) => {
       const unlinkTemp = () => {
-        fs.unlink(filePath, () => {
-          try { if (fs.existsSync(filePath)) fs.unlinkSync(filePath) } catch { /* 忽略 */ }
-          done()
+        fs.unlink(filePath, (err) => {
+          if (!err || err.code === 'ENOENT') {
+            done()
+            return
+          }
+          fs.unlink(filePath, () => done())
         })
       }
       if (!out) {
@@ -465,7 +472,7 @@ async function downloadVoice({ voice, song, dir, targetPath, overwritePath }) {
   const baseDir = dir || path.join(app.getPath('music'), 'music-play')
   let checkedTarget = ''
   if (rawTarget !== undefined && rawTarget !== null) {
-    checkedTarget = dir ? assertInsideLibrary(rawTarget, dir) : assertInsideLibrary(rawTarget)
+    checkedTarget = dir ? await assertInsideLibraryAsync(rawTarget, dir) : await assertInsideLibraryAsync(rawTarget)
   }
   const target = checkedTarget ? path.dirname(checkedTarget) : baseDir
 
@@ -474,7 +481,14 @@ async function downloadVoice({ voice, song, dir, targetPath, overwritePath }) {
     const base = sanitize(song && song.name ? song.name : voice.title || 'voice')
     file = path.join(target, `${base}.mp3`)
     let n = 1
-    while (fs.existsSync(file)) { file = path.join(target, `${base} (${n++}).mp3`) }
+    while (true) {
+      try {
+        await fsp.access(file)
+        file = path.join(target, `${base} (${n++}).mp3`)
+      } catch {
+        break
+      }
+    }
   }
 
   const key = path.resolve(file)
@@ -495,8 +509,8 @@ async function downloadVoiceOnce({ voice, song, target, file }) {
   if (!url) throw new Error('拿不到音频地址（可能是 VIP 限制）')
 
   const tmpFile = file + '.downloading'
-  assertSafeWriteTarget(file, target)
-  assertSafeWriteTarget(tmpFile, target)
+  await assertSafeWriteTargetAsync(file, target)
+  await assertSafeWriteTargetAsync(tmpFile, target)
   try {
     const dl = await downloadTo(url, tmpFile)
     if (!dl || dl.bytes < 1024) {
@@ -528,14 +542,14 @@ async function downloadVoiceOnce({ voice, song, target, file }) {
     const imgBuf = await coverBuffer(song && song.cover ? song : { name: (song && song.name) || voice.title, artist: song && song.artist, cover: (song && song.cover) || voice.cover })
     if (imgBuf && imgBuf.length) {
       try {
-        const jpgSide = assertSafeWriteTarget(file.replace(/\.[^.]+$/, '') + '.jpg', target)
-        fs.writeFileSync(jpgSide, imgBuf)
+        const jpgSide = await assertSafeWriteTargetAsync(file.replace(/\.[^.]+$/, '') + '.jpg', target)
+        await fsp.writeFile(jpgSide, imgBuf)
       } catch { }
     }
     if (imgBuf && imgBuf.length) {
       tags.image = { mime: 'image/jpeg', type: { id: 3, name: 'front cover' }, description: 'cover', imageBuffer: imgBuf }
     }
-    if (Object.keys(tags).length) NodeID3.write(tags, file)
+    if (Object.keys(tags).length) await NodeID3.Promise.write(tags, file)
   } catch (e) {
     log('写标签失败: ' + (e && e.message))
   }
@@ -546,7 +560,7 @@ async function downloadVoiceOnce({ voice, song, target, file }) {
     const text = song && song.id ? await lyric(song.id) : ''
     if (text && text.trim()) {
       const candidateLrc = sidecarLrcPath(file)
-      lrcFile = assertSafeWriteTarget(candidateLrc, target)
+      lrcFile = await assertSafeWriteTargetAsync(candidateLrc, target)
       await fsp.writeFile(lrcFile, text, 'utf8')
     }
   } catch { /* 歌词失败不影响下载 */ }
