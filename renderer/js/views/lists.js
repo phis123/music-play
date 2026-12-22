@@ -25,6 +25,17 @@ export function renderSidebar() {
 }
 
 
+export function patchSidebarPlaylistCount(plId, count) {
+  const el = document.querySelector(`#plList .nav-item[data-route="#/playlist/${plId}"] .pl-n`)
+  if (el) {
+    el.textContent = String(count)
+    return true
+  }
+  renderSidebar()
+  return false
+}
+
+
 export function closeAddMenu() {
   document.getElementById('addMenu')?.remove()
 }
@@ -59,13 +70,23 @@ export function openAddMenu(t, anchor) {
     const v = getPlaylists()
     const pl = v.find((x) => x.id === b.dataset.pl)
     if (!pl) return
-    if (!pl.tracks.some((x) => x.path === t.path)) {
+    const added = !pl.tracks.some((x) => x.path === t.path)
+    if (added) {
       pl.tracks.push({ path: t.path, title: t.title, artist: t.artist, duration: t.duration })
     }
     savePlaylists(v)
     closeAddMenu()
-    renderSidebar()
-    render()
+    patchSidebarPlaylistCount(pl.id, pl.tracks.length)
+    if (added && location.hash === `#/playlist/${pl.id}`) {
+      if (pl.tracks.length === 1) {
+        render()
+      } else {
+        const base = currentListBaseTracks()
+        const subEl = document.querySelector('#view .hero-sub')
+        if (subEl) subEl.textContent = `共 ${pl.tracks.length} 首${totalDurStr(base)}`
+        updateListBody()
+      }
+    }
   })
   setTimeout(() => document.addEventListener('click', closeAddMenu, { once: true }), 0)
 }
@@ -146,8 +167,10 @@ export function currentListBaseTracks() {
 
 const LIST_FIRST_CHUNK = 40
 const LIST_NEXT_CHUNK = 50
+const LIST_FRAME_BUDGET_MS = 12
 let _pendingListRows = []
 let _pendingListIsPlaylist = false
+let _listMountedOffset = 0
 
 function renderListSliceHtml(slice, startOffset, isPlaylist) {
   const paused = !audio || audio.paused
@@ -192,34 +215,87 @@ export function renderCurrentListRowsHtml() {
   state.shownTracks = shown
   _pendingListRows = shown
   _pendingListIsPlaylist = isPlaylist
-  if (!shown.length) return `<div class="search-hint">没有符合筛选条件的歌曲</div>`
+  if (!shown.length) {
+    _listMountedOffset = 0
+    return `<div class="search-hint">没有符合筛选条件的歌曲</div>`
+  }
   const firstSlice = shown.slice(0, LIST_FIRST_CHUNK)
+  _listMountedOffset = firstSlice.length
   return `<div class="tracklist" id="deskTrackList">${renderListSliceHtml(firstSlice, 0, isPlaylist)}</div>`
 }
 
 
 export async function mountListRowsChunked() {
   const token = nextSongChunkToken()
-  const list = _pendingListRows
   const isPlaylist = _pendingListIsPlaylist
-  if (!list || list.length <= LIST_FIRST_CHUNK) return
+  if (!_pendingListRows || _pendingListRows.length <= _listMountedOffset) return
   await new Promise((resolve) => requestAnimationFrame(resolve))
   if (token !== getSongChunkToken()) return
-  let offset = LIST_FIRST_CHUNK
-  let deadline = performance.now() + 32
-  while (offset < list.length) {
+  let deadline = performance.now() + LIST_FRAME_BUDGET_MS
+  while (_listMountedOffset < _pendingListRows.length) {
     if (token !== getSongChunkToken()) return
     const box = document.getElementById('deskTrackList')
     if (!box) return
-    const slice = list.slice(offset, offset + LIST_NEXT_CHUNK)
+    const start = _listMountedOffset
+    const slice = _pendingListRows.slice(start, start + LIST_NEXT_CHUNK)
     if (!slice.length) break
-    box.insertAdjacentHTML('beforeend', renderListSliceHtml(slice, offset, isPlaylist))
+    box.insertAdjacentHTML('beforeend', renderListSliceHtml(slice, start, isPlaylist))
     observeCovers(box)
-    offset += slice.length
-    if (offset < list.length && performance.now() >= deadline) {
+    _listMountedOffset = start + slice.length
+    if (_listMountedOffset < _pendingListRows.length && performance.now() >= deadline) {
       await new Promise((resolve) => requestAnimationFrame(resolve))
-      deadline = performance.now() + 32
+      deadline = performance.now() + LIST_FRAME_BUDGET_MS
     }
+  }
+}
+
+
+export function removePlaylistTrackInView(pl, rmPath, rowEl) {
+  const rmShownIdx = _pendingListRows.findIndex((x) => x && x.path === rmPath)
+  state.shownTracks = (state.shownTracks || []).filter((x) => x && x.path !== rmPath)
+  _pendingListRows = _pendingListRows.filter((x) => x && x.path !== rmPath)
+  if (rmShownIdx >= 0 && rmShownIdx < _listMountedOffset) {
+    _listMountedOffset = Math.max(0, _listMountedOffset - 1)
+  }
+
+  const base = pl.tracks.map((r) => getTrackByPath(r.path) || r)
+  const subEl = document.querySelector('#view .hero-sub')
+  if (subEl) subEl.textContent = `共 ${pl.tracks.length} 首${totalDurStr(base)}`
+
+  if (!pl.tracks.length) {
+    nextSongChunkToken()
+    _listMountedOffset = 0
+    document.querySelector('#view .list-toolbar')?.remove()
+    const body = $('#listBody')
+    const emptyHtml = `<div class="empty-state">
+      <div class="empty-medallion">${ico('playlist', 'ic--lg')}</div>
+      <div class="empty-title">这个歌单还没有歌曲</div>
+      <div class="empty-desc">点击歌曲行右侧的加号按钮即可添加到此歌单</div>
+    </div>`
+    if (body) body.innerHTML = emptyHtml
+    else render()
+    return
+  }
+
+  const targetRow = rowEl || Array.from(document.querySelectorAll('#deskTrackList .track-row')).find((el) => el.dataset.path === rmPath)
+  if (targetRow) {
+    const idxNumEl = targetRow.querySelector('.idx-num')
+    let nextNo = idxNumEl ? +idxNumEl.textContent : 1
+    let sib = targetRow.nextElementSibling
+    targetRow.remove()
+    while (sib) {
+      if (sib.classList && sib.classList.contains('track-row')) {
+        const num = sib.querySelector('.idx-num')
+        if (num) num.textContent = String(nextNo)
+        nextNo++
+      }
+      sib = sib.nextElementSibling
+    }
+  }
+  const listEl = document.getElementById('deskTrackList')
+  if (listEl && !listEl.querySelector('.track-row') && !_pendingListRows.length) {
+    const body = $('#listBody')
+    if (body) body.innerHTML = '<div class="search-hint">没有符合筛选条件的歌曲</div>'
   }
 }
 

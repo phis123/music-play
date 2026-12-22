@@ -9,6 +9,7 @@ export let _navYieldUntil = 0
 
 let _impChunkRaf = 0
 let _songChunkToken = 0
+let _queueChunkToken = 0
 
 /** 取消「批量导入分片渲染」占用的 rAF（切页时调用，避免旧列表继续往新视图里追加） */
 export function cancelImpChunks() {
@@ -21,9 +22,15 @@ export function setImpChunkRaf(id) { _impChunkRaf = id }
 export function nextSongChunkToken() { return ++_songChunkToken }
 export function getSongChunkToken() { return _songChunkToken }
 
+/** 播放队列抽屉分片渲染代际号：关闭/重绘/切页时递增以取消旧的分片循环 */
+export function nextQueueChunkToken() { return ++_queueChunkToken }
+export function getQueueChunkToken() { return _queueChunkToken }
+export function cancelQueueChunks() { _queueChunkToken++ }
+
 export function markNavTransition() {
   _navYieldUntil = Date.now() + 240
   _songChunkToken++
+  _queueChunkToken++
   cancelImpChunks()
 }
 
