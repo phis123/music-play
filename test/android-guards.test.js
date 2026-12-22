@@ -59,7 +59,8 @@ test('HTTPS 传输安全防线：禁止明文 HTTP（Manifest / CSP / BridgeNet 
   const bridgeNet = fs.readFileSync(path.join(JAVA_DIR, 'BridgeNet.java'), 'utf8')
   const validateBlock = bridgeNet.match(/static\s+ValidatedTarget\s+validateUrl\s*\(\s*String\s+urlStr\s*,\s*HostResolver\s+resolver\s*\)\s*throws\s+IOException\s*\{[\s\S]*?^\s{4}\}/m)
   assert.ok(validateBlock, 'BridgeNet.java 应定义 validateUrl')
-  assert.match(validateBlock[0], /!"https"\.equals\(proto\)/)
+  assert.match(validateBlock[0], /"https"\.equals\(proto\)/)
+  assert.match(validateBlock[0], /if\s*\(\s*!https\s*\)/)
   assert.doesNotMatch(validateBlock[0], /"http"\.equals\(proto\)/)
 
   const vm = require('node:vm')
