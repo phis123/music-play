@@ -37,6 +37,11 @@ export const SYNC_PAIRS = [
     dst: 'android/app/assets/js/lufs.js',
     why: 'ITU-R BS.1770-4 响度与峰值防削波增益计算桌面端 / Android 共享 UMD 实现',
   },
+  {
+    src: 'lib/session.js',
+    dst: 'android/app/assets/js/session.js',
+    why: '播放会话紧凑编解码与居中窗口降级桌面端 / Android 共用同一份 UMD 实现',
+  },
 ]
 
 /** 需要校验本地引用（src/href）都存在的 assets 页面 */

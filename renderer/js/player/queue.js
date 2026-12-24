@@ -94,6 +94,23 @@ export function applyVolume(v, muted) {
 let _posSaveAt = 0
 let _lastSavedPosPath = ''
 let _lastSavedPosSec = -1
+let _deskSessionStore = null
+
+function getDeskSessionStore() {
+  if (_deskSessionStore) return _deskSessionStore
+  const mod = typeof globalThis !== 'undefined' ? globalThis.MusicPlaySession : null
+  if (mod && typeof mod.createSessionStore === 'function') {
+    _deskSessionStore = mod.createSessionStore({ prefix: 'desk' })
+    return _deskSessionStore
+  }
+  return null
+}
+
+function clearDeskSessionFallback() {
+  try { localStorage.removeItem('desk:session') } catch { }
+  try { localStorage.removeItem('desk:queue') } catch { }
+  try { localStorage.removeItem('desk:pos') } catch { }
+}
 
 /** timeupdate 节流：每 4 秒且整数秒变化时把播放位置落盘一次（暂停/未变化时跳过） */
 export function maybeAutoSavePosition() {
@@ -108,22 +125,45 @@ export function maybeAutoSavePosition() {
   savePlayerSession(true)
 }
 
-export function savePlayerSession(posOnly) {
+export function savePlayerSession(posOnly, overrideSec) {
   try {
+    const store = getDeskSessionStore()
     const curTrack = state.tracks[state.cur]
     const curPath = curTrack ? curTrack.path : (state.queuePaths[state.qPos] || '')
-    if (!curPath) return
+    if (!state.queuePaths.length || !curPath) {
+      if (!posOnly) {
+        _lastSavedPosPath = ''
+        _lastSavedPosSec = -1
+        if (store) store.clear()
+        else clearDeskSessionFallback()
+      }
+      return
+    }
+    const rawSec = Math.floor(audio.currentTime || 0)
+    const sec = (Number.isFinite(overrideSec) && overrideSec > 0 && rawSec === 0)
+      ? Math.floor(overrideSec)
+      : rawSec
+    _lastSavedPosPath = curPath
+    _lastSavedPosSec = sec
+    if (store) {
+      store.save({
+        queuePaths: state.queuePaths,
+        cur: state.qPos,
+        path: curPath,
+        mode: state.mode,
+        pos: sec,
+        posOnly: !!posOnly,
+      })
+      return
+    }
     if (!posOnly) {
       localStorage.setItem('desk:session', JSON.stringify({
-        queue: state.queuePaths.slice(0, 500),
+        queue: state.queuePaths,
         qPos: state.qPos,
         path: curPath,
         mode: state.mode,
       }))
     }
-    const sec = Math.floor(audio.currentTime || 0)
-    _lastSavedPosPath = curPath
-    _lastSavedPosSec = sec
     localStorage.setItem('desk:pos', JSON.stringify({
       path: curPath,
       pos: sec,
@@ -135,20 +175,38 @@ export function savePlayerSession(posOnly) {
 export async function restorePlayerSession() {
   if (!state.tracks.length || state.cur >= 0) return
   try {
-    const sess = JSON.parse(localStorage.getItem('desk:session') || 'null')
-    if (!sess || !sess.path) return
-    const validQ = (sess.queue || []).filter((p) => trackByPath(p))
+    const store = getDeskSessionStore()
+    let sess = store ? store.load() : null
+    if (!sess && !store) {
+      const legacy = JSON.parse(localStorage.getItem('desk:session') || 'null')
+      if (legacy && Array.isArray(legacy.queue) && legacy.queue.length) {
+        const posObj = JSON.parse(localStorage.getItem('desk:pos') || 'null')
+        sess = {
+          version: 1,
+          queue: legacy.queue,
+          cur: Number.isInteger(legacy.qPos) ? legacy.qPos : 0,
+          path: legacy.path || '',
+          mode: legacy.mode || '',
+          posObj,
+        }
+      }
+    }
+    if (!sess || !sess.queue.length) return
+    const validQ = sess.queue.filter((p) => trackByPath(p))
     if (!validQ.length) return
-    let qi = validQ.indexOf(sess.path)
-    if (qi < 0) qi = Math.min(Math.max(0, sess.qPos || 0), validQ.length - 1)
+    let qi = sess.path ? validQ.indexOf(sess.path) : -1
+    if (qi < 0) qi = Math.min(Math.max(0, sess.cur || 0), validQ.length - 1)
     const t = trackByPath(validQ[qi])
     if (!t) return
+    if (store && sess.version === 2 && validQ.length === sess.queue.length) {
+      store.primeSavedQueue(validQ)
+    }
     state.queuePaths = validQ
     state.qPos = qi
     if (sess.mode) state.mode = sess.mode
-    const posObj = JSON.parse(localStorage.getItem('desk:pos') || 'null')
+    const posObj = sess.posObj
     const savedSec = (posObj && posObj.path === t.path && posObj.pos > 0) ? posObj.pos : 0
-    await playTrack(t, state.tracks.indexOf(t), { autoPlay: false, restoreSec: savedSec })
+    await playTrack(t, state.tracks.indexOf(t), { autoPlay: false, restoreSec: savedSec, keepQueue: true })
     paintPlayMode()
   } catch { }
 }
@@ -374,7 +432,7 @@ export async function playTrack(t, i, opts = {}) {
   $('#pbDur').textContent = fmt(t.duration || 0)
   applyCurrentTrackGain()
   paintPlayMode()
-  savePlayerSession()
+  savePlayerSession(false, opts.restoreSec)
 
   setCover($('#pbCover'), '')
   setCover($('#lpCover'), '')

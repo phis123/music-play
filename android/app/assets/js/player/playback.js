@@ -9,27 +9,69 @@ window.MP = window.MP || {};
 let _posSaveTimer = 0;
 
 let _lastSavedPosKey = '';
+let _mobileSessionStore = null;
+
+function getMobileSessionStore() {
+  if (_mobileSessionStore) return _mobileSessionStore;
+  const mod = typeof globalThis !== 'undefined' ? globalThis.MusicPlaySession : null;
+  if (mod && typeof mod.createSessionStore === 'function') {
+    _mobileSessionStore = mod.createSessionStore({ prefix: 'player' });
+    return _mobileSessionStore;
+  }
+  return null;
+}
+
+function clearMobileSessionFallback() {
+  try { localStorage.removeItem('player:session'); } catch (e) { }
+  try { localStorage.removeItem('player:queue'); } catch (e) { }
+  try { localStorage.removeItem('player:pos'); } catch (e) { }
+}
 
 function savePlayerSession(posOnly) {
   try {
-    if (!posOnly && S.queuePaths.length && S.cur >= 0) {
-      localStorage.setItem('player:session', JSON.stringify({
-        q: S.queuePaths.slice(0, 500),
-        cur: S.cur,
-        path: S.queuePaths[S.cur] || '',
-      }));
+    const store = getMobileSessionStore();
+    if (!S.queuePaths.length || S.cur < 0) {
+      if (!posOnly) {
+        _lastSavedPosKey = '';
+        if (store) store.clear();
+        else clearMobileSessionFallback();
+      }
+      return;
     }
-    const p = S.queuePaths[S.cur];
-    if (p) {
-      const secInt = Math.floor(S.pos || 0);
-      const key = p + '|' + secInt;
-      if (posOnly && key === _lastSavedPosKey) return;
-      _lastSavedPosKey = key;
-      localStorage.setItem('player:pos', JSON.stringify({
+    const p = S.queuePaths[S.cur] || '';
+    if (!p) {
+      if (!posOnly) {
+        _lastSavedPosKey = '';
+        if (store) store.clear();
+        else clearMobileSessionFallback();
+      }
+      return;
+    }
+    const secInt = Math.floor(S.pos || 0);
+    const key = p + '|' + secInt;
+    if (posOnly && key === _lastSavedPosKey) return;
+    _lastSavedPosKey = key;
+    if (store) {
+      store.save({
+        queuePaths: S.queuePaths,
+        cur: S.cur,
         path: p,
         pos: secInt,
+        posOnly: !!posOnly,
+      });
+      return;
+    }
+    if (!posOnly) {
+      localStorage.setItem('player:session', JSON.stringify({
+        q: S.queuePaths,
+        cur: S.cur,
+        path: p,
       }));
     }
+    localStorage.setItem('player:pos', JSON.stringify({
+      path: p,
+      pos: secInt,
+    }));
   } catch (e) { }
 }
 
@@ -37,17 +79,35 @@ function restorePlayerSession() {
   if (S._sessionRestored || !S.tracks.length || S.queuePaths.length) return;
   S._sessionRestored = true;
   try {
-    const raw = JSON.parse(localStorage.getItem('player:session') || 'null');
-    if (!raw || !Array.isArray(raw.q) || !raw.q.length) return;
-    const valid = raw.q.filter((p) => !!trackByPath(p));
+    const store = getMobileSessionStore();
+    let raw = store ? store.load() : null;
+    if (!raw && !store) {
+      const legacy = JSON.parse(localStorage.getItem('player:session') || 'null');
+      if (legacy && Array.isArray(legacy.q) && legacy.q.length) {
+        const posObj = JSON.parse(localStorage.getItem('player:pos') || 'null');
+        raw = {
+          version: 1,
+          queue: legacy.q,
+          cur: Number.isInteger(legacy.cur) ? legacy.cur : 0,
+          path: legacy.path || '',
+          mode: '',
+          posObj,
+        };
+      }
+    }
+    if (!raw || !raw.queue.length) return;
+    const valid = raw.queue.filter((p) => !!trackByPath(p));
     if (!valid.length) return;
-    let idx = valid.indexOf(raw.path);
+    let idx = raw.path ? valid.indexOf(raw.path) : -1;
     if (idx < 0) idx = Math.min(Math.max(0, raw.cur || 0), valid.length - 1);
     const t = trackByPath(valid[idx]);
     if (!t) return;
+    if (store && raw.version === 2 && valid.length === raw.queue.length) {
+      store.primeSavedQueue(valid);
+    }
     S.queuePaths = valid;
     S.cur = idx;
-    const posObj = JSON.parse(localStorage.getItem('player:pos') || 'null');
+    const posObj = raw.posObj;
     const savedSec = (posObj && posObj.path === t.path && posObj.pos > 0) ? posObj.pos : 0;
     S.pos = savedSec;
     S.dur = t.duration || 0;
