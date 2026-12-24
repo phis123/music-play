@@ -13,8 +13,12 @@ let _lastSavedPosKey = '';
 function savePlayerSession(posOnly) {
   try {
     if (!posOnly && S.queuePaths.length && S.cur >= 0) {
+      const origQ = (Array.isArray(S.originalQueuePaths) && S.originalQueuePaths.length)
+        ? S.originalQueuePaths
+        : S.queuePaths;
       localStorage.setItem('player:session', JSON.stringify({
         q: S.queuePaths.slice(0, 500),
+        origQ: origQ.slice(0, 500),
         cur: S.cur,
         path: S.queuePaths[S.cur] || '',
       }));
@@ -45,8 +49,14 @@ function restorePlayerSession() {
     if (idx < 0) idx = Math.min(Math.max(0, raw.cur || 0), valid.length - 1);
     const t = trackByPath(valid[idx]);
     if (!t) return;
+    const validOrig = Array.isArray(raw.origQ)
+      ? raw.origQ.filter((p) => !!trackByPath(p))
+      : [];
     S.queuePaths = valid;
+    S.originalQueuePaths = validOrig.length ? validOrig : valid.slice();
     S.cur = idx;
+    S.hist = [];
+    if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
     const posObj = JSON.parse(localStorage.getItem('player:pos') || 'null');
     const savedSec = (posObj && posObj.path === t.path && posObj.pos > 0) ? posObj.pos : 0;
     S.pos = savedSec;

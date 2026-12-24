@@ -15,6 +15,7 @@ const S = {
   cur: -1,
   queue: [],                            // 当前播放序列（数组 index 指向 tracks 或 fav/pl 列表）
   queuePaths: [],
+  originalQueuePaths: [],
   playing: false,
   pos: 0,
   dur: 0,

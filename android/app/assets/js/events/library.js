@@ -70,10 +70,10 @@ function handleLibraryAndTrackClick(e) {
   const plShufBtn = e.target.closest('[data-plshuffle]');
   if (plShufBtn) {
     const p = S.playlists.find((x) => x.id === plShufBtn.dataset.plshuffle);
-    const list = p ? shuffled(p.tracks.map(trackByPath).filter(Boolean)) : [];
+    const list = p ? p.tracks.map(trackByPath).filter(Boolean) : [];
     if (!list.length) { toast('歌单是空的'); return true; }
-    ensureShuffle();
-    playAt(list, 0);
+    ensureShuffle(true);
+    playAt(list, 0, { randomStart: true });
     toast('随机播放 ' + list.length + ' 首');
     return true;
   }

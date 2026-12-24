@@ -328,6 +328,26 @@ export function patchQueueCount() {
 }
 
 
+export function patchQueueList(opts = {}) {
+  if (state.sheetKind !== 'queue') return
+  cancelQueueChunks()
+  patchQueueMode()
+  patchQueueCount()
+  const box = document.getElementById('qListBox')
+  if (!box) return
+  const paused = !audio || audio.paused
+  const firstSlice = state.queuePaths.slice(0, QUEUE_FIRST_CHUNK)
+  _queueMountedOffset = firstSlice.length
+  box.innerHTML = firstSlice.map((p, i) => queueItemHtml(p, i, paused)).join('') || '<div class="search-hint">播放队列为空</div>'
+  if (state.queuePaths.length > QUEUE_FIRST_CHUNK) {
+    mountQueueRowsChunked(opts)
+  } else if (opts.scrollToCur) {
+    const curEl = box.querySelector('.q-item.cur')
+    if (curEl && curEl.scrollIntoView) curEl.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }
+}
+
+
 export function patchQueueActive() {
   if (state.sheetKind !== 'queue') return
   const box = document.getElementById('qListBox')

@@ -208,8 +208,16 @@ export function bindGlobal() {
         const rmIdx = +qRm.dataset.qRm
         if (rmIdx >= 0 && rmIdx < state.queuePaths.length) {
           const wasCur = rmIdx === state.qPos
+          const rmPath = state.queuePaths[rmIdx]
           state.queuePaths.splice(rmIdx, 1)
+          if (Array.isArray(state.originalQueuePaths) && rmPath && !state.queuePaths.includes(rmPath)) {
+            const origIdx = state.originalQueuePaths.indexOf(rmPath)
+            if (origIdx >= 0) state.originalQueuePaths.splice(origIdx, 1)
+          }
           if (!state.queuePaths.length) {
+            state.originalQueuePaths = []
+            state.hist = []
+            if (state.shufflePlayed && typeof state.shufflePlayed.clear === 'function') state.shufflePlayed.clear()
             state.qPos = -1
             state.cur = -1
             audio.pause()
@@ -232,6 +240,9 @@ export function bindGlobal() {
       }
       if (e.target.closest('[data-q-clear]')) {
         state.queuePaths = []
+        state.originalQueuePaths = []
+        state.hist = []
+        if (state.shufflePlayed && typeof state.shufflePlayed.clear === 'function') state.shufflePlayed.clear()
         state.qPos = -1
         state.cur = -1
         audio.pause()
