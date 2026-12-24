@@ -53,7 +53,8 @@ test('路径校验：库外路径一律拒绝，库内路径放行（含 ../ 与
     authorizeDir(lib)
     const inside = path.join(lib, 'a.mp3')
     fs.writeFileSync(inside, 'x')
-    assert.equal(assertInsideLibrary(inside), inside)
+    const realpathSync = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync
+    assert.equal(assertInsideLibrary(inside), realpathSync(inside))
     assert.throws(() => assertInsideLibrary(path.join(lib, '..', path.basename(outside), 'x.mp3')))
     assert.throws(() => assertInsideLibrary(path.join(outside, 'x.mp3')))
     // 指向库外的符号链接必须被拒绝（Windows 上创建失败则跳过该断言）

@@ -8,6 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { sortTracksByTitle } = require('../lib/library-scan')
+const realpathSync = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync
 
 const ROOT = path.resolve(__dirname, '..')
 const LIB_PATH = path.join(ROOT, 'main', 'library.js')
@@ -387,10 +388,11 @@ test('主进程增量缓存：handleDelete / handleDownload / handleLyricsAuto �
 
   try {
     // 1) handleDelete：删除 p1，返回 { ok: true, removed, path }，且不立即同步重写 scan-cache.json
+    const expectedDeletedPath = realpathSync(p1)
     const delRes = await boot1.library.handleDelete(p1)
     assert.equal(delRes.ok, true)
     assert.equal(delRes.removed, 1)
-    assert.equal(delRes.path, p1)
+    assert.equal(delRes.path, expectedDeletedPath)
     assert.equal(immediateScanCacheWrites, 0, '单曲删除热路径不应立即全量重写 scan-cache.json')
 
     // 2) handleDownload：下载新曲目 newDlPath，返回 { ...res, track } 并写入内存 scanCacheMap
