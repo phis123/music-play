@@ -8,6 +8,8 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -42,9 +44,12 @@ final class BridgeNet {
 
     /** 单文件下载上限 200MB（对齐桌面端 netapi.js::MAX_DOWNLOAD_BYTES） */
     static final long MAX_DOWNLOAD_BYTES = 200L * 1024 * 1024;
+    /** 在线试听临时缓存上限 64MB，防内存/磁盘耗尽 */
+    static final long MAX_PREVIEW_BYTES = 64L * 1024 * 1024;
     /** 文本接口响应上限 16MB，防内存打爆 */
     static final int MAX_HTTP_TEXT_BYTES = 16 * 1024 * 1024;
     private static final int MAX_REDIRECTS = 5;
+    static final String PREVIEW_CACHE_SUBDIR = "mp_preview";
 
     private static final String[] ALLOWED_HOST_SUFFIXES = {
             "163.com",
@@ -62,15 +67,37 @@ final class BridgeNet {
         InetAddress[] resolve(String host) throws IOException;
     }
 
-    interface PlaybackUrlCallback {
-        void onAllowed(String resolvedUrl);
-        void onRejected(String reason);
+    interface ConnectionFactory {
+        HttpURLConnection open(ValidatedTarget target, String method, int connectMs, int readMs) throws IOException;
+    }
+
+    interface PreviewCancelCheck {
+        boolean isCancelled();
+        void onConnectionOpened(HttpURLConnection conn);
+    }
+
+    interface PlaybackSink {
+        void setLocalFile(String canonicalPath) throws IOException;
+        void setPreviewFileDescriptor(FileDescriptor fd) throws IOException;
+    }
+
+    static final class PreviewCancelledException extends IOException {
+        PreviewCancelledException() {
+            super("试听加载已取消");
+        }
     }
 
     private static final HostResolver DEFAULT_HOST_RESOLVER = new HostResolver() {
         @Override
         public InetAddress[] resolve(String host) throws IOException {
             return InetAddress.getAllByName(host);
+        }
+    };
+
+    private static final ConnectionFactory DEFAULT_CONNECTION_FACTORY = new ConnectionFactory() {
+        @Override
+        public HttpURLConnection open(ValidatedTarget target, String method, int connectMs, int readMs) throws IOException {
+            return configureConn(target, method, connectMs, readMs);
         }
     };
 
@@ -380,12 +407,34 @@ final class BridgeNet {
     private static OpenedConnection openAllowedConnWithUrl(
             String urlStr, String method, byte[] body, String contentType,
             int connectMs, int readMs) throws IOException {
+        return openAllowedConnWithUrl(
+                urlStr, method, body, contentType, connectMs, readMs,
+                DEFAULT_HOST_RESOLVER, DEFAULT_CONNECTION_FACTORY, null);
+    }
+
+    private static OpenedConnection openAllowedConnWithUrl(
+            String urlStr, String method, byte[] body, String contentType,
+            int connectMs, int readMs,
+            HostResolver resolver, ConnectionFactory connFactory,
+            PreviewCancelCheck cancel) throws IOException {
+        HostResolver r = resolver != null ? resolver : DEFAULT_HOST_RESOLVER;
+        ConnectionFactory cf = connFactory != null ? connFactory : DEFAULT_CONNECTION_FACTORY;
         String curUrl = urlStr;
         String curMethod = method;
         byte[] curBody = body;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            ValidatedTarget target = validateUrl(curUrl);
-            HttpURLConnection c = configureConn(target, curMethod, connectMs, readMs);
+            if (cancel != null && cancel.isCancelled()) {
+                throw new PreviewCancelledException();
+            }
+            ValidatedTarget target = validateUrl(curUrl, r);
+            HttpURLConnection c = cf.open(target, curMethod, connectMs, readMs);
+            if (cancel != null) {
+                cancel.onConnectionOpened(c);
+                if (cancel.isCancelled()) {
+                    try { c.disconnect(); } catch (Exception ignored) { }
+                    throw new PreviewCancelledException();
+                }
+            }
             if ("POST".equals(curMethod) && curBody != null) {
                 c.setDoOutput(true);
                 if (contentType != null) c.setRequestProperty("Content-Type", contentType);
@@ -429,56 +478,148 @@ final class BridgeNet {
     }
 
     static HttpURLConnection openAllowedGet(String urlStr, int connectMs, int readMs) throws IOException {
-        return openAllowedConn(urlStr, "GET", null, null, connectMs, readMs);
+        return openAllowedGet(urlStr, connectMs, readMs, DEFAULT_HOST_RESOLVER, DEFAULT_CONNECTION_FACTORY, null);
+    }
+
+    static HttpURLConnection openAllowedGet(
+            String urlStr, int connectMs, int readMs,
+            HostResolver resolver, ConnectionFactory connFactory,
+            PreviewCancelCheck cancel) throws IOException {
+        return openAllowedConnWithUrl(
+                urlStr, "GET", null, null, connectMs, readMs,
+                resolver, connFactory, cancel).conn;
+    }
+
+    private static void validatePreviewResponse(HttpURLConnection c, long maxBytes) throws IOException {
+        int code = c.getResponseCode();
+        if (code < 200 || code >= 300) {
+            throw new IOException("HTTP " + code + " " + c.getResponseMessage());
+        }
+        String ct = c.getContentType();
+        if (ct != null && !ct.trim().isEmpty()) {
+            String lower = ct.toLowerCase(Locale.ROOT);
+            if (lower.contains("text/html")
+                    || lower.contains("json")
+                    || lower.contains("text/plain")
+                    || lower.contains("xml")
+                    || lower.contains("javascript")) {
+                throw new IOException("服务器返回的不是音频（" + ct + "）");
+            }
+        }
+        long total = c.getContentLengthLong();
+        if (total > maxBytes) {
+            throw new IOException("试听音频体积超过上限，已拒绝加载");
+        }
     }
 
     /**
-     * 校验试听 URL 并手动跟踪重定向，返回最终通过白名单与内网 IP 校验的逻辑 HTTPS URL（非 pinned IP 字面量）。
-     * 优先使用 HEAD 避免拉取音频正文；若 CDN 不支持 HEAD（403/405/501），降级为 GET 仅解析最终跳转目标后立即断开。
+     * 通过 BridgeNet.openAllowedGet（DNS IP 绑定 + 每跳重定向校验 + 仅 HTTPS）拉取在线试听音频到应用私有缓存临时文件。
+     * 绝不将原始远程 URL 字符串交给 MediaPlayer.setDataSource(String)。
      */
-    static String resolveAllowedPlaybackUrl(String urlStr, int connectMs, int readMs) throws IOException {
-        validateUrl(urlStr);
-        OpenedConnection opened = null;
+    static File fetchPreviewToTempFile(
+            String urlStr, File cacheDir, int connectMs, int readMs,
+            PreviewCancelCheck cancel) throws IOException {
+        return fetchPreviewToTempFile(
+                urlStr, cacheDir, connectMs, readMs, MAX_PREVIEW_BYTES,
+                DEFAULT_HOST_RESOLVER, DEFAULT_CONNECTION_FACTORY, cancel);
+    }
+
+    static File fetchPreviewToTempFile(
+            String urlStr, File cacheDir, int connectMs, int readMs,
+            long maxBytes, HostResolver resolver, ConnectionFactory connFactory,
+            PreviewCancelCheck cancel) throws IOException {
+        if (cancel != null && cancel.isCancelled()) {
+            throw new PreviewCancelledException();
+        }
+        if (cacheDir == null) {
+            throw new IOException("缺少缓存目录，无法加载在线试听");
+        }
+        long limit = maxBytes > 0 ? Math.min(maxBytes, MAX_DOWNLOAD_BYTES) : MAX_PREVIEW_BYTES;
+        File previewDir = new File(cacheDir, PREVIEW_CACHE_SUBDIR);
+        if (!previewDir.exists() && !previewDir.mkdirs() && !previewDir.isDirectory()) {
+            throw new IOException("无法创建试听缓存目录");
+        }
+        HttpURLConnection c = null;
+        InputStream is = null;
+        FileOutputStream fos = null;
+        File tmp = null;
+        boolean ok = false;
         try {
-            opened = openAllowedConnWithUrl(urlStr, "HEAD", null, null, connectMs, readMs);
-            int code = opened.conn.getResponseCode();
-            if (code == HttpURLConnection.HTTP_FORBIDDEN
-                    || code == HttpURLConnection.HTTP_BAD_METHOD
-                    || code == HttpURLConnection.HTTP_NOT_IMPLEMENTED) {
-                opened.conn.disconnect();
-                opened = null;
-                opened = openAllowedConnWithUrl(urlStr, "GET", null, null, connectMs, readMs);
+            c = openAllowedGet(urlStr, connectMs, readMs, resolver, connFactory, cancel);
+            validatePreviewResponse(c, limit);
+            long total = c.getContentLengthLong();
+            is = c.getInputStream();
+            if (is == null) {
+                throw new IOException("试听音频响应为空");
             }
-            String resolved = opened.logicalUrl;
-            if (resolved == null || resolved.isEmpty()) {
-                throw new IOException("无法解析最终 URL");
+            tmp = File.createTempFile("preview_", ".tmp", previewDir);
+            fos = new FileOutputStream(tmp);
+            byte[] buf = new byte[32768];
+            long got = 0;
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                if (cancel != null && cancel.isCancelled()) {
+                    throw new PreviewCancelledException();
+                }
+                got += n;
+                if (got > limit) {
+                    throw new IOException("试听音频超过体积上限，已中止");
+                }
+                fos.write(buf, 0, n);
             }
-            validateUrl(resolved);
-            return resolved;
+            if (cancel != null && cancel.isCancelled()) {
+                throw new PreviewCancelledException();
+            }
+            fos.flush();
+            fos.close();
+            fos = null;
+            is.close();
+            is = null;
+            if (got <= 0) {
+                throw new IOException("试听音频内容为空");
+            }
+            if (total > 0 && got < total) {
+                throw new IOException("试听音频下载不完整 " + got + "/" + total + " 字节");
+            }
+            ok = true;
+            return tmp;
         } finally {
-            if (opened != null && opened.conn != null) {
-                try { opened.conn.disconnect(); } catch (Exception ignored) { }
+            if (fos != null) try { fos.close(); } catch (Exception ignored) { }
+            if (is != null) try { is.close(); } catch (Exception ignored) { }
+            if (c != null) try { c.disconnect(); } catch (Exception ignored) { }
+            if (cancel != null) {
+                try { cancel.onConnectionOpened(null); } catch (Exception ignored) { }
+            }
+            if (!ok && tmp != null && tmp.exists()) {
+                try { tmp.delete(); } catch (Exception ignored) { }
             }
         }
     }
 
-    void resolvePlaybackUrlAsync(final String url, final PlaybackUrlCallback cb) {
-        if (cb == null) return;
+    /** 将已落盘的私有试听临时文件通过 FileDescriptor 绑定到播放目标，绝不传递远程 URL 字符串 */
+    static void bindPreviewFile(File previewFile, PlaybackSink sink) throws IOException {
+        if (previewFile == null || !previewFile.isFile()) {
+            throw new IOException("试听缓存文件不存在");
+        }
+        FileInputStream fis = new FileInputStream(previewFile);
         try {
-            httpPool.execute(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        String resolved = resolveAllowedPlaybackUrl(url, 8000, 12000);
-                        cb.onAllowed(resolved);
-                    } catch (Throwable t) {
-                        String msg = t.getMessage() != null ? t.getMessage() : String.valueOf(t);
-                        cb.onRejected(msg);
-                    }
-                }
-            });
-        } catch (Throwable t) {
-            cb.onRejected(t.getMessage() != null ? t.getMessage() : String.valueOf(t));
+            sink.setPreviewFileDescriptor(fis.getFD());
+        } finally {
+            try { fis.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    /** 清理指定试听缓存目录中遗留的临时文件 */
+    static void clearPreviewCacheDir(File cacheDir) {
+        if (cacheDir == null) return;
+        File previewDir = new File(cacheDir, PREVIEW_CACHE_SUBDIR);
+        if (!previewDir.isDirectory()) return;
+        File[] files = previewDir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f != null && f.isFile() && f.getName().startsWith("preview_")) {
+                try { f.delete(); } catch (Exception ignored) { }
+            }
         }
     }
 

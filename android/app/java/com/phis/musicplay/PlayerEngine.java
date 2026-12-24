@@ -9,7 +9,11 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 
+import java.io.File;
+import java.io.FileDescriptor;
 import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 播放内核：**唯一持有 MediaPlayer 的地方**，所有调用串行投递到同一个 HandlerThread。
@@ -46,6 +50,10 @@ public class PlayerEngine {
     private volatile int posMs = 0;
     private volatile int durationSec = 0;
     private volatile String lastUrl = "";
+    private final AtomicInteger loadGen = new AtomicInteger(0);
+    private volatile HttpURLConnection activePreviewConn = null;
+    private File cachedPreviewFile = null;
+    private String cachedPreviewUrl = "";
 
     private android.media.audiofx.LoudnessEnhancer enhancer;
     private Object dynamics;
@@ -70,6 +78,9 @@ public class PlayerEngine {
 
     private void initOnThread() {
         try {
+            if (appContext != null) {
+                BridgeNet.clearPreviewCacheDir(appContext.getCacheDir());
+            }
             mp = new MediaPlayer();
             mp.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -87,6 +98,7 @@ public class PlayerEngine {
                 playing = false;
                 preparing = false;
                 stopPositionTick();
+                clearCachedPreview();
                 android.util.Log.w("MusicPlay", "engine error what=" + w + " extra=" + e);
                 if (cb != null) cb.onError(w, e);
                 return true;
@@ -154,38 +166,103 @@ public class PlayerEngine {
         return playUrl(url, 0);
     }
 
-    /** 纵深防御：在 player 后台线程中最终校验播放源（允许的 HTTP/HTTPS URL 或曲库白名单常规文件） */
-    private String validateDataSource(String raw) throws IOException {
+    private int cancelActivePreviewLoad() {
+        int nextGen = loadGen.incrementAndGet();
+        HttpURLConnection conn = activePreviewConn;
+        if (conn != null) {
+            activePreviewConn = null;
+            try { conn.disconnect(); } catch (Throwable ignored) { }
+        }
+        return nextGen;
+    }
+
+    private void clearCachedPreview() {
+        File f = cachedPreviewFile;
+        cachedPreviewFile = null;
+        cachedPreviewUrl = "";
+        if (f != null && f.exists()) {
+            try { f.delete(); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** 纵深防御：本地路径仅允许曲库白名单常规文件；远程试听一律经 BridgeNet.fetchPreviewToTempFile 拉取到本地私有缓存并以 FileDescriptor 播放 */
+    private void bindDataSource(String raw, final int myGen) throws IOException {
         if (raw == null) throw new IOException("播放源为空");
         String trimmed = raw.trim();
         if (trimmed.isEmpty() || trimmed.indexOf('\0') >= 0) {
             throw new IOException("非法播放源");
         }
+        final BridgeNet.PlaybackSink sink = new BridgeNet.PlaybackSink() {
+            @Override
+            public void setLocalFile(String canonicalPath) throws IOException {
+                mp.setDataSource(canonicalPath);
+            }
+
+            @Override
+            public void setPreviewFileDescriptor(FileDescriptor fd) throws IOException {
+                mp.setDataSource(fd);
+            }
+        };
         if (PlaybackPathGuard.hasUriScheme(trimmed)) {
-            return BridgeNet.validateUrl(trimmed).url.toString();
+            if (!BridgeNet.isAllowedHttpUrlSyntax(trimmed)) {
+                throw new IOException("远程播放 URL 不在允许范围: " + trimmed);
+            }
+            File previewFile;
+            if (cachedPreviewFile != null && cachedPreviewFile.isFile() && trimmed.equals(cachedPreviewUrl)) {
+                previewFile = cachedPreviewFile;
+            } else {
+                clearCachedPreview();
+                File cacheDir = appContext != null ? appContext.getCacheDir() : null;
+                BridgeNet.PreviewCancelCheck cancelCheck = new BridgeNet.PreviewCancelCheck() {
+                    @Override
+                    public boolean isCancelled() {
+                        return myGen != loadGen.get();
+                    }
+
+                    @Override
+                    public void onConnectionOpened(HttpURLConnection conn) {
+                        activePreviewConn = conn;
+                    }
+                };
+                File fetched = BridgeNet.fetchPreviewToTempFile(trimmed, cacheDir, 10000, 20000, cancelCheck);
+                if (myGen != loadGen.get()) {
+                    try { if (fetched != null && fetched.exists()) fetched.delete(); } catch (Throwable ignored) { }
+                    throw new BridgeNet.PreviewCancelledException();
+                }
+                cachedPreviewFile = fetched;
+                cachedPreviewUrl = trimmed;
+                previewFile = fetched;
+            }
+            lastUrl = trimmed;
+            BridgeNet.bindPreviewFile(previewFile, sink);
+            return;
         }
+        clearCachedPreview();
         String safePath = BridgeStorage.resolveAllowedPlaybackFile(appContext, trimmed);
         if (safePath == null) {
             throw new IOException("本地播放路径不在允许的曲库目录内: " + trimmed);
         }
-        return safePath;
+        lastUrl = safePath;
+        sink.setLocalFile(safePath);
     }
 
     /** 打开并播放新的数据源，支持在 prepare 完成后原子定位到 initialSeekMs */
     public boolean playUrl(final String url, final int initialSeekMs) {
         if (url == null || url.trim().isEmpty()) return false;
+        final int myGen = cancelActivePreviewLoad();
         preparing = true;
         return post(() -> {
+            if (myGen != loadGen.get()) return;
             try {
                 cancelGainRamp();
                 stopPositionTick();
                 playing = false;
-                String safeDataSource = validateDataSource(url);
-                lastUrl = safeDataSource;
                 if (mp == null) initOnThread();
                 mp.reset();
-                mp.setDataSource(safeDataSource);
+                bindDataSource(url, myGen);
+                if (myGen != loadGen.get()) return;
                 mp.prepare();      // 阻塞在 player 线程
+                if (myGen != loadGen.get()) return;
                 durationSec = safeDur();
                 if (initialSeekMs > 0) {
                     try {
@@ -198,10 +275,22 @@ public class PlayerEngine {
                     posMs = 0;
                 }
                 desidePrepared();
+            } catch (BridgeNet.PreviewCancelledException cancelled) {
+                if (myGen == loadGen.get()) {
+                    preparing = false;
+                    playing = false;
+                    stopPositionTick();
+                }
+                android.util.Log.i("MusicPlay", "engine preview 加载已取消");
             } catch (Throwable t) {
+                if (myGen != loadGen.get()) {
+                    android.util.Log.i("MusicPlay", "engine 过期加载异常已忽略");
+                    return;
+                }
                 preparing = false;
                 playing = false;
                 stopPositionTick();
+                clearCachedPreview();
                 android.util.Log.w("MusicPlay", "engine playUrl 失败", t);
                 if (cb != null) cb.onError(-1, 0);
             }
@@ -234,12 +323,14 @@ public class PlayerEngine {
     }
 
     public boolean pause() {
+        cancelActivePreviewLoad();
         return post(() -> {
             try {
                 stopPositionTick();
                 if (mp != null && mp.isPlaying()) mp.pause();
                 posMs = mp != null ? Math.max(0, mp.getCurrentPosition()) : posMs;
                 playing = false;
+                preparing = false;
                 android.util.Log.i("MusicPlay", "engine paused pos=" + posMs);
                 if (cb != null) cb.onPaused();
             } catch (Throwable t) {
@@ -360,9 +451,14 @@ public class PlayerEngine {
     }
 
     public void release() {
+        cancelActivePreviewLoad();
         post(() -> {
             cancelGainRamp();
             stopPositionTick();
+            clearCachedPreview();
+            if (appContext != null) {
+                BridgeNet.clearPreviewCacheDir(appContext.getCacheDir());
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 DynamicsHelper.release(dynamics);
             }
