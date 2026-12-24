@@ -39,18 +39,17 @@ function handleSheetQueueSourceClick(e) {
   if (qRm) {
     e.stopPropagation();
     const rmIdx = +qRm.dataset.qRm;
-    if (rmIdx >= 0 && rmIdx < S.queuePaths.length) {
-      const wasCur = rmIdx === S.cur;
-      const wasPlaying = !!S.playing;
-      S.queuePaths.splice(rmIdx, 1);
+    const wasPlaying = !!S.playing;
+    const res = removeQueueItemAt(rmIdx);
+    if (res.removed) {
       if (!S.queuePaths.length) {
         S.cur = -1;
         S.playing = false;
         S._restoredNeedsPlay = false;
         if (A && A.pause) A.pause();
         paintPlayIcon();
-      } else if (wasCur) {
-        const nextIdx = Math.min(rmIdx, S.queuePaths.length - 1);
+      } else if (res.wasCurrent) {
+        const nextIdx = S.cur;
         if (wasPlaying) {
           if (playQueueIndex(nextIdx)) return true;
           S.cur = nextIdx;
@@ -72,8 +71,6 @@ function handleSheetQueueSourceClick(e) {
           }
           paintPlayIcon();
         }
-      } else if (rmIdx < S.cur) {
-        S.cur--;
       }
       paintShuffle();
       savePlayerSession();
@@ -95,8 +92,7 @@ function handleSheetQueueSourceClick(e) {
   }
   if (e.target.closest('[data-q-clear]')) {
     e.stopPropagation();
-    S.queuePaths = [];
-    S.cur = -1;
+    clearQueueState();
     S.playing = false;
     if (A && A.pause) A.pause();
     paintPlayIcon();

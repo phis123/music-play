@@ -105,8 +105,7 @@ function restorePlayerSession() {
     if (store && raw.version === 2 && valid.length === raw.queue.length) {
       store.primeSavedQueue(valid);
     }
-    S.queuePaths = valid;
-    S.cur = idx;
+    replaceQueueState(valid, idx);
     const posObj = raw.posObj;
     const savedSec = (posObj && posObj.path === t.path && posObj.pos > 0) ? posObj.pos : 0;
     S.pos = savedSec;

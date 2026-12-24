@@ -86,24 +86,135 @@ function openQueueSheet() {
   }, 60);
 }
 
+const MOBILE_MAX_HIST = 300;
+
+function getQueueCtrlMobile() {
+  return typeof MusicPlayQueueState !== 'undefined' ? MusicPlayQueueState : null;
+}
+
+function applyQueueSnapshotMobile(snap) {
+  if (!snap) return;
+  S.queuePaths = snap.queuePaths;
+  S.cur = snap.pos;
+  S.hist = snap.hist;
+}
+
+function resetEmptyQueuePlaybackMobile() {
+  const ctrl = getQueueCtrlMobile();
+  applyQueueSnapshotMobile(ctrl ? ctrl.clearQueue() : { queuePaths: [], pos: -1, hist: [] });
+  S.playing = false;
+  S._restoredNeedsPlay = false;
+  if (A && A.pause) A.pause();
+  paintPlayIcon();
+  paintShuffle();
+  if (S.sheet && (S.sheet.kind === 'queue' || S.sheet.kind === 'npset')) refreshOpenSheet();
+  updatePlayingRowInPlace();
+}
+
+function clearQueueState() {
+  const ctrl = getQueueCtrlMobile();
+  applyQueueSnapshotMobile(ctrl ? ctrl.clearQueue() : { queuePaths: [], pos: -1, hist: [] });
+}
+
+function replaceQueueState(paths, startPos) {
+  const ctrl = getQueueCtrlMobile();
+  if (ctrl && ctrl.replaceQueue) {
+    applyQueueSnapshotMobile(ctrl.replaceQueue(paths, startPos));
+  } else {
+    const list = Array.isArray(paths) ? paths.filter((p) => typeof p === 'string' && p) : [];
+    S.queuePaths = list;
+    S.cur = list.length ? Math.min(Math.max(0, startPos || 0), list.length - 1) : -1;
+    S.hist = [];
+  }
+}
+
+function removeQueueItemAt(rmIdx) {
+  const ctrl = getQueueCtrlMobile();
+  const res = ctrl && ctrl.removeAt
+    ? ctrl.removeAt({ queuePaths: S.queuePaths, pos: S.cur, hist: S.hist, index: rmIdx })
+    : { removed: false, wasCurrent: false, removedPath: null, queuePaths: S.queuePaths, pos: S.cur, hist: S.hist };
+  if (res.removed) applyQueueSnapshotMobile(res);
+  return res;
+}
+
+function pruneDeletedPathFromQueue(path) {
+  if (!path || !S.queuePaths.length) {
+    return { changed: false, removedCount: 0, wasCurrent: false };
+  }
+  const ctrl = getQueueCtrlMobile();
+  const res = ctrl && ctrl.removePath
+    ? ctrl.removePath({ queuePaths: S.queuePaths, pos: S.cur, hist: S.hist, path })
+    : { changed: false, removedCount: 0, wasCurrent: false, queuePaths: S.queuePaths, pos: S.cur, hist: S.hist };
+  if (res.changed) {
+    applyQueueSnapshotMobile(res);
+    if (res.wasCurrent) {
+      S.playing = false;
+      S._restoredNeedsPlay = false;
+      if (A && A.pause) A.pause();
+      paintPlayIcon();
+    }
+    paintShuffle();
+    savePlayerSession();
+    if (S.sheet && S.sheet.kind === 'queue') refreshOpenSheet();
+    updatePlayingRowInPlace();
+  }
+  return res;
+}
+
+function reconcileQueueWithLibrary() {
+  if (!S.queuePaths.length) {
+    return { changed: false, removedCount: 0, wasCurrent: false };
+  }
+  const ctrl = getQueueCtrlMobile();
+  const isValidPath = typeof _trackByPathMap !== 'undefined' && _trackByPathMap && typeof _trackByPathMap.has === 'function'
+    ? (p) => _trackByPathMap.has(p)
+    : (p) => Boolean(trackByPath(p));
+  const res = ctrl && ctrl.pruneQueue
+    ? ctrl.pruneQueue({
+      queuePaths: S.queuePaths,
+      pos: S.cur,
+      hist: S.hist,
+      isValidPath,
+    })
+    : { changed: false, removedCount: 0, wasCurrent: false, queuePaths: S.queuePaths, pos: S.cur, hist: S.hist };
+  if (res.changed) {
+    applyQueueSnapshotMobile(res);
+    if (res.wasCurrent) {
+      S.playing = false;
+      S._restoredNeedsPlay = false;
+      if (A && A.pause) A.pause();
+      if (typeof paintPlayIcon === 'function') paintPlayIcon();
+    }
+    if (typeof paintShuffle === 'function') paintShuffle();
+    if (typeof savePlayerSession === 'function') savePlayerSession();
+    if (S.sheet && S.sheet.kind === 'queue' && typeof refreshOpenSheet === 'function') refreshOpenSheet();
+    if (typeof updatePlayingRowInPlace === 'function') updatePlayingRowInPlace();
+  }
+  return res;
+}
+
 function playNextInsert(t) {
-  if (!t) return;
-  if (!S.queuePaths.length || S.cur < 0) {
+  if (!t || !t.path) return;
+  const ctrl = getQueueCtrlMobile();
+  const res = ctrl && ctrl.insertPlayNext
+    ? ctrl.insertPlayNext({
+      queuePaths: S.queuePaths,
+      pos: S.cur,
+      hist: S.hist,
+      path: t.path,
+    })
+    : null;
+  if (!res || res.action === 'noop') return;
+  if (res.action === 'already-playing') {
+    toast('当前正在播放这首歌');
+    return;
+  }
+  if (res.action === 'play') {
     playAt([t], 0);
     toast('开始播放：' + (t.title || ''));
     return;
   }
-  if (S.queuePaths[S.cur] === t.path) {
-    toast('当前正在播放这首歌');
-    return;
-  }
-  const curPath = S.queuePaths[S.cur];
-  const existIdx = S.queuePaths.indexOf(t.path);
-  if (existIdx >= 0) {
-    S.queuePaths.splice(existIdx, 1);
-    S.cur = S.queuePaths.indexOf(curPath);
-  }
-  S.queuePaths.splice(S.cur + 1, 0, t.path);
+  applyQueueSnapshotMobile(res);
   paintShuffle();
   savePlayerSession();
   toast('已设为下一首播放：' + (t.title || ''));
@@ -153,8 +264,8 @@ function playQueueIndex(index) {
 
 function playAt(list, i) {
   if (!Array.isArray(list) || !list[i]) return;
-  S.queuePaths = list.map((x) => x.path);
-  playQueueIndex(i);
+  replaceQueueState(list.map((x) => x.path), i);
+  playQueueIndex(S.cur);
 }
 
 function queueNext(delta, autoEnded) {
@@ -163,19 +274,30 @@ function queueNext(delta, autoEnded) {
     if (S._errSkipTimer) { clearTimeout(S._errSkipTimer); S._errSkipTimer = null; }
     S._consecutiveErrors = 0;
   }
-  let i;
-  if (autoEnded && S.mode === 'one' && S.cur >= 0) {
-    i = S.cur;
-  } else if (S.mode === 'shuffle' && delta > 0) {
-    i = pickNextShuffleIndexMobile();
-    S.hist.push(S.cur);
-    if (S.hist.length > 300) S.hist.shift();
-  } else if (S.mode === 'shuffle' && delta < 0 && S.hist.length) {
-    i = S.hist.pop();
-  } else {
-    i = S.cur + delta;
-    if (i < 0) i = S.queuePaths.length - 1;
-    if (i >= S.queuePaths.length) i = 0;
+  const ctrl = getQueueCtrlMobile();
+  const isValidPath = typeof _trackByPathMap !== 'undefined' && _trackByPathMap && typeof _trackByPathMap.has === 'function'
+    ? (p) => _trackByPathMap.has(p) || Boolean(trackByPath(p))
+    : (p) => Boolean(trackByPath(p));
+  const res = ctrl && ctrl.resolveStep
+    ? ctrl.resolveStep({
+      queuePaths: S.queuePaths,
+      pos: S.cur,
+      hist: S.hist,
+      mode: S.mode,
+      delta,
+      autoEnded,
+      maxHist: MOBILE_MAX_HIST,
+      isValidPath,
+      pickShuffleIndex: () => pickNextShuffleIndexMobile(),
+    })
+    : { action: 'empty', pos: -1, path: null, hist: [] };
+
+  if (res.action === 'empty') {
+    resetEmptyQueuePlaybackMobile();
+    return;
   }
-  playQueueIndex(i);
+  S.hist = res.hist;
+  if (!playQueueIndex(res.pos)) {
+    resetEmptyQueuePlaybackMobile();
+  }
 }

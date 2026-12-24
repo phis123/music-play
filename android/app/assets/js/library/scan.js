@@ -177,6 +177,7 @@ function applyLibraryPayload(raw) {
   }
   S._libDirty = false;
   _lastResumeAudioTotal = S.tracks.length;
+  if (typeof reconcileQueueWithLibrary === 'function') reconcileQueueWithLibrary();
   return S.tracks.length;
 }
 

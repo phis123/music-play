@@ -509,6 +509,7 @@ function deleteTrackNow(t) {
   savePlaylists();
   try { localStorage.removeItem('meta:' + t.path); } catch (e) { }
   try { localStorage.setItem('recentPaths', JSON.stringify(getRecentPaths().filter((p) => p !== t.path))); } catch (e) { }
+  if (typeof pruneDeletedPathFromQueue === 'function') pruneDeletedPathFromQueue(t.path);
   S._libDirty = true;
   loadLibrary();
   render();
