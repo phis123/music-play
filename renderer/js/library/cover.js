@@ -197,22 +197,38 @@ function ensureCoverObserver() {
   return _coverIo
 }
 
-export function observeCovers(rootEl) {
+function bindCoverElement(el, io) {
+  if (!el || (el.dataset && el.dataset.covBound)) return
+  el.dataset.covBound = '1'
+  const t = state.tracks[+el.dataset.rowcov]
+  if (!t) return
+  if (coverCache.has(t.path)) {
+    const hit = coverCache.get(t.path)
+    cacheCover(t.path, hit)
+    setCover(el, hit)
+    return
+  }
+  if (io) io.observe(el)
+  else loadCover(t.path, (url) => setCover(el, url), el)
+}
+
+export function observeCovers(rootEl, fromChildIndex) {
   const scope = rootEl || document
   const io = ensureCoverObserver()
-  scope.querySelectorAll('[data-rowcov]:not([data-cov-bound])').forEach((el) => {
-    el.dataset.covBound = '1'
-    const t = state.tracks[+el.dataset.rowcov]
-    if (!t) return
-    if (coverCache.has(t.path)) {
-      const hit = coverCache.get(t.path)
-      cacheCover(t.path, hit)
-      setCover(el, hit)
-      return
+  if (Number.isInteger(fromChildIndex) && fromChildIndex >= 0 && scope && scope.children) {
+    for (let i = fromChildIndex; i < scope.children.length; i++) {
+      const child = scope.children[i]
+      if (!child) continue
+      if (child.dataset && child.dataset.rowcov != null) {
+        bindCoverElement(child, io)
+      }
+      if (typeof child.querySelectorAll === 'function') {
+        child.querySelectorAll('[data-rowcov]:not([data-cov-bound])').forEach((el) => bindCoverElement(el, io))
+      }
     }
-    if (io) io.observe(el)
-    else loadCover(t.path, (url) => setCover(el, url), el)
-  })
+    return
+  }
+  scope.querySelectorAll('[data-rowcov]:not([data-cov-bound])').forEach((el) => bindCoverElement(el, io))
 }
 
 export function refreshVisibleCovers(paths) {

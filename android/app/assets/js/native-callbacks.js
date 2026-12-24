@@ -112,10 +112,14 @@ window.onDownload = function (pct, name, got, total) {
     if (it) {
       it.prog = label;
       imp.curPct = pct;
-      const rowIdx = it._idx != null ? it._idx : imp.items.indexOf(it);
-      const el = document.getElementById('impprog-' + rowIdx);
-      if (el) el.textContent = label;
-      updImpBar();
+      if (it._lastProgLabel !== label) {
+        it._lastProgLabel = label;
+        const rowIdx = it._idx != null ? it._idx : imp.items.indexOf(it);
+        const el = document.getElementById('impprog-' + rowIdx);
+        if (el) el.textContent = label;
+      }
+      if (typeof scheduleUpdImpBar === 'function') scheduleUpdImpBar();
+      else updImpBar();
       stepTask(imp.doneCount, `正在下载 (${imp.doneCount + 1}/${imp.totalCount})：${it.song.name} · ${label}`);
     }
     return;
@@ -343,7 +347,10 @@ window.onDownloadDone = function (ok, pathOrMsg) {
     slot.finish(ok, pathOrMsg);
   }
   if (batch) {
-    if (finishedIt) updateSingleImpRow(finishedIt._idx);
+    if (finishedIt) {
+      finishedIt._lastProgLabel = '';
+      updateSingleImpRow(finishedIt._idx);
+    }
     updImpBar();
     scheduleSaveImpState(false);
     if (window.__impStop) {

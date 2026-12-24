@@ -105,8 +105,9 @@ export async function mountHealthRowsChunked() {
     if (!box) return
     const slice = list.slice(offset, offset + HEALTH_NEXT_CHUNK)
     if (!slice.length) break
+    const prevCount = box.children ? box.children.length : 0
     box.insertAdjacentHTML('beforeend', renderHealthSliceHtml(slice, offset))
-    observeCovers(box)
+    observeCovers(box, prevCount)
     offset += slice.length
     if (offset < list.length && performance.now() >= deadline) {
       await new Promise((resolve) => requestAnimationFrame(resolve))

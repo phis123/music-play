@@ -653,7 +653,7 @@ final class BridgeNet {
         }
     }
 
-    private static String safeJsQuote(String s) {
+    static String safeJsQuote(String s) {
         String q = JSONObject.quote(s == null ? "" : s);
         return q.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029");
     }

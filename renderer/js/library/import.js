@@ -237,12 +237,29 @@ export function updateSingleImpRow(i) {
 }
 
 
+export function computeDeskImportStats(items) {
+  let usable = 0
+  let suspect = 0
+  let done = 0
+  let err = 0
+  let matched = 0
+  const list = Array.isArray(items) ? items : []
+  for (let i = 0; i < list.length; i++) {
+    const x = list[i]
+    if (!x) continue
+    if (!x.skip && !x.done && !x.suspect && x.pick >= 0 && x.voices && x.voices[x.pick]) usable++
+    if (isImpItemPending(x)) suspect++
+    if (x.done) done++
+    if (x.err) err++
+    if (x._matchedOnce || (x.voices && x.voices.length)) matched++
+  }
+  return { total: list.length, usable, suspect, done, err, matched }
+}
+
+
 export function updateImpHeaderInPlace() {
   if (location.hash !== '#/import') return
-  const total = imp.items.length
-  const usable = imp.items.filter((x) => !x.skip && !x.done && !x.suspect && x.pick >= 0 && x.voices && x.voices[x.pick]).length
-  const suspectCnt = imp.items.filter(isImpItemPending).length
-  const doneCnt = imp.items.filter((x) => x.done).length
+  const { total, usable, suspect: suspectCnt, done: doneCnt } = computeDeskImportStats(imp.items)
   const subEl = document.getElementById('impPageSub')
   if (subEl && imp.name) {
     subEl.textContent = `${imp.name} · 共 ${total} 首 · 可直接下载 ${usable} 首${suspectCnt ? ` · 待确认/未匹配 ${suspectCnt} 首（点「换源」搜索或挑选）` : ''}`
@@ -287,11 +304,7 @@ export const DESK_IMP_NEXT_CHUNK = 45
 
 
 export function viewImport() {
-  const total = imp.items.length
-  const usable = imp.items.filter((x) => !x.skip && !x.done && !x.suspect && x.pick >= 0 && x.voices && x.voices[x.pick]).length
-  const suspectCnt = imp.items.filter(isImpItemPending).length
-  const doneCnt = imp.items.filter((x) => x.done).length
-  const errCnt = imp.items.filter((x) => x.err).length
+  const { total, usable, suspect: suspectCnt, done: doneCnt, err: errCnt } = computeDeskImportStats(imp.items)
   const list = filteredDeskImportItems()
   const firstSlice = list.slice(0, DESK_IMP_FIRST_CHUNK)
   const body = imp.loading
@@ -435,7 +448,7 @@ export async function matchAllImport(rematchPending = false) {
     })
   }
   imp.matchTotal = total
-  imp.matchDone = imp.items.filter((x) => x._matchedOnce || (x.voices && x.voices.length)).length
+  imp.matchDone = computeDeskImportStats(imp.items).matched
   startTask('impmatch', '正在匹配播客声源', `共 ${total} 首 · 已匹配 ${imp.matchDone} 首`, total, false, '暂停')
   if (location.hash === '#/import') render()
 
@@ -451,6 +464,7 @@ export async function matchAllImport(rematchPending = false) {
       if (window.__deskImpMatchStop) break
       it.matching = true
       it.err = ''
+      const wasMatched = !!(it._matchedOnce || (it.voices && it.voices.length))
       updateSingleImpRow(i)
       try {
         it.voices = await window.api.searchVoices({ name: it.song.name, artist: it.song.artist, duration: it.song.duration })
@@ -465,7 +479,7 @@ export async function matchAllImport(rematchPending = false) {
       }
       it.matching = false
       it._matchedOnce = true
-      imp.matchDone = imp.items.filter((x) => x._matchedOnce || (x.voices && x.voices.length)).length
+      if (!wasMatched) imp.matchDone++
       if (it.pick >= 0 && !it.suspect) {
         // matched cleanly
       } else if (it.suspect) {
@@ -481,8 +495,7 @@ export async function matchAllImport(rematchPending = false) {
   await Promise.all(Array.from({ length: Math.min(MATCH_CONCURRENCY, imp.items.length) }, () => runWorker()))
   imp.matching = false
   scheduleSaveImpState(true)
-  const usable = imp.items.filter((x) => !x.skip && !x.done && !x.suspect && x.pick >= 0 && x.voices && x.voices[x.pick]).length
-  const suspectCnt = imp.items.filter(isImpItemPending).length
+  const { usable, suspect: suspectCnt } = computeDeskImportStats(imp.items)
   finishTask(
     window.__deskImpMatchStop ? '声源匹配已暂停' : '播客声源匹配完成',
     `可直接下载 ${usable} 首${suspectCnt ? ` · 待确认/未找到 ${suspectCnt} 首` : ''}`,

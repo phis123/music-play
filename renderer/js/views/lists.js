@@ -99,15 +99,25 @@ export function totalDurStr(list) {
 }
 
 
+const _zhCnCollator = (typeof Intl !== 'undefined' && Intl.Collator) ? new Intl.Collator('zh-CN') : null
+
 export function filterAndSortTracks(list) {
   let out = (list || []).slice()
   const kw = (state.listFilter || '').trim()
   if (kw) out = out.filter((t) => matchLocalTrack(t, kw))
   const st = state.listSort || 'default'
   if (st === 'title') {
-    out.sort((a, b) => cleanTitle(a.title).localeCompare(cleanTitle(b.title), 'zh-CN'))
+    out.sort((a, b) => {
+      const sa = cleanTitle(a.title)
+      const sb = cleanTitle(b.title)
+      return _zhCnCollator ? _zhCnCollator.compare(sa, sb) : sa.localeCompare(sb, 'zh-CN')
+    })
   } else if (st === 'artist') {
-    out.sort((a, b) => String(a.artist || '').localeCompare(String(b.artist || ''), 'zh-CN'))
+    out.sort((a, b) => {
+      const sa = String(a.artist || '')
+      const sb = String(b.artist || '')
+      return _zhCnCollator ? _zhCnCollator.compare(sa, sb) : sa.localeCompare(sb, 'zh-CN')
+    })
   } else if (st === 'duration') {
     out.sort((a, b) => (+(b.duration || 0)) - (+(a.duration || 0)))
   } else if (st === 'bitrate') {
@@ -239,8 +249,9 @@ export async function mountListRowsChunked() {
     const start = _listMountedOffset
     const slice = _pendingListRows.slice(start, start + LIST_NEXT_CHUNK)
     if (!slice.length) break
+    const prevCount = box.children ? box.children.length : 0
     box.insertAdjacentHTML('beforeend', renderListSliceHtml(slice, start, isPlaylist))
-    observeCovers(box)
+    observeCovers(box, prevCount)
     _listMountedOffset = start + slice.length
     if (_listMountedOffset < _pendingListRows.length && performance.now() >= deadline) {
       await new Promise((resolve) => requestAnimationFrame(resolve))

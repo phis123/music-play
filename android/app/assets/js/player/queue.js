@@ -130,10 +130,17 @@ function ensureShuffle(skipRebuild) {
 }
 
 function toggleShuffle() {
+  const prev = S.mode;
   const next = S.mode === 'loop' ? 'shuffle' : S.mode === 'shuffle' ? 'one' : 'loop';
   setPlayMode(next);
   toast(next === 'shuffle' ? '随机播放' : next === 'one' ? '单曲循环' : '顺序循环');
-  if (S.sheet && S.sheet.kind === 'queue') refreshOpenSheet();
+  if (S.sheet && S.sheet.kind === 'queue') {
+    if (prev !== 'shuffle' && next !== 'shuffle') {
+      if (!patchMobileQueueMode()) refreshOpenSheet();
+    } else {
+      refreshOpenSheet();
+    }
+  }
 }
 
 function playShuffleAll() {
@@ -148,6 +155,67 @@ function refreshOpenSheet() {
   if (dlg && dlg.open && S.sheet && S.sheet.kind) {
     dlg.innerHTML = sheetHtml();
   }
+}
+
+function patchMobileQueueActive() {
+  const dlg = sheetDlg();
+  if (!dlg || !dlg.open || !S.sheet || S.sheet.kind !== 'queue') return false;
+  const box = document.getElementById('qListBox');
+  if (!box) return false;
+  const rows = box.querySelectorAll('.q-item');
+  if (rows.length !== S.queuePaths.length) return false;
+  const curRow = (S.cur >= 0 && S.cur < rows.length) ? rows[S.cur] : null;
+  box.querySelectorAll('.q-item.cur').forEach((el) => {
+    if (el === curRow) return;
+    el.classList.remove('cur');
+    const idxEl = el.querySelector('.q-item-idx');
+    if (idxEl) idxEl.textContent = String((+el.dataset.qJump) + 1);
+  });
+  if (curRow) {
+    curRow.classList.add('cur');
+    const idxEl = curRow.querySelector('.q-item-idx');
+    if (idxEl) idxEl.innerHTML = `<span class="eq-bars${S.playing ? '' : ' paused'}"><i></i><i></i><i></i></span>`;
+  }
+  return true;
+}
+
+function patchMobileQueueMode() {
+  const dlg = sheetDlg();
+  if (!dlg || !dlg.open || !S.sheet || S.sheet.kind !== 'queue') return false;
+  const btn = dlg.querySelector('[data-q-mode]');
+  if (!btn) return false;
+  const modeIcon = S.mode === 'shuffle' ? ico('shuffle', 'ico-xs') : ico('repeat', 'ico-xs');
+  const modeText = S.mode === 'shuffle' ? '随机播放' : S.mode === 'one' ? '单曲循环' : '顺序循环';
+  btn.innerHTML = `${modeIcon}<span>${modeText}</span>`;
+  return true;
+}
+
+function patchMobileQueueRemove(rmIdx) {
+  const dlg = sheetDlg();
+  if (!dlg || !dlg.open || !S.sheet || S.sheet.kind !== 'queue') return false;
+  if (!S.queuePaths.length) return false;
+  const box = document.getElementById('qListBox');
+  if (!box) return false;
+  const rows = box.querySelectorAll('.q-item');
+  if (rows.length !== S.queuePaths.length + 1 || !Number.isInteger(rmIdx) || rmIdx < 0 || rmIdx >= rows.length) {
+    return false;
+  }
+  rows[rmIdx].remove();
+  const after = box.querySelectorAll('.q-item');
+  for (let i = rmIdx; i < after.length; i++) {
+    const row = after[i];
+    row.dataset.qJump = String(i);
+    const rmBtn = row.querySelector('[data-q-rm]');
+    if (rmBtn) rmBtn.dataset.qRm = String(i);
+    if (i !== S.cur) {
+      const idxEl = row.querySelector('.q-item-idx');
+      if (idxEl) idxEl.textContent = String(i + 1);
+    }
+  }
+  const titleEl = dlg.querySelector('.sheet-title');
+  if (titleEl) titleEl.textContent = `播放队列 · ${S.queuePaths.length}`;
+  patchMobileQueueActive();
+  return true;
 }
 
 /* ---------------- 播放队列操作 & 下一首播放 ---------------- */
@@ -404,7 +472,11 @@ function playQueueIndex(index) {
   paintPlayIcon();
   paintShuffle();
   savePlayerSession();
-  if (S.sheet && (S.sheet.kind === 'queue' || S.sheet.kind === 'npset')) refreshOpenSheet();
+  if (S.sheet && S.sheet.kind === 'queue') {
+    if (!patchMobileQueueActive()) refreshOpenSheet();
+  } else if (S.sheet && S.sheet.kind === 'npset') {
+    refreshOpenSheet();
+  }
   updatePlayingRowInPlace();
   return true;
 }

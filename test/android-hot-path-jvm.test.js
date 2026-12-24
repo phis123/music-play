@@ -474,10 +474,39 @@ public class HotPathCacheTest {
     assertTrue(storage.deletePrivateLyric("/another/fresh_track.wav"), "deletePrivateLyric failed");
     assertTrue(storage.loadLyricByBase("/another/fresh_track.wav") == null, "deleted lyric must return null");
 
-    // ---- 2. Mp3LoudnessEstimator: batched journal append & validatedPathCache ----
-    Mp3LoudnessEstimator est = new Mp3LoudnessEstimator(act, storage, null);
+    // ---- 2. Mp3LoudnessEstimator: batched journal append, validatedPathCache, & safeJsQuote ----
+    final List<String> evalLog = Collections.synchronizedList(new ArrayList<String>());
+    BridgeNet.JsEval evalRecorder = new BridgeNet.JsEval() {
+      public void eval(String js) { evalLog.add(js); }
+    };
+    Mp3LoudnessEstimator est = new Mp3LoudnessEstimator(act, storage, evalRecorder);
     Mp3LoudnessEstimator.Result sampleRes = new Mp3LoudnessEstimator.Result(-14.2f, -1.0f, 0.2f);
     File journalFile = new File(filesDir, "loudness-cache-v1.ndjson");
+
+    // JS line-separator escaping check (\u2028 / \u2029)
+    String quotedSpecial = BridgeNet.safeJsQuote("a\u2028b\u2029c\"\\");
+    assertTrue(quotedSpecial.indexOf('\u2028') < 0 && quotedSpecial.indexOf('\u2029') < 0,
+        "safeJsQuote must strip raw U+2028/U+2029");
+    assertTrue(quotedSpecial.contains("\\u2028") && quotedSpecial.contains("\\u2029"),
+        "safeJsQuote must escape U+2028/U+2029");
+
+    File sepFile = new File(musicDir, "line\u2028sep\u2029song.mp3");
+    try {
+      FileOutputStream sfos = new FileOutputStream(sepFile);
+      sfos.write(new byte[512]);
+      sfos.close();
+      est.putCache(sepFile, sampleRes);
+      evalLog.clear();
+      est.analyzeAsync(sepFile.getAbsolutePath());
+      assertTrue(evalLog.size() == 1, "cached analyzeAsync must emit 1 JS callback, got " + evalLog.size());
+      String cb = evalLog.get(0);
+      assertTrue(cb.indexOf('\u2028') < 0 && cb.indexOf('\u2029') < 0,
+          "loudness callback must not contain raw U+2028/U+2029");
+      assertTrue(cb.contains("\\u2028") && cb.contains("\\u2029"),
+          "loudness callback must escape U+2028/U+2029");
+    } catch (Exception fsUnsupported) {
+      // Some filesystems reject control/separator chars in filenames; safeJsQuote was verified above.
+    }
 
     // First 10 entries remain buffered in memory (no disk open/close yet)
     for (int i = 0; i < 10; i++) {

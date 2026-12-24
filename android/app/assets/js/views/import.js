@@ -134,12 +134,34 @@ function updateSingleImpRow(i) {
   updateImpSummaryInPlace();
 }
 
+function computeMobileImportStats(items) {
+  let usable = 0;
+  let miss = 0;
+  let done = 0;
+  let err = 0;
+  let matched = 0;
+  let okCnt = 0;
+  const list = Array.isArray(items) ? items : [];
+  for (let i = 0; i < list.length; i++) {
+    const x = list[i];
+    if (!x) continue;
+    if (!x.skip && !x.done && x.voice) usable++;
+    if (!x.done && (!x.voice || x.skip)) miss++;
+    if (x.done) done++;
+    if (x.err) err++;
+    if (x._matchedOnce || (x.cands && x.cands.length)) matched++;
+    if (x.voice) okCnt++;
+  }
+  return { total: list.length, usable, miss, done, err, matched, okCnt };
+}
+
 function updateImpSummaryInPlace() {
   if (S.page.name !== 'import') return;
-  const total = imp.items.length;
-  const usable = imp.items.filter((x) => !x.skip && !x.done && x.voice).length;
-  const miss = imp.items.filter((x) => !x.done && (!x.voice || x.skip)).length;
-  const doneCnt = imp.items.filter((x) => x.done).length;
+  const st = computeMobileImportStats(imp.items);
+  const total = st.total;
+  const usable = st.usable;
+  const miss = st.miss;
+  const doneCnt = st.done;
   const hintEl = document.getElementById('impHintTxt');
   if (hintEl && imp.name) {
     hintEl.textContent = `${imp.name} · 共 ${total} 首 · 可下载 ${usable} · 已完成 ${doneCnt}${miss ? ' · 待确认/未匹配 ' + miss : ''}`;
@@ -272,7 +294,12 @@ function impQueueBar() {
   </div>`;
 }
 
+let _impBarTimer = null;
+let _impBarLastAt = 0;
+
 function updImpBar() {
+  if (_impBarTimer) { clearTimeout(_impBarTimer); _impBarTimer = null; }
+  _impBarLastAt = Date.now();
   const bar = document.getElementById('impqbar');
   const txt = document.getElementById('impqtext');
   const t = imp.totalCount || 0, d = imp.doneCount || 0;
@@ -280,6 +307,20 @@ function updImpBar() {
   const tail = cur ? ' · ' + cur.song.name + (cur.prog ? ' ' + cur.prog : '') : '';
   if (bar && t) bar.style.width = Math.round(d * 100 / t) + '%';
   if (txt) txt.textContent = '已下载 ' + d + ' / ' + t + tail;
+}
+
+function scheduleUpdImpBar() {
+  const now = Date.now();
+  const elapsed = now - _impBarLastAt;
+  if (elapsed >= 100) {
+    updImpBar();
+    return;
+  }
+  if (_impBarTimer) return;
+  _impBarTimer = setTimeout(function () {
+    _impBarTimer = null;
+    updImpBar();
+  }, Math.max(1, 100 - elapsed));
 }
 
 function impMatchBar() {
@@ -320,11 +361,12 @@ let _impChunkToken = 0;
 function viewImport() {
   _impChunkToken++;
   if (_impChunkRaf) { cancelAnimationFrame(_impChunkRaf); _impChunkRaf = 0; }
-  const total = imp.items.length;
-  const usable = imp.items.filter((x) => !x.skip && !x.done && x.voice).length;
-  const miss = imp.items.filter((x) => !x.done && (!x.voice || x.skip)).length;
-  const doneCnt = imp.items.filter((x) => x.done).length;
-  const errCnt = imp.items.filter((x) => x.err).length;
+  const st = computeMobileImportStats(imp.items);
+  const total = st.total;
+  const usable = st.usable;
+  const miss = st.miss;
+  const doneCnt = st.done;
+  const errCnt = st.err;
   const list = filteredImportItems();
   const firstSlice = list.slice(0, IMP_FIRST_CHUNK);
   const body = imp.loading
@@ -595,12 +637,13 @@ async function matchImport(rematchPending) {
       }
     });
   }
+  const initStats = computeMobileImportStats(imp.items);
   imp.matchTotal = total;
-  imp.matchDone = imp.items.filter((x) => x._matchedOnce || (x.cands && x.cands.length)).length;
+  imp.matchDone = initStats.matched;
   startTask('impmatch', '正在匹配播客声源', `共 ${total} 首 · 已匹配 ${imp.matchDone} 首`, total, false, '暂停');
   if (S.page.name === 'import') render();
 
-  let okCnt = imp.items.filter((x) => x.voice).length;
+  let okCnt = initStats.okCnt;
   const MATCH_CONCURRENCY = 4;
   let cursor = 0;
   const runWorker = async () => {
@@ -613,6 +656,7 @@ async function matchImport(rematchPending) {
       if (window.__impMatchStop) break;
       it.matching = true;
       it.err = '';
+      const wasMatched = !!(it._matchedOnce || (it.cands && it.cands.length));
       updateSingleImpRow(i);
       try {
         it.cands = await voiceSearchSmart(it.song, 20, !!rematchPending);
@@ -624,7 +668,7 @@ async function matchImport(rematchPending) {
       if (it.voice) it.skip = false;
       it.matching = false;
       it._matchedOnce = true;
-      imp.matchDone = imp.items.filter((x) => x._matchedOnce || (x.cands && x.cands.length)).length;
+      if (!wasMatched) imp.matchDone++;
       if (it.voice) {
         okCnt++;
       } else if (it.suspect) {
@@ -644,8 +688,9 @@ async function matchImport(rematchPending) {
   await Promise.all(workers);
   imp.matching = false;
   scheduleSaveImpState(true);
-  const usable = imp.items.filter((x) => !x.skip && !x.done && x.voice).length;
-  const miss = imp.items.filter((x) => !x.done && (!x.voice || x.skip)).length;
+  const endStats = computeMobileImportStats(imp.items);
+  const usable = endStats.usable;
+  const miss = endStats.miss;
   finishTask(
     window.__impMatchStop ? '声源匹配已暂停' : '播客声源匹配完成',
     `可直接下载 ${usable} 首${miss ? ` · 待确认/未找到 ${miss} 首` : ''}`,
@@ -1028,7 +1073,7 @@ async function nextImportDownload() {
   const prefetched = map.get(it);
   map.delete(it);
 
-  it.running = true; it.prog = '准备中…'; it.err = '';
+  it.running = true; it.prog = '准备中…'; it._lastProgLabel = '准备中…'; it.err = '';
   window.__impCurrent = it;
   updateSingleImpRow(it._idx);
   updImpBar();

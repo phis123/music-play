@@ -42,6 +42,9 @@ function handleSheetQueueSourceClick(e) {
     const wasPlaying = !!S.playing;
     const res = removeQueueItemAt(rmIdx);
     if (res.removed) {
+      const patchedRm = (S.queuePaths.length > 0 && S.sheet && S.sheet.kind === 'queue' && typeof patchMobileQueueRemove === 'function')
+        ? patchMobileQueueRemove(rmIdx)
+        : false;
       if (!S.queuePaths.length) {
         S.originalQueuePaths = [];
         S.hist = [];
@@ -77,7 +80,8 @@ function handleSheetQueueSourceClick(e) {
       }
       paintShuffle();
       savePlayerSession();
-      refreshOpenSheet();
+      if (!patchedRm) refreshOpenSheet();
+      else if (res.wasCurrent && !wasPlaying && typeof patchMobileQueueActive === 'function') patchMobileQueueActive();
       updatePlayingRowInPlace();
     }
     return true;

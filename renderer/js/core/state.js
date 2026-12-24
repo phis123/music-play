@@ -80,8 +80,12 @@ export function getTrackByPath(path) {
   return idx >= 0 ? state.tracks[idx] : undefined
 }
 
+const _zhCollator = (typeof Intl !== 'undefined' && Intl.Collator) ? new Intl.Collator('zh') : null
+
 export function compareTrackTitle(a, b) {
-  return String(a && a.title).localeCompare(String(b && b.title), 'zh')
+  const sa = String(a && a.title)
+  const sb = String(b && b.title)
+  return _zhCollator ? _zhCollator.compare(sa, sb) : sa.localeCompare(sb, 'zh')
 }
 
 export function removeTrackByPath(path) {

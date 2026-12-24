@@ -58,6 +58,27 @@ public class AudioStore {
     private static int tagCacheHit = 0;
     private static int tagCacheMiss = 0;
 
+    /** 侧车 .meta.json 解析缓存：key = meta 文件绝对路径，按 size|mtimeNs 校验新鲜度 */
+    private static final Object META_CACHE_LOCK = new Object();
+    private static final int MAX_META_CACHE_ENTRIES = 4096;
+    private static final class MetaCacheEntry {
+        final String stamp;
+        final JSONObject meta;
+        MetaCacheEntry(String stamp, JSONObject meta) {
+            this.stamp = stamp;
+            this.meta = meta;
+        }
+    }
+    private static final Map<String, MetaCacheEntry> sidecarMetaCache =
+            new LinkedHashMap<String, MetaCacheEntry>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, MetaCacheEntry> eldest) {
+                    return size() > MAX_META_CACHE_ENTRIES;
+                }
+            };
+    private static int metaCacheHit = 0;
+    private static int metaCacheMiss = 0;
+
     static File publicMusicDir() {
         return android.os.Environment.getExternalStoragePublicDirectory(
                 android.os.Environment.DIRECTORY_MUSIC);
@@ -404,7 +425,7 @@ public class AudioStore {
         }
     }
 
-    private static String cacheKey(File f) {
+    private static String fileStamp(File f) {
         // 单次 Files.readAttributes() 同时取 size 与纳秒级 mtime（API 24-25 降级到 length/lastModified）
         long size = 0;
         long ns = 0;
@@ -420,7 +441,11 @@ public class AudioStore {
             try { size = f.length(); } catch (Throwable ignored) { }
             try { ns = f.lastModified(); } catch (Throwable ignored) { }
         }
-        return f.getAbsolutePath() + "|" + size + "|" + ns;
+        return size + "|" + ns;
+    }
+
+    private static String cacheKey(File f) {
+        return f.getAbsolutePath() + "|" + fileStamp(f);
     }
 
     /** 读文件内嵌标签：{title, artist, album, duration}；失败返回 null */
@@ -542,14 +567,54 @@ public class AudioStore {
         return arr.toString();
     }
 
+    /** 带 (size|mtimeNs) 新鲜度校验的侧车 .meta.json 缓存读取；异常/非法 JSON 返回 null 且不污染缓存 */
+    static JSONObject loadSidecarMeta(File mf) {
+        try {
+            if (mf == null || !mf.isFile()) return null;
+            long len = mf.length();
+            if (len <= 0 || len > MAX_META_JSON_BYTES) return null;
+            String pathKey = mf.getAbsolutePath();
+            String stamp = fileStamp(mf);
+            synchronized (META_CACHE_LOCK) {
+                MetaCacheEntry cached = sidecarMetaCache.get(pathKey);
+                if (cached != null && stamp.equals(cached.stamp)) {
+                    metaCacheHit++;
+                    return cached.meta;
+                }
+                metaCacheMiss++;
+            }
+            String text = readSmallUtf8(mf);
+            if (text == null || text.isEmpty()) return null;
+            JSONObject meta = new JSONObject(text);
+            synchronized (META_CACHE_LOCK) {
+                sidecarMetaCache.put(pathKey, new MetaCacheEntry(stamp, meta));
+            }
+            return meta;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    static void clearSidecarMetaCache() {
+        synchronized (META_CACHE_LOCK) {
+            sidecarMetaCache.clear();
+            metaCacheHit = 0;
+            metaCacheMiss = 0;
+        }
+    }
+
+    static int[] getSidecarMetaCacheStats() {
+        synchronized (META_CACHE_LOCK) {
+            return new int[]{metaCacheHit, metaCacheMiss};
+        }
+    }
+
     /** 读取同目录 &lt;base&gt;.meta.json，补齐缺失的 artist/title/album/alias/cover/metaSource 并标记 hasMeta=true */
     private static void applySidecarMeta(JSONObject o, String audioPath, DiskIndex disk) {
         try {
             File mf = disk.metaFile(audioPath);
-            if (mf == null || !mf.isFile() || mf.length() <= 0 || mf.length() > MAX_META_JSON_BYTES) return;
-            String text = readSmallUtf8(mf);
-            if (text == null || text.isEmpty()) return;
-            JSONObject meta = new JSONObject(text);
+            JSONObject meta = loadSidecarMeta(mf);
+            if (meta == null) return;
             o.put("hasMeta", true);
             String metaSource = meta.optString("source", "");
             if (!metaSource.isEmpty()) o.put("metaSource", metaSource);
@@ -583,8 +648,14 @@ public class AudioStore {
             if (!o.has("alias") && meta.has("alias")) {
                 Object rawAlias = meta.opt("alias");
                 if (rawAlias instanceof JSONArray) {
-                    JSONArray ja = (JSONArray) rawAlias;
-                    if (ja.length() > 0) o.put("alias", ja);
+                    JSONArray src = (JSONArray) rawAlias;
+                    if (src.length() > 0) {
+                        JSONArray copy = new JSONArray();
+                        for (int i = 0; i < src.length(); i++) {
+                            copy.put(src.opt(i));
+                        }
+                        o.put("alias", copy);
+                    }
                 } else if (rawAlias instanceof String) {
                     String s = ((String) rawAlias).trim();
                     if (!s.isEmpty()) {
@@ -749,7 +820,7 @@ public class AudioStore {
         }
     }
 
-    /** 清空标签缓存，下一次扫描强制重新读 ID3 */
+    /** 清空标签缓存与侧车 .meta.json 缓存，下一次扫描强制重新读 ID3 与侧车 */
     public static void clearTagCache(Context ctx) {
         synchronized (TAG_CACHE_LOCK) {
             try {
@@ -759,6 +830,7 @@ public class AudioStore {
             tagCache = new JSONObject();
             tagCacheDirty = false;
         }
+        clearSidecarMetaCache();
     }
 
     private static double durationOf(String path) {

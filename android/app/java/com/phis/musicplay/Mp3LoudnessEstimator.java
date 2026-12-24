@@ -150,7 +150,7 @@ final class Mp3LoudnessEstimator {
                     if (r != null && jsEval != null && !workerShutdown) {
                         int cachedCount = ensureCacheLoaded().size();
                         jsEval.eval("window.onLoudnessReady&&window.onLoudnessReady("
-                                + JSONObject.quote(prioPath) + ","
+                                + BridgeNet.safeJsQuote(prioPath) + ","
                                 + r.lufs + "," + r.peakDb + "," + r.gainDb + "," + cachedCount + ")");
                     }
                 } catch (Throwable t) {
@@ -180,7 +180,7 @@ final class Mp3LoudnessEstimator {
                     if (ok && jsEval != null && !workerShutdown) {
                         int cachedCount = ensureCacheLoaded().size();
                         jsEval.eval("window.onLoudnessReady&&window.onLoudnessReady("
-                                + JSONObject.quote(batchPath) + ","
+                                + BridgeNet.safeJsQuote(batchPath) + ","
                                 + r.lufs + "," + r.peakDb + "," + r.gainDb + "," + cachedCount + ")");
                     }
                 } catch (Throwable t) {
@@ -269,7 +269,7 @@ final class Mp3LoudnessEstimator {
             if (jsEval != null) {
                 int cachedCount = ensureCacheLoaded().size();
                 jsEval.eval("window.onLoudnessReady&&window.onLoudnessReady("
-                        + JSONObject.quote(path) + ","
+                        + BridgeNet.safeJsQuote(path) + ","
                         + cached.lufs + "," + cached.peakDb + "," + cached.gainDb + "," + cachedCount + ")");
             }
             return;
