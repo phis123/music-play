@@ -45,6 +45,8 @@ window.onTick = function (sec) {
 };
 
 window.onPlaying = function (dur) {
+  if (S._errSkipTimer) { clearTimeout(S._errSkipTimer); S._errSkipTimer = null; }
+  S._consecutiveErrors = 0;
   const wasPlaying = !!S.playing;
   S.playing = true;
   if (dur > 0 && dur !== S.dur) {
@@ -77,9 +79,28 @@ window.onPlayerError = function (what, extra) {
     toast('试听失败（' + (what === -2 ? '播放服务未就绪' : what) + '），请重新点试听');
     return;
   }
+  if (S._errSkipTimer) { clearTimeout(S._errSkipTimer); S._errSkipTimer = null; }
+  const qLen = S.queuePaths ? S.queuePaths.length : 0;
+  const maxSkips = Math.min(5, qLen - 1);
+  const nextErrCount = (S._consecutiveErrors || 0) + 1;
+  if (what !== -2 && qLen > 1 && nextErrCount <= maxSkips) {
+    S._consecutiveErrors = nextErrCount;
+    S._errSkipTimer = setTimeout(function () {
+      S._errSkipTimer = null;
+      if (S.previewPath || !S.queuePaths || S.queuePaths.length <= 1) return;
+      S._errorSkipping = true;
+      try {
+        queueNext(1, false);
+      } finally {
+        S._errorSkipping = false;
+      }
+    }, 150);
+    return;
+  }
+  S._consecutiveErrors = 0;
   S.playing = false;
   paintPlayIcon();
-  toast('播放失败');
+  toast(what === -2 ? '播放服务未就绪' : (qLen > 1 ? '连续多首曲目无法播放，已停止' : '播放失败'));
 };
 
 window.onDownload = function (pct, name, got, total) {
