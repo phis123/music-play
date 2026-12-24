@@ -60,11 +60,11 @@ async function handleReplaceSource(payload) {
   const cleanOpts = await validateReplaceSourcePayloadAsync(payload, library.getRoot())
   const res = await netapi.downloadVoice(cleanOpts)
   if (cleanOpts.targetPath) {
-    library.invalidateCover(cleanOpts.targetPath)
+    await library.invalidateCover(cleanOpts.targetPath)
     library.invalidateLoudness(cleanOpts.targetPath)
   }
   if (payload && payload.targetPath) {
-    library.invalidateCover(payload.targetPath)
+    await library.invalidateCover(payload.targetPath)
     library.invalidateLoudness(payload.targetPath)
   }
   return res

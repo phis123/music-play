@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('api', {
   onScanProgress: (cb) => ipcRenderer.on('library:scan-progress', (_e, p) => cb(p)),
   lyrics: (filePath) => ipcRenderer.invoke('lyrics:get', filePath),
   cover: (filePath) => ipcRenderer.invoke('cover:get', filePath),
+  readRawCover: (filePath) => ipcRenderer.invoke('cover:readRaw', filePath),
+  saveCoverThumb: (payload) => ipcRenderer.invoke('cover:saveThumb', payload),
   trackGain: (filePath) => ipcRenderer.invoke('audio:gain', filePath),
   readAudioBytes: (filePath) => ipcRenderer.invoke('audio:readBytes', filePath),
   saveLoudness: (payload) => ipcRenderer.invoke('audio:saveLoudness', payload),

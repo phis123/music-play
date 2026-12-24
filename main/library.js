@@ -6,12 +6,14 @@
  * assertSafeWriteTarget（此处包装成带 userDataDir 的版本），不新增任何绕过入口。
  * library:scan 的 dir 必须已在授权集合内（新目录唯一入口是 dialog:pickFolder）。
  */
-const { app, dialog, shell, nativeImage } = require('electron')
+const { app, dialog, shell } = require('electron')
+const crypto = require('crypto')
 const path = require('path')
 const fs = require('fs')
 const fsp = fs.promises
 const { parseLrc } = require('../lib/lrc')
 const { parseReplayGainTag, fallbackReadMp3Meta, computeGainFromLoudness, replayGainToLufs } = require('../lib/loudness')
+const { MAX_THUMB_DIM, parseImageDimensions, isSmallCover, isValidJpegThumb } = require('../lib/cover-image')
 const {
   authorizeDir,
   authorizeDirAsync,
@@ -598,10 +600,211 @@ function collectAudio(dir) {
   })
 }
 
-// ---------- 封面（带 LRU 容量上限缓存，按需取） ----------
-const MAX_COVER_CACHE = 240
+// ---------- 封面（LRU 内存缓存 + 异步磁盘缩略图缓存 + 负命中索引） ----------
+const MAX_COVER_CACHE = 2000
+const COVER_CACHE_DIR = 'cover-cache'
+const COVER_INDEX_FILE = 'index.json'
+const COVER_INDEX_JOURNAL_FILE = 'index.ndjson'
+const COVER_INDEX_VERSION = 1
+const COVER_INDEX_COMPACT_THRESHOLD = 300
+const MAX_DISK_COVER_ENTRIES = 5000
+const MAX_DISK_COVER_BYTES = 64 * 1024 * 1024
+const COVER_PRUNE_INTERVAL = 50
+const MAX_THUMB_BYTES = 512 * 1024
+
 const coverCache = new Map()
-function setCoverCache(k, v) {
+const _inflightCoverGets = new Map()
+let coverIndexMap = null
+let coverIndexLoadPromise = null
+let coverIndexJournalCount = 0
+let coverIndexGen = 0
+let coverIoChain = Promise.resolve()
+let coverWriteCounter = 0
+let coverTmpSeq = 0
+
+function coverKey(filePath) {
+  const abs = path.resolve(String(filePath || ''))
+  return process.platform === 'win32' ? abs.toLowerCase() : abs
+}
+
+function coverCacheDir() {
+  return path.join(app.getPath('userData'), COVER_CACHE_DIR)
+}
+
+function coverIndexPath() {
+  return path.join(coverCacheDir(), COVER_INDEX_FILE)
+}
+
+function coverIndexJournalPath() {
+  return path.join(coverCacheDir(), COVER_INDEX_JOURNAL_FILE)
+}
+
+function coverContentHash(normPath, size, mtimeMs) {
+  return crypto
+    .createHash('sha256')
+    .update(`${normPath}|${size}|${mtimeMs}`)
+    .digest('hex')
+    .slice(0, 32)
+}
+
+function enqueueCoverIo(task) {
+  const next = coverIoChain.then(task, task)
+  coverIoChain = next.catch(() => {})
+  return next
+}
+
+async function writeFileAtomic(target, data) {
+  const dir = path.dirname(target)
+  const tmp = `${target}.${process.pid}.${Date.now()}.${++coverTmpSeq}.tmp`
+  try {
+    await fsp.mkdir(dir, { recursive: true })
+    await fsp.writeFile(tmp, data)
+    await fsp.rename(tmp, target)
+    return true
+  } catch {
+    try { await fsp.unlink(tmp) } catch { /* 忽略 */ }
+    return false
+  }
+}
+
+async function loadCoverIndex() {
+  if (coverIndexMap) return coverIndexMap
+  if (coverIndexLoadPromise) return coverIndexLoadPromise
+  const gen = coverIndexGen
+  coverIndexLoadPromise = (async () => {
+    let map = {}
+    let replayed = 0
+    try {
+      const raw = JSON.parse(await fsp.readFile(coverIndexPath(), 'utf8'))
+      if (raw && raw.version === COVER_INDEX_VERSION && raw.entries && typeof raw.entries === 'object') {
+        map = raw.entries
+      }
+    } catch { /* 首次运行或索引损坏时初始化空索引 */ }
+    try {
+      const journalRaw = await fsp.readFile(coverIndexJournalPath(), 'utf8')
+      const lines = journalRaw.split(/\r?\n/)
+      for (const line of lines) {
+        if (!line) continue
+        try {
+          const rec = JSON.parse(line)
+          if (!rec || typeof rec !== 'object' || typeof rec.k !== 'string' || !rec.k) continue
+          if (rec.op === 'set' && rec.v && typeof rec.v === 'object') {
+            if (Number.isFinite(rec.v.size) && Number.isFinite(rec.v.mtimeMs) && typeof rec.v.hasCover === 'boolean') {
+              map[rec.k] = rec.v
+              replayed++
+            }
+          } else if (rec.op === 'del') {
+            delete map[rec.k]
+            replayed++
+          }
+        } catch { /* 静默丢弃截断或损坏的日志行 */ }
+      }
+    } catch { /* 无侧车日志时保持基础快照 */ }
+    if (gen === coverIndexGen) {
+      coverIndexMap = map
+      coverIndexJournalCount = replayed
+    }
+    return coverIndexMap || map
+  })().finally(() => {
+    coverIndexLoadPromise = null
+  })
+  return coverIndexLoadPromise
+}
+
+async function writeCoverIndexSnapshot(entries) {
+  const target = coverIndexPath()
+  const journal = coverIndexJournalPath()
+  const ok = await writeFileAtomic(target, JSON.stringify({
+    version: COVER_INDEX_VERSION,
+    updatedAt: Date.now(),
+    entries,
+  }))
+  if (ok) {
+    try { await fsp.unlink(journal) } catch { /* 忽略 ENOENT */ }
+    coverIndexJournalCount = 0
+  }
+}
+
+function appendCoverIndexJournal(records) {
+  if (!Array.isArray(records) || records.length === 0) return Promise.resolve()
+  const gen = coverIndexGen
+  let payload = ''
+  for (const rec of records) {
+    payload += JSON.stringify(rec) + '\n'
+  }
+  return enqueueCoverIo(async () => {
+    if (gen !== coverIndexGen || !coverIndexMap) return
+    const journal = coverIndexJournalPath()
+    try {
+      await fsp.appendFile(journal, payload, 'utf8')
+    } catch (e) {
+      if (e && e.code === 'ENOENT') {
+        try {
+          await fsp.mkdir(path.dirname(journal), { recursive: true })
+          await fsp.appendFile(journal, payload, 'utf8')
+        } catch { return }
+      } else {
+        return
+      }
+    }
+    coverIndexJournalCount += records.length
+    if (coverIndexJournalCount >= COVER_INDEX_COMPACT_THRESHOLD) {
+      await writeCoverIndexSnapshot(coverIndexMap)
+    }
+  })
+}
+
+async function pruneCoverDiskCache(maxEntries = MAX_DISK_COVER_ENTRIES, maxBytes = MAX_DISK_COVER_BYTES) {
+  const dir = coverCacheDir()
+  let names
+  try {
+    names = await fsp.readdir(dir)
+  } catch {
+    return
+  }
+  const files = []
+  let totalBytes = 0
+  for (const name of names) {
+    if (name === COVER_INDEX_FILE || name === COVER_INDEX_JOURNAL_FILE || name.endsWith('.tmp')) continue
+    const full = path.join(dir, name)
+    try {
+      const st = await fsp.stat(full)
+      if (!st.isFile()) continue
+      files.push({ name, full, size: st.size, mtimeMs: st.mtimeMs })
+      totalBytes += st.size
+    } catch { /* 忽略并发删除的文件 */ }
+  }
+  if (files.length <= maxEntries && totalBytes <= maxBytes) return
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs)
+  const targetEntries = Math.floor(maxEntries * 0.9)
+  const targetBytes = Math.floor(maxBytes * 0.9)
+  const removedNames = new Set()
+  let remainingCount = files.length
+  let remainingBytes = totalBytes
+  for (const f of files) {
+    if (remainingCount <= targetEntries && remainingBytes <= targetBytes) break
+    try { await fsp.unlink(f.full) } catch { /* 忽略 */ }
+    removedNames.add(f.name)
+    remainingCount--
+    remainingBytes -= f.size
+  }
+  if (removedNames.size > 0 && coverIndexMap) {
+    let changed = false
+    for (const [k, entry] of Object.entries(coverIndexMap)) {
+      if (entry && entry.file && removedNames.has(entry.file)) {
+        delete coverIndexMap[k]
+        coverCache.delete(k)
+        changed = true
+      }
+    }
+    if (changed) {
+      await writeCoverIndexSnapshot(coverIndexMap)
+    }
+  }
+}
+
+function setCoverCache(filePath, v) {
+  const k = coverKey(filePath)
   if (coverCache.has(k)) coverCache.delete(k)
   else if (coverCache.size >= MAX_COVER_CACHE) {
     const oldest = coverCache.keys().next().value
@@ -609,10 +812,28 @@ function setCoverCache(k, v) {
   }
   coverCache.set(k, v)
 }
-/** 曲目被替换/删除后让缓存失效（net:replaceSource、lib:coverFix、lib:delete 共用） */
+
+/** 曲目被替换/修复封面/删除后异步失效内存与磁盘缓存及负命中记录（net:replaceSource、lib:coverFix、lib:delete 共用） */
 function invalidateCover(filePath) {
+  if (!filePath) return Promise.resolve()
+  const k = coverKey(filePath)
+  coverCache.delete(k)
   coverCache.delete(filePath)
+  const gen = coverIndexGen
+  return loadCoverIndex().then((index) => {
+    if (gen !== coverIndexGen) return
+    const entry = index[k]
+    if (!entry) return
+    delete index[k]
+    const fileToRemove = entry.file ? path.join(coverCacheDir(), entry.file) : ''
+    return enqueueCoverIo(async () => {
+      if (fileToRemove) {
+        try { await fsp.unlink(fileToRemove) } catch { /* 忽略 ENOENT */ }
+      }
+    }).then(() => appendCoverIndexJournal([{ op: 'del', k }]))
+  }).catch(() => {})
 }
+
 function clearCoverCache() {
   coverCache.clear()
 }
@@ -758,51 +979,227 @@ async function handleLyricsGet(filePath) {
   return { source: 'none', lines: [], paired: 0 }
 }
 
-// ---------- 封面取用 ----------
+// ---------- 封面取用（零同步 nativeImage + 磁盘缩略图缓存 + 负命中索引） ----------
 async function handleCoverGet(filePath) {
   // 越界路径按“无封面”处理，不泄露路径信息
   try { filePath = await assertInsideLibraryAsync(filePath) } catch { return '' }
-  if (coverCache.has(filePath)) {
-    const hit = coverCache.get(filePath)
+  const k = coverKey(filePath)
+  if (coverCache.has(k)) {
+    const hit = coverCache.get(k)
     setCoverCache(filePath, hit)
     return hit
   }
-  // 优先用侧车高清封面（下载时写的 .jpg）
-  const sideCover = filePath.replace(/\.[^.]+$/, '') + '.jpg'
-  if ((await pathExists(sideCover)) && (await isInsideLibraryAsync(sideCover))) { // 侧车封面是库外符号链接时不跟随读取
-    const u = fileUrl(sideCover)
-    setCoverCache(filePath, u)
-    return u
-  }
-  let url = ''
-  try {
-    const mm = await mmModule()
-    const meta = await mm.parseFile(filePath, { duration: false, skipCovers: false })
-    const pic = (meta.common.picture || [])[0]
-    if (pic && pic.data) {
-      let outBuf = Buffer.from(pic.data)
-      let mime = pic.format || 'image/jpeg'
-      try {
-        if (nativeImage && typeof nativeImage.createFromBuffer === 'function') {
-          const img = nativeImage.createFromBuffer(outBuf)
-          if (img && !img.isEmpty()) {
-            const sz = img.getSize()
-            const resized = (sz.width > 160 || sz.height > 160)
-              ? (sz.width >= sz.height ? img.resize({ width: 160 }) : img.resize({ height: 160 }))
-              : img
-            const jpg = resized.toJPEG(80)
-            if (jpg && jpg.length) {
-              outBuf = jpg
-              mime = 'image/jpeg'
-            }
-          }
-        }
-      } catch { /* 非 Electron 或解码失败时回退原图 */ }
-      url = `data:${mime};base64,${outBuf.toString('base64')}`
+  const inflight = _inflightCoverGets.get(k)
+  if (inflight) return inflight
+  const task = (async () => {
+    // 优先用侧车高清封面（下载时写的 .jpg）
+    const sideCover = filePath.replace(/\.[^.]+$/, '') + '.jpg'
+    if ((await pathExists(sideCover)) && (await isInsideLibraryAsync(sideCover))) { // 侧车封面是库外符号链接时不跟随读取
+      const u = fileUrl(sideCover)
+      setCoverCache(filePath, u)
+      return u
     }
-  } catch { /* 忽略 */ }
-  setCoverCache(filePath, url)
-  return url
+    let stat = null
+    try { stat = await fsp.stat(filePath) } catch { return '' }
+    if (!stat || !stat.isFile()) return ''
+
+    const index = await loadCoverIndex()
+    const cachedEntry = index[k]
+    if (cachedEntry && cachedEntry.size === stat.size && cachedEntry.mtimeMs === stat.mtimeMs) {
+      if (cachedEntry.hasCover === false) {
+        setCoverCache(filePath, '')
+        return ''
+      }
+      if (cachedEntry.hasCover === true && cachedEntry.file) {
+        const diskPath = path.join(coverCacheDir(), cachedEntry.file)
+        if (await pathExists(diskPath)) {
+          const u = fileUrl(diskPath)
+          setCoverCache(filePath, u)
+          return u
+        }
+      }
+    }
+
+    // 索引缺失但磁盘上已存在同内容哈希缩略图时直接复用，避免重复 mm.parseFile
+    const hash = coverContentHash(k, stat.size, stat.mtimeMs)
+    const dir = coverCacheDir()
+    for (const candidate of [`${hash}.jpg`, `${hash}.png`, `${hash}.webp`, `${hash}.gif`]) {
+      const candidatePath = path.join(dir, candidate)
+      if (await pathExists(candidatePath)) {
+        const entry = {
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          hasCover: true,
+          file: candidate,
+          needsResize: false,
+          updatedAt: Date.now(),
+        }
+        index[k] = entry
+        await appendCoverIndexJournal([{ op: 'set', k, v: entry }])
+        const u = fileUrl(candidatePath)
+        setCoverCache(filePath, u)
+        return u
+      }
+    }
+
+    let url = ''
+    let parsedOk = false
+    let picBuf = null
+    let picFormat = ''
+    try {
+      const mm = await mmModule()
+      const meta = await mm.parseFile(filePath, { duration: false, skipCovers: false })
+      parsedOk = true
+      const pic = (meta.common.picture || [])[0]
+      if (pic && pic.data && pic.data.length) {
+        picBuf = Buffer.isBuffer(pic.data) ? pic.data : Buffer.from(pic.data)
+        picFormat = pic.format || 'image/jpeg'
+      }
+    } catch { /* 解析失败时不落负命中，防止瞬时故障永久遮蔽封面 */ }
+
+    const prevFile = cachedEntry && cachedEntry.file ? cachedEntry.file : ''
+
+    if (picBuf && picBuf.length) {
+      const info = parseImageDimensions(picBuf, picFormat)
+      const ext = (info && info.ext) || 'jpg'
+      const small = isSmallCover(info, MAX_THUMB_DIM)
+      const fileName = small ? `${hash}.${ext}` : `${hash}.raw.${ext}`
+      const targetPath = path.join(dir, fileName)
+      const written = await writeFileAtomic(targetPath, picBuf)
+      if (written) {
+        const entry = {
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          hasCover: true,
+          file: fileName,
+          needsResize: !small,
+          updatedAt: Date.now(),
+        }
+        index[k] = entry
+        await appendCoverIndexJournal([{ op: 'set', k, v: entry }])
+        if (prevFile && prevFile !== fileName) {
+          enqueueCoverIo(async () => {
+            try { await fsp.unlink(path.join(dir, prevFile)) } catch { /* 忽略 */ }
+          }).catch(() => {})
+        }
+        coverWriteCounter++
+        if (coverWriteCounter % COVER_PRUNE_INTERVAL === 0) {
+          enqueueCoverIo(() => pruneCoverDiskCache()).catch(() => {})
+        }
+        url = fileUrl(targetPath)
+      }
+    } else if (parsedOk) {
+      const entry = {
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        hasCover: false,
+        updatedAt: Date.now(),
+      }
+      index[k] = entry
+      await appendCoverIndexJournal([{ op: 'set', k, v: entry }])
+      if (prevFile) {
+        enqueueCoverIo(async () => {
+          try { await fsp.unlink(path.join(dir, prevFile)) } catch { /* 忽略 */ }
+        }).catch(() => {})
+      }
+    }
+
+    setCoverCache(filePath, url)
+    return url
+  })().finally(() => {
+    _inflightCoverGets.delete(k)
+  })
+  _inflightCoverGets.set(k, task)
+  return task
+}
+
+/**
+ * cover:saveThumb — 接收渲染进程离屏缩放到 <=160x160 的 JPEG 缩略图并原子持久化到磁盘缓存，
+ * 替换对应的 .raw.<ext> 原图以释放磁盘空间。
+ */
+async function handleCoverSaveThumb(payload) {
+  if (!payload || typeof payload !== 'object') return { ok: false, reason: 'INVALID_PAYLOAD' }
+  try {
+    const checked = await assertAudioFileAsync(payload.filePath)
+    const rawBytes = payload.bytes
+    let buf = null
+    if (Buffer.isBuffer(rawBytes)) buf = rawBytes
+    else if (ArrayBuffer.isView(rawBytes)) buf = Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+    else if (rawBytes instanceof ArrayBuffer) buf = Buffer.from(rawBytes)
+    if (!buf || buf.length === 0 || buf.length > MAX_THUMB_BYTES) {
+      return { ok: false, reason: 'INVALID_THUMB_SIZE' }
+    }
+    if (!isValidJpegThumb(buf, MAX_THUMB_DIM)) {
+      return { ok: false, reason: 'INVALID_THUMB_IMAGE' }
+    }
+    const stat = await fsp.stat(checked)
+    if (!stat || !stat.isFile()) return { ok: false, reason: 'FILE_NOT_FOUND' }
+
+    const k = coverKey(checked)
+    const hash = coverContentHash(k, stat.size, stat.mtimeMs)
+    const dir = coverCacheDir()
+    const fileName = `${hash}.jpg`
+    const targetPath = path.join(dir, fileName)
+    const written = await writeFileAtomic(targetPath, buf)
+    if (!written) return { ok: false, reason: 'WRITE_FAILED' }
+
+    const index = await loadCoverIndex()
+    const prevFile = index[k] && index[k].file ? index[k].file : ''
+    const entry = {
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      hasCover: true,
+      file: fileName,
+      needsResize: false,
+      updatedAt: Date.now(),
+    }
+    index[k] = entry
+    await appendCoverIndexJournal([{ op: 'set', k, v: entry }])
+    if (prevFile && prevFile !== fileName) {
+      await enqueueCoverIo(async () => {
+        try { await fsp.unlink(path.join(dir, prevFile)) } catch { /* 忽略 ENOENT */ }
+      })
+    }
+    const u = fileUrl(targetPath)
+    setCoverCache(checked, u)
+    return { ok: true, url: u }
+  } catch (e) {
+    return { ok: false, reason: String((e && e.message) || e) }
+  }
+}
+
+const MAX_RAW_COVER_BYTES = 16 * 1024 * 1024
+const RAW_COVER_MIME = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+}
+
+/**
+ * cover:readRaw — 供渲染进程在 Electron webSecurity 下安全读取已缓存的大图原图字节（避免 fetch('file://') 失败）。
+ * 仅允许读取当前曲目在 coverCacheDir 内登记的 .raw.<ext> 文件，上限 16MB。
+ */
+async function handleCoverReadRaw(filePath) {
+  try {
+    const checked = await assertAudioFileAsync(filePath)
+    const index = await loadCoverIndex()
+    const entry = index[coverKey(checked)]
+    if (!entry || !entry.hasCover || !entry.file) return null
+    const m = /^[^\\/]+\.raw\.(jpg|jpeg|png|webp|gif)$/i.exec(entry.file)
+    if (!m) return null
+    const dir = path.resolve(coverCacheDir())
+    const target = path.resolve(dir, entry.file)
+    if (path.dirname(target) !== dir) return null
+    const stat = await fsp.stat(target)
+    if (!stat || !stat.isFile() || stat.size <= 0 || stat.size > MAX_RAW_COVER_BYTES) return null
+    const buf = await fsp.readFile(target)
+    const ext = m[1].toLowerCase()
+    return { bytes: new Uint8Array(buf), mime: RAW_COVER_MIME[ext] || 'image/jpeg' }
+  } catch {
+    return null
+  }
 }
 
 // ---------- 目录选择 / 增益 ----------
@@ -934,8 +1331,8 @@ async function handleCoverFix(tracks) {
       const buf = await netapi.coverBuffer({ name: t.title, artist: t.artist, cover: t.cover })
       if (buf && buf.length) {
         await fsp.writeFile(side, buf)
-        coverCache.delete(t.path)
-        coverCache.delete(trackPath)
+        await invalidateCover(t.path)
+        await invalidateCover(trackPath)
         done++
       } else {
         errors.push({ name: t.title || t.path, reason: '未在网易云搜到匹配的高清封面' })
@@ -961,8 +1358,8 @@ async function handleDelete(filePath) {
       try { await shell.trashItem(f); removed++ }
       catch { trashFailed = true /* 回收站失败不再回退直接删除，返回失败让用户知晓 */ }
     }
-    coverCache.delete(filePath)
-    coverCache.delete(checked)
+    await invalidateCover(filePath)
+    await invalidateCover(checked)
     invalidateLoudness(filePath)
     invalidateLoudness(checked)
     if (trashFailed) return { ok: false, reason: 'TRASH_FAILED：移入回收站失败，文件未删除', removed }
@@ -985,8 +1382,10 @@ module.exports = {
   assertSafeWriteTarget,
   assertSafeWriteTargetAsync,
   // 封面、响度与扫描缓存增量维护
+  MAX_COVER_CACHE,
   invalidateCover,
   clearCoverCache,
+  pruneCoverDiskCache,
   invalidateLoudness,
   flushLoudnessCacheSync,
   flushScanCache,
@@ -1000,6 +1399,8 @@ module.exports = {
   handleScanCancel,
   handleLyricsGet,
   handleCoverGet,
+  handleCoverReadRaw,
+  handleCoverSaveThumb,
   handlePickFolder,
   handleAudioGain,
   handleReadAudioBytes,
