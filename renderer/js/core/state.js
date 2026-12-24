@@ -9,6 +9,8 @@ export const state = {
   cur: -1,
   queuePaths: [],
   qPos: -1,
+  upNext: [],
+  nextShufflePath: '',
   hist: [],
   mode: (function () { try { return localStorage.getItem('desk:mode') || 'loop' } catch { return 'loop' } })(),
   vol: (function () { try { const v = parseFloat(localStorage.getItem('desk:vol')); return Number.isFinite(v) ? v : 1 } catch { return 1 } })(),

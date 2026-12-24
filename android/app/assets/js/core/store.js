@@ -166,11 +166,31 @@ function applyCurrentTrackGain() {
   return g;
 }
 
+function peekNextTrackPathMobile() {
+  if (!S.queuePaths || !S.queuePaths.length) return '';
+  if (typeof MusicPlayRandom !== 'undefined' && typeof MusicPlayRandom.peekNextQueuePath === 'function') {
+    const res = MusicPlayRandom.peekNextQueuePath({
+      queuePaths: S.queuePaths,
+      qPos: S.cur,
+      mode: S.mode,
+      upNext: S.upNext,
+      nextShufflePath: S.nextShufflePath,
+      strategy: S.randomStrategy || 'no-repeat',
+      playedSet: S.shufflePlayed,
+      playCountOf: getPlayCount,
+    });
+    S.nextShufflePath = res.nextShufflePath || '';
+    return res.path || '';
+  }
+  if (S.cur < 0) return '';
+  const nextIdx = (S.cur + 1) % S.queuePaths.length;
+  return S.queuePaths[nextIdx] || '';
+}
+
 function prefetchNextTrackLoudnessMobile() {
   clearTimeout(_loudPrefetchTimer);
   if (!S.normEnabled || S.previewPath || !S.queuePaths || S.queuePaths.length < 2) return;
-  const nextIdx = (S.cur + 1) % S.queuePaths.length;
-  const nextPath = S.queuePaths[nextIdx];
+  const nextPath = peekNextTrackPathMobile();
   if (!nextPath) return;
   _loudPrefetchTimer = setTimeout(() => {
     if (!S.normEnabled || S.previewPath) return;

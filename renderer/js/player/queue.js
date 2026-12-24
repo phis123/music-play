@@ -10,7 +10,7 @@ import { loadCover, setCover } from '../library/cover.js'
 import { stopPreview } from '../library/search.js'
 import { analyzeTrackLoudness, applyCurrentTrackGain, prefetchNextTrackLoudness } from './audio.js'
 import { measureLeadSilence, renderLpMiniPanel, renderLyrics, syncLyrics, updateOffsetChip } from './lyrics.js'
-import { patchQueueActive, patchQueueMode } from '../views/sheet.js'
+import { patchQueueActive, patchQueueInsert, patchQueueMode } from '../views/sheet.js'
 import { pickNextShuffleIndex } from '../app.js'
 
 export async function playPath(p) {
@@ -51,9 +51,43 @@ export function paintPlayMode() {
 }
 
 
+export function clearUpNextAndPeek() {
+  state.upNext = []
+  state.nextShufflePath = ''
+}
+
+export function removeUpNextPath(path) {
+  if (!path || !Array.isArray(state.upNext) || !state.upNext.length) return
+  for (let i = state.upNext.length - 1; i >= 0; i--) {
+    if (state.upNext[i] === path) state.upNext.splice(i, 1)
+  }
+}
+
+export function pruneUpNext() {
+  if (!Array.isArray(state.upNext) || !state.upNext.length) return
+  const curPath = (state.qPos >= 0 && state.qPos < state.queuePaths.length) ? state.queuePaths[state.qPos] : null
+  const inQueue = new Set(state.queuePaths)
+  state.upNext = state.upNext.filter((p) => p && p !== curPath && inQueue.has(p))
+}
+
+function consumeUpNextIndex() {
+  if (!Array.isArray(state.upNext) || !state.upNext.length) return -1
+  const curPath = (state.qPos >= 0 && state.qPos < state.queuePaths.length) ? state.queuePaths[state.qPos] : null
+  while (state.upNext.length) {
+    const nextPath = state.upNext.shift()
+    if (!nextPath || nextPath === curPath) continue
+    const idx = state.queuePaths.indexOf(nextPath)
+    if (idx >= 0) return idx
+  }
+  return -1
+}
+
+
 export function setPlayMode(mode) {
   state.mode = mode
   state.hist = []
+  state.nextShufflePath = ''
+  pruneUpNext()
   try { localStorage.setItem('desk:mode', mode) } catch { }
   paintPlayMode()
   savePlayerSession()
@@ -145,6 +179,7 @@ export async function restorePlayerSession() {
     if (!t) return
     state.queuePaths = validQ
     state.qPos = qi
+    clearUpNextAndPeek()
     if (sess.mode) state.mode = sess.mode
     const posObj = JSON.parse(localStorage.getItem('desk:pos') || 'null')
     const savedSec = (posObj && posObj.path === t.path && posObj.pos > 0) ? posObj.pos : 0
@@ -161,6 +196,7 @@ export function captureVisibleQueue(targetPath) {
     if (hitInShown >= 0) {
       state.queuePaths = state.shownTracks.map((t) => t.path)
       state.qPos = hitInShown
+      clearUpNextAndPeek()
       return
     }
   }
@@ -173,11 +209,15 @@ export function captureVisibleQueue(targetPath) {
   if (paths.length && paths.includes(targetPath)) {
     state.queuePaths = paths
     state.qPos = paths.indexOf(targetPath)
+    clearUpNextAndPeek()
   } else if (!state.queuePaths.includes(targetPath)) {
     state.queuePaths = state.tracks.map((t) => t.path)
     state.qPos = state.queuePaths.indexOf(targetPath)
+    clearUpNextAndPeek()
   } else {
     state.qPos = state.queuePaths.indexOf(targetPath)
+    state.nextShufflePath = ''
+    removeUpNextPath(targetPath)
   }
 }
 
@@ -187,6 +227,7 @@ export function playNextInsert(t) {
   if (!state.queuePaths.length || state.qPos < 0) {
     state.queuePaths = [t.path]
     state.qPos = 0
+    clearUpNextAndPeek()
     playTrack(t, state.tracks.indexOf(t))
     toast('开始播放：' + cleanTitle(t.title))
     return
@@ -201,9 +242,15 @@ export function playNextInsert(t) {
     state.queuePaths.splice(exist, 1)
     state.qPos = state.queuePaths.indexOf(curPath)
   }
-  state.queuePaths.splice(state.qPos + 1, 0, t.path)
+  const insertIdx = state.qPos + 1
+  state.queuePaths.splice(insertIdx, 0, t.path)
+  if (!Array.isArray(state.upNext)) state.upNext = []
+  removeUpNextPath(t.path)
+  state.upNext.unshift(t.path)
   paintPlayMode()
   savePlayerSession()
+  if (state.sheetKind === 'queue') patchQueueInsert(t.path, exist, insertIdx)
+  prefetchNextTrackLoudness()
   toast('已设为下一首播放：' + cleanTitle(t.title))
 }
 
@@ -212,6 +259,7 @@ export function stepQueue(delta, autoEnded) {
   if (!state.queuePaths.length && state.tracks.length) {
     state.queuePaths = state.tracks.map((t) => t.path)
     state.qPos = Math.max(0, state.cur)
+    clearUpNextAndPeek()
   }
   if (!state.queuePaths.length) return
   let nextPos = state.qPos
@@ -219,13 +267,33 @@ export function stepQueue(delta, autoEnded) {
     audio.currentTime = 0
     audio.play().catch(() => {})
     return
+  }
+  const prevPos = state.qPos
+  const prevPath = (prevPos >= 0 && prevPos < state.queuePaths.length) ? state.queuePaths[prevPos] : null
+  const upNextIdx = delta > 0 ? consumeUpNextIndex() : -1
+  if (upNextIdx >= 0) {
+    nextPos = upNextIdx
+    state.nextShufflePath = ''
+    if (state.mode === 'shuffle') {
+      if (prevPos >= 0) {
+        state.hist.push(prevPos)
+        if (state.hist.length > 200) state.hist.shift()
+      }
+      if (state.randomStrategy !== 'true-random' && state.shufflePlayed instanceof Set) {
+        if (prevPath) state.shufflePlayed.add(prevPath)
+        const upPath = state.queuePaths[nextPos]
+        if (upPath) state.shufflePlayed.add(upPath)
+      }
+    }
   } else if (state.mode === 'shuffle' && delta > 0) {
     nextPos = pickNextShuffleIndex()
     state.hist.push(state.qPos)
     if (state.hist.length > 200) state.hist.shift()
   } else if (state.mode === 'shuffle' && delta < 0 && state.hist.length) {
+    state.nextShufflePath = ''
     nextPos = state.hist.pop()
   } else {
+    state.nextShufflePath = ''
     nextPos = state.qPos + delta
     if (nextPos < 0) nextPos = state.queuePaths.length - 1
     if (nextPos >= state.queuePaths.length) nextPos = 0

@@ -12,7 +12,7 @@ import { restoreImpState } from './library/import.js'
 import { bindScanProgress } from './library/scan.js'
 import { doSearch, search, updateHomeSearchBody } from './library/search.js'
 import { applyCurrentTrackGain, formatGainInfoText, stopLoudnessScan } from './player/audio.js'
-import { applyVolume, cyclePlayMode, paintPlayMode, play, playTrack, maybeAutoSavePosition, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
+import { applyVolume, clearUpNextAndPeek, cyclePlayMode, paintPlayMode, play, playTrack, maybeAutoSavePosition, removeUpNextPath, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
 import { applyLyricsStyle, closeLyrics, nudgeOffset, openLyrics, pushFloat, pushFloatStyle, renderLpMiniPanel, syncLyrics, toggleLpMiniPanel, updateOffsetChip } from './player/lyrics.js'
 import { openAddMenu, renderSidebar, toggleFav } from './views/lists.js'
 import { applySourceDialogCand, closeSheetDialog, openQueueDialog, openSourceDialog, patchQueueActive, patchQueueRemove, previewSourceDialogCand, restoreSourceOriginal, searchSourceDialogCands } from './views/sheet.js'
@@ -26,13 +26,16 @@ export function pickNextShuffleIndex() {
   if (typeof MusicPlayRandom === 'undefined' || !MusicPlayRandom.pickNextShuffleIndex) {
     return Math.floor(Math.random() * Math.max(1, state.queuePaths.length))
   }
-  return MusicPlayRandom.pickNextShuffleIndex({
+  const idx = MusicPlayRandom.pickNextShuffleIndex({
     queuePaths: state.queuePaths,
     qPos: state.qPos,
     strategy: state.randomStrategy || 'no-repeat',
     playedSet: state.shufflePlayed,
     playCountOf: getPlayCount,
+    peekedPath: state.nextShufflePath,
   })
+  state.nextShufflePath = ''
+  return idx
 }
 
 
@@ -197,6 +200,8 @@ export function bindGlobal() {
         const jt = trackByPath(p)
         if (jt) {
           state.qPos = jIdx
+          state.nextShufflePath = ''
+          removeUpNextPath(p)
           patchQueueActive()
           playTrack(jt, state.tracks.indexOf(jt), { keepQueue: true })
         }
@@ -208,10 +213,14 @@ export function bindGlobal() {
         const rmIdx = +qRm.dataset.qRm
         if (rmIdx >= 0 && rmIdx < state.queuePaths.length) {
           const wasCur = rmIdx === state.qPos
+          const rmPath = state.queuePaths[rmIdx]
           state.queuePaths.splice(rmIdx, 1)
+          removeUpNextPath(rmPath)
+          if (state.nextShufflePath === rmPath || wasCur) state.nextShufflePath = ''
           if (!state.queuePaths.length) {
             state.qPos = -1
             state.cur = -1
+            clearUpNextAndPeek()
             audio.pause()
           } else if (wasCur) {
             state.qPos = Math.min(rmIdx, state.queuePaths.length - 1)
@@ -234,6 +243,7 @@ export function bindGlobal() {
         state.queuePaths = []
         state.qPos = -1
         state.cur = -1
+        clearUpNextAndPeek()
         audio.pause()
         paintPlayMode()
         savePlayerSession()

@@ -411,6 +411,51 @@ export function patchQueueRemove(rmIdx) {
 }
 
 
+export function patchQueueInsert(path, oldIdx, insertIdx) {
+  if (state.sheetKind !== 'queue') return
+  patchQueueCount()
+  const box = document.getElementById('qListBox')
+  if (!box) return
+  const hint = box.querySelector('.search-hint')
+  if (hint) hint.remove()
+
+  const token = getQueueChunkToken()
+  const wasMounted = oldIdx >= 0 && oldIdx < _queueMountedOffset
+  let movedRow = null
+  if (wasMounted) {
+    movedRow = box.querySelector(`.q-item[data-q-jump="${oldIdx}"]`)
+    if (movedRow) {
+      movedRow.remove()
+      _queueMountedOffset = Math.max(0, _queueMountedOffset - 1)
+    }
+  }
+
+  let reindexFrom = -1
+  if (insertIdx >= 0 && insertIdx <= _queueMountedOffset) {
+    let row = movedRow
+    if (!row) {
+      const tmp = document.createElement('div')
+      tmp.innerHTML = queueItemHtml(path, insertIdx, !audio || audio.paused)
+      row = tmp.querySelector('.q-item')
+    }
+    if (row) {
+      const refNode = box.children[insertIdx] || null
+      box.insertBefore(row, refNode)
+      _queueMountedOffset++
+      reindexFrom = wasMounted ? Math.min(oldIdx, insertIdx) : insertIdx
+    }
+  } else if (wasMounted) {
+    reindexFrom = oldIdx
+  }
+
+  if (reindexFrom >= 0) {
+    const startSib = box.children[reindexFrom] || null
+    if (startSib) reindexQueueSiblings(startSib, reindexFrom, token)
+  }
+  patchQueueActive()
+}
+
+
 export function renderSheetDialog(opts = {}) {
   const dlg = $('#sheetDlg')
   if (!dlg || !state.sheetKind) return

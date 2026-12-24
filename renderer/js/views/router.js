@@ -13,7 +13,7 @@ import { bindHomeBodyEvents, doSearch, search, stopPreview, updateHomeSearchBody
 import { doImportParse, firstArtistClean, imp, importAll, importInlineSearch, importRekw, importSwap, matchAllImport, mountImportRowsChunked, refreshOpenImpPanel, scheduleSaveImpState, updateSingleImpRow, viewImport } from '../library/import.js'
 import { healthFixAll, mountHealthRowsChunked, updateHealthTabBody, viewHealth } from '../library/health.js'
 import { analyzeAllUncachedLoudness, applyCurrentTrackGain } from '../player/audio.js'
-import { paintPlayMode, play, playNextInsert, playPath, playTrack, setPlayMode } from '../player/queue.js'
+import { paintPlayMode, play, playNextInsert, playPath, playTrack, pruneUpNext, setPlayMode } from '../player/queue.js'
 import { applyLyricsStyle, openLyrics } from '../player/lyrics.js'
 import { bindListBodyEvents, currentListBaseTracks, deletePlaylist, filterAndSortTracks, mountListRowsChunked, openAddMenu, patchSidebarPlaylistCount, removePlaylistTrackInView, renderSidebar, toggleFav, updateListBody, viewLiked, viewLocal, viewPlaylist, viewRecent } from './lists.js'
 import { viewSettings } from './settings.js'
@@ -197,6 +197,8 @@ export function bindRowActions() {
     if (randBtn) {
       state.randomStrategy = randBtn.dataset.setRand || 'no-repeat'
       state.shufflePlayed.clear()
+      state.nextShufflePath = ''
+      pruneUpNext()
       try { localStorage.setItem('desk:randomStrategy', state.randomStrategy) } catch { }
       paintPlayMode()
       render()

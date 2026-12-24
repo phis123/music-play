@@ -3,7 +3,7 @@
  */
 import { $, audio, cleanTitle } from '../core/dom.js'
 import { getTrackByPath, state } from '../core/state.js'
-import { getUserTrackGain } from '../core/store.js'
+import { getPlayCount, getUserTrackGain } from '../core/store.js'
 import { finishTask, startTask, stepTask } from '../core/task.js'
 import { toast } from '../core/ui.js'
 
@@ -147,11 +147,32 @@ export async function analyzeTrackLoudness(t) {
 }
 
 
+export function peekNextTrackPath() {
+  if (!state.queuePaths.length) return ''
+  if (typeof MusicPlayRandom !== 'undefined' && typeof MusicPlayRandom.peekNextQueuePath === 'function') {
+    const res = MusicPlayRandom.peekNextQueuePath({
+      queuePaths: state.queuePaths,
+      qPos: state.qPos,
+      mode: state.mode,
+      upNext: state.upNext,
+      nextShufflePath: state.nextShufflePath,
+      strategy: state.randomStrategy || 'no-repeat',
+      playedSet: state.shufflePlayed,
+      playCountOf: getPlayCount,
+    })
+    state.nextShufflePath = res.nextShufflePath || ''
+    return res.path || ''
+  }
+  if (state.qPos < 0) return ''
+  const nextIdx = (state.qPos + 1) % state.queuePaths.length
+  return state.queuePaths[nextIdx] || ''
+}
+
+
 export function prefetchNextTrackLoudness() {
   if (!state.normEnabled || _bulkScanRunning) return
   if (!state.queuePaths.length || state.qPos < 0) return
-  const nextIdx = (state.qPos + 1) % state.queuePaths.length
-  const nextPath = state.queuePaths[nextIdx]
+  const nextPath = peekNextTrackPath()
   if (!nextPath) return
   const nextTrack = getTrackByPath(nextPath)
   if (nextTrack && !nextTrack.loudnessMeasured && !_inFlightLoudness.has(nextPath)) {

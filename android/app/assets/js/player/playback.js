@@ -47,6 +47,7 @@ function restorePlayerSession() {
     if (!t) return;
     S.queuePaths = valid;
     S.cur = idx;
+    if (typeof clearUpNextAndPeekMobile === 'function') clearUpNextAndPeekMobile();
     const posObj = JSON.parse(localStorage.getItem('player:pos') || 'null');
     const savedSec = (posObj && posObj.path === t.path && posObj.pos > 0) ? posObj.pos : 0;
     S.pos = savedSec;

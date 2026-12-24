@@ -7,6 +7,9 @@ const fs = require('node:fs')
 const path = require('node:path')
 const {
   pickNextShuffleIndex,
+  peekNextShuffleIndex,
+  resolveNextShuffleIndex,
+  peekNextQueuePath,
   SHUFFLE_STRATEGIES,
   RARE_POOL_RATIO,
 } = require('../lib/random')
@@ -193,4 +196,98 @@ test('接线守门：桌面/Android 渲染层都调用 lib/random 的实现，�
   // 反向守门：内联实现的关键特征（unplayed.sort / while 重抽）不应再出现在渲染层
   assert.doesNotMatch(appJs, /unplayed\.sort\(/)
   assert.doesNotMatch(mobileJs, /unplayed\.sort\(/)
+})
+
+test('peekNextShuffleIndex：非破坏性窥视不修改 playedSet，且 pickNextShuffleIndex 复用合法 peekedPath', () => {
+  const q = paths(6)
+  for (const strategy of SHUFFLE_STRATEGIES) {
+    const playedSet = new Set([q[0], q[1]])
+    const before = [...playedSet]
+    const peekIdx = peekNextShuffleIndex({
+      queuePaths: q,
+      qPos: 2,
+      strategy,
+      playedSet,
+      playCountOf: (p) => (p === q[5] ? 0 : 10),
+      random: seeded(42),
+    })
+    assert.ok(peekIdx >= 0 && peekIdx < q.length && peekIdx !== 2)
+    assert.deepEqual([...playedSet], before, `${strategy} 窥视不得修改 playedSet`)
+
+    // 传入 peekedPath 后，正式落定应命中同一首（即使 random 改变）
+    const pickedIdx = pickNextShuffleIndex({
+      queuePaths: q,
+      qPos: 2,
+      strategy,
+      playedSet,
+      playCountOf: (p) => (p === q[5] ? 0 : 10),
+      random: seeded(9999),
+      peekedPath: q[peekIdx],
+    })
+    assert.equal(pickedIdx, peekIdx, `${strategy} 正式切歌应命中之前预选的曲目`)
+  }
+})
+
+test('peekNextShuffleIndex：本轮已播满时窥视也不重置调用方 playedSet，且落定后重置并命中预选曲目', () => {
+  const q = paths(4)
+  const playedSet = new Set(q)
+  const peekIdx = peekNextShuffleIndex({
+    queuePaths: q, qPos: 1, strategy: 'no-repeat', playedSet, random: () => 0.5,
+  })
+  assert.notEqual(peekIdx, 1)
+  assert.equal(playedSet.size, 4, '窥视不应提前清空已满的 playedSet')
+
+  const pickedIdx = resolveNextShuffleIndex({
+    queuePaths: q, qPos: 1, strategy: 'no-repeat', playedSet, random: () => 0.0, peekedPath: q[peekIdx],
+  })
+  assert.equal(pickedIdx, peekIdx)
+  assert.deepEqual([...playedSet], [q[1]], '落定后应按规则重置池子并保留当前曲目')
+})
+
+test('pickNextShuffleIndex：忽略已失效的 peekedPath（不在队列、等于当前曲目或本轮已播）', () => {
+  const q = paths(5)
+  const playedSet = new Set([q[1]])
+  // 不在队列
+  const i1 = pickNextShuffleIndex({
+    queuePaths: q, qPos: 0, strategy: 'no-repeat', playedSet: new Set(playedSet), peekedPath: 'E:/music/missing.mp3', random: () => 0,
+  })
+  assert.equal(i1, 2)
+  // 等于当前曲目
+  const i2 = pickNextShuffleIndex({
+    queuePaths: q, qPos: 0, strategy: 'no-repeat', playedSet: new Set(playedSet), peekedPath: q[0], random: () => 0,
+  })
+  assert.equal(i2, 2)
+  // 本轮已播（且还有其他未播曲目）
+  const i3 = pickNextShuffleIndex({
+    queuePaths: q, qPos: 0, strategy: 'no-repeat', playedSet: new Set(playedSet), peekedPath: q[1], random: () => 0,
+  })
+  assert.equal(i3, 2)
+})
+
+test('peekNextQueuePath：优先级为 upNext > 随机 peek > 顺序下一首', () => {
+  const q = paths(5)
+  const playedSet = new Set([q[0]])
+
+  // 1) upNext 优先（自动跳过失效路径与当前曲目）
+  const r1 = peekNextQueuePath({
+    queuePaths: q, qPos: 0, mode: 'shuffle', upNext: ['E:/music/gone.mp3', q[0], q[4], q[3]],
+    nextShufflePath: q[2], strategy: 'no-repeat', playedSet,
+  })
+  assert.equal(r1.path, q[4])
+
+  // 2) upNext 为空时，随机模式复用或生成 nextShufflePath 且不改 playedSet
+  const r2 = peekNextQueuePath({
+    queuePaths: q, qPos: 0, mode: 'shuffle', upNext: [],
+    nextShufflePath: '', strategy: 'no-repeat', playedSet, random: () => 0.5,
+  })
+  assert.ok(r2.path && r2.path !== q[0])
+  assert.equal(r2.nextShufflePath, r2.path)
+  assert.deepEqual([...playedSet], [q[0]])
+
+  // 3) 顺序模式取 (qPos + 1) % n
+  const r3 = peekNextQueuePath({
+    queuePaths: q, qPos: 4, mode: 'loop', upNext: [],
+  })
+  assert.equal(r3.path, q[0])
+  assert.equal(r3.nextShufflePath, '')
 })

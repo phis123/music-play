@@ -41,10 +41,14 @@ function handleSheetQueueSourceClick(e) {
     const rmIdx = +qRm.dataset.qRm;
     if (rmIdx >= 0 && rmIdx < S.queuePaths.length) {
       const wasCur = rmIdx === S.cur;
+      const rmPath = S.queuePaths[rmIdx];
       S.queuePaths.splice(rmIdx, 1);
+      removeUpNextPathMobile(rmPath);
+      if (S.nextShufflePath === rmPath || wasCur) S.nextShufflePath = '';
       if (!S.queuePaths.length) {
         S.cur = -1;
         S.playing = false;
+        clearUpNextAndPeekMobile();
         if (A && A.pause) A.pause();
         paintPlayIcon();
       } else if (wasCur) {
@@ -72,6 +76,8 @@ function handleSheetQueueSourceClick(e) {
     const jt = trackByPath(S.queuePaths[jIdx]);
     if (jt) {
       S.cur = jIdx;
+      S.nextShufflePath = '';
+      removeUpNextPathMobile(jt.path);
       S.playing = true;
       S._restoredNeedsPlay = false;
       pushRecent(jt.path);
@@ -95,6 +101,7 @@ function handleSheetQueueSourceClick(e) {
     S.queuePaths = [];
     S.cur = -1;
     S.playing = false;
+    clearUpNextAndPeekMobile();
     if (A && A.pause) A.pause();
     paintPlayIcon();
     paintShuffle();

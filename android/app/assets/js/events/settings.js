@@ -47,6 +47,8 @@ function handleSettingsClick(e) {
     e.stopPropagation();
     S.randomStrategy = randBtn.dataset.setRand || 'no-repeat';
     S.shufflePlayed.clear();
+    S.nextShufflePath = '';
+    if (typeof pruneUpNextMobile === 'function') pruneUpNextMobile();
     try { localStorage.setItem('mob:randomStrategy', S.randomStrategy); } catch (err) { }
     render();
     const rNames = { 'no-repeat': '不重复随机', 'rare-first': '不常听优先随机', 'true-random': '真随机' };
