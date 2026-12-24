@@ -119,3 +119,25 @@ export function observeCovers(rootEl) {
     else loadCover(t.path, (url) => setCover(el, url), el)
   })
 }
+
+export function refreshVisibleCovers(paths) {
+  const set = paths instanceof Set ? paths : (Array.isArray(paths) ? new Set(paths) : null)
+  document.querySelectorAll('[data-rowcov]').forEach((el) => {
+    const t = state.tracks[+el.dataset.rowcov]
+    if (!t || !t.path) return
+    if (set && !set.has(t.path)) return
+    delete el.dataset.covBound
+  })
+  observeCovers(document)
+  const curTrack = state.cur >= 0 ? state.tracks[state.cur] : null
+  if (curTrack && (!set || set.has(curTrack.path))) {
+    const pb = document.getElementById('pbCover')
+    const lp = document.getElementById('lpCover')
+    if (pb || lp) {
+      loadCover(curTrack.path, (url) => {
+        if (pb) setCover(pb, url)
+        if (lp) setCover(lp, url)
+      })
+    }
+  }
+}

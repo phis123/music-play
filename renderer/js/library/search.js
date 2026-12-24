@@ -2,9 +2,11 @@
  * library/search.js — 首页仪表盘 + 实时搜索（本地过滤 + 网易云在线歌曲/声音）与试听下载入口
  */
 import { $, $$, cleanTitle, esc, fmtDur, fmtPlays, ico, safeCssUrl } from '../core/dom.js'
-import { getTrackByPath, getTrackIndex, setTracks, state } from '../core/state.js'
+import { getTrackByPath, getTrackIndex, state, upsertTrackSorted } from '../core/state.js'
 import { getPlaylists, getRecent, getSearchHist, pushSearchHist } from '../core/store.js'
 import { observeCovers } from './cover.js'
+import { invalidateHealthCache } from './health.js'
+import { rescan } from './scan.js'
 import { trackRowHtml } from '../views/lists.js'
 import { normKey } from '../views/sheet.js'
 import { render } from '../views/router.js'
@@ -412,20 +414,26 @@ export async function togglePreview(idx) {
 export async function doDownload(idx) {
   const v = search.voices[idx]
   if (!v) return
+  const viewEl = $('#view')
+  const savedScroll = viewEl ? viewEl.scrollTop : 0
   search.downloading[v.voiceId] = '下载中…'
-  render()
+  updateHomeSearchBody()
+  if (viewEl) viewEl.scrollTop = savedScroll
   try {
     const r = await window.api.downloadVoice({ voice: v, song: search.song || { name: v.title } })
     const kb = r && r.br ? Math.round(r.br / 1000) : 0
     search.downloading[v.voiceId] = kb ? `已保存 ${kb}k` : '已保存'
-    try {
-      const lib = await window.api.scan(state.root)
-      setTracks(lib.tracks)
-      state.root = lib.root
-    } catch { }
+    if (r && r.track && r.track.path) {
+      upsertTrackSorted(r.track)
+      invalidateHealthCache()
+    } else {
+      try { await rescan(false) } catch { }
+    }
   } catch (e) {
     search.downloading[v.voiceId] = '失败'
     search.err = '下载失败：' + (e.message || e)
   }
-  render()
+  const endScroll = viewEl ? viewEl.scrollTop : savedScroll
+  updateHomeSearchBody()
+  if (viewEl) viewEl.scrollTop = endScroll
 }
