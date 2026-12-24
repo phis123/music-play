@@ -45,7 +45,14 @@ function handlePreview(trackId) {
 /** 普通下载：禁止透传 overwritePath / targetPath，只能写入授权曲库根目录（P0-1） */
 async function handleDownload(payload) {
   const cleanOpts = await validateDownloadPayloadAsync(payload, library.getRoot())
-  return netapi.downloadVoice(cleanOpts)
+  const res = await netapi.downloadVoice(cleanOpts)
+  let track = null
+  if (res && res.file) {
+    try {
+      track = await library.parseAndUpsertTrack(res.file)
+    } catch { /* 单曲解析失败不阻断下载结果返回，渲染层按缺失 track 回退 */ }
+  }
+  return { ...res, track }
 }
 
 /** 替换音源：目标必须过曲库白名单校验，参数统一为 targetPath（P0-1） */
@@ -70,15 +77,20 @@ async function handleLyricsAuto({ title, artist, filePath }) {
     if (!r.ok) return { ok: false, reason: r.reason }
     // 写旁挂歌词，下次直接命中（同时对派生 .lrc 目标做防符号链接校验）
     if (filePath) {
+      let checkedAudio = ''
       let side = ''
       try {
-        const checkedAudio = await library.assertInsideLibraryAsync(filePath)
+        checkedAudio = await library.assertInsideLibraryAsync(filePath)
         side = await library.assertSafeWriteTargetAsync(checkedAudio.replace(/\.[^.]+$/, '') + '.lrc')
       } catch {
         return { ok: false, reason: 'PATH_OUTSIDE_LIBRARY：路径不在曲库授权目录内' }
       }
       try { await fsp.writeFile(side, r.text, 'utf8') }
       catch (e) { return { ok: false, reason: 'WRITE_FAILED' + (e.code ? '(' + e.code + ')' : '') + '：写入歌词文件失败' } }
+      try {
+        await library.markScanCacheHasLrc(checkedAudio, true)
+        if (filePath !== checkedAudio) await library.markScanCacheHasLrc(filePath, true)
+      } catch { /* 缓存更新失败不影响歌词返回 */ }
     }
     const lines = parseLrc(r.text.replace(/^\uFEFF/, ''))
     return { ok: lines.length > 0, lines, song: r.song, paired: lines.filter((l) => l.pair).length }

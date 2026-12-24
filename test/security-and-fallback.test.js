@@ -118,9 +118,10 @@ test('P0-3：禁止访问应用代码目录（即使其父目录已授权），�
   fs.writeFileSync(jsFile, 'console.log(1)')
   fs.mkdirSync(subDir)
 
+  const realpathSync = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync
   assert.equal(isAudioExtension(audioFile), true)
   assert.equal(isAudioExtension(jsFile), false)
-  assert.equal(assertAudioFile(audioFile), fs.realpathSync(audioFile))
+  assert.equal(assertAudioFile(audioFile), realpathSync(audioFile))
   // 拒绝非音频文件、目录与库根目录本身
   assert.throws(() => assertAudioFile(jsFile), /PATH_OUTSIDE_LIBRARY/)
   assert.throws(() => assertAudioFile(subDir), /PATH_OUTSIDE_LIBRARY/)
@@ -136,7 +137,7 @@ test('P0-3：禁止访问应用代码目录（即使其父目录已授权），�
     /PATH_OUTSIDE_LIBRARY/
   )
   const ok = validateReplaceSourcePayload({ voice: { mainTrackId: 1 }, targetPath: audioFile }, dir)
-  assert.equal(ok.targetPath, fs.realpathSync(audioFile))
+  assert.equal(ok.targetPath, realpathSync(audioFile))
 })
 
 test('P0-4：sidecarLrcPath 对非 .mp3 音频生成旁挂 .lrc 且永不与原音频路径重合', () => {

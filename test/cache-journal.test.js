@@ -247,8 +247,9 @@ test('桌面响度日志：截断末尾行容错恢复、invalidateLoudness 墓�
   assert.equal(fs.existsSync(journalPath), true, '未达阈值应存在侧车日志')
   assert.equal(fs.existsSync(snapshotPath), false, '未达阈值不应重写主快照')
 
-  // 使第 1 首失效（写入 del 墓碑记录）
-  boot1.library.invalidateLoudness(tracks[1])
+  // 使第 1 首失效（写入 del 墓碑记录；handleSaveLoudness 按 canonicalize 后的路径落盘，Windows 8.3 短路径需对齐）
+  const realpathSync = typeof fs.realpathSync.native === 'function' ? fs.realpathSync.native : fs.realpathSync
+  boot1.library.invalidateLoudness(realpathSync(tracks[1]))
   // 再写入第 4 首以确保异步 io 队列落盘
   await boot1.library.handleSaveLoudness({
     filePath: tracks[3],

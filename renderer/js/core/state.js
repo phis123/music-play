@@ -78,3 +78,132 @@ export function getTrackByPath(path) {
   const idx = getTrackIndex(path)
   return idx >= 0 ? state.tracks[idx] : undefined
 }
+
+export function compareTrackTitle(a, b) {
+  return String(a && a.title).localeCompare(String(b && b.title), 'zh')
+}
+
+export function removeTrackByPath(path) {
+  if (!path) return { removed: false, index: -1, indicesShifted: false }
+  ensureTrackIndex()
+  const idx = _trackIndexByPath.get(path)
+  if (idx === undefined || idx < 0 || idx >= state.tracks.length) {
+    return { removed: false, index: -1, indicesShifted: false }
+  }
+  const curTrack = state.cur >= 0 ? state.tracks[state.cur] : null
+  const curPath = curTrack ? curTrack.path : ''
+
+  state.tracks.splice(idx, 1)
+  _trackIndexByPath.delete(path)
+  for (let i = idx; i < state.tracks.length; i++) {
+    const t = state.tracks[i]
+    if (t && t.path) _trackIndexByPath.set(t.path, i)
+  }
+  _indexedTracksRef = state.tracks
+  _indexedTracksLen = state.tracks.length
+
+  if (!curPath || curPath === path) {
+    state.cur = -1
+  } else {
+    const nextCur = _trackIndexByPath.get(curPath)
+    state.cur = nextCur === undefined ? -1 : nextCur
+  }
+
+  if (Array.isArray(state.queuePaths) && state.queuePaths.length) {
+    let removedBeforeQPos = 0
+    let removedAtQPos = false
+    const nextQueue = []
+    for (let i = 0; i < state.queuePaths.length; i++) {
+      if (state.queuePaths[i] === path) {
+        if (i < state.qPos) removedBeforeQPos++
+        else if (i === state.qPos) removedAtQPos = true
+      } else {
+        nextQueue.push(state.queuePaths[i])
+      }
+    }
+    state.queuePaths = nextQueue
+    if (!nextQueue.length || removedAtQPos) {
+      state.qPos = -1
+    } else if (state.qPos >= 0) {
+      state.qPos = Math.min(nextQueue.length - 1, Math.max(0, state.qPos - removedBeforeQPos))
+    }
+  }
+
+  return { removed: true, index: idx, indicesShifted: idx < state.tracks.length }
+}
+
+export function upsertTrackSorted(track) {
+  if (!track || !track.path) return { inserted: false, updated: false, index: -1, indicesShifted: false }
+  ensureTrackIndex()
+  const curTrack = state.cur >= 0 ? state.tracks[state.cur] : null
+  const curPath = curTrack ? curTrack.path : ''
+
+  const existingIdx = _trackIndexByPath.get(track.path)
+  if (existingIdx !== undefined && existingIdx >= 0 && existingIdx < state.tracks.length) {
+    const existing = state.tracks[existingIdx]
+    const titleChanged = existing.title !== track.title
+    const searchFieldChanged = titleChanged || existing.artist !== track.artist || existing.album !== track.album
+    Object.assign(existing, track)
+    if (searchFieldChanged) delete existing._searchHay
+    if (!titleChanged) {
+      return { inserted: false, updated: true, index: existingIdx, indicesShifted: false }
+    }
+    state.tracks.splice(existingIdx, 1)
+    let lo = 0
+    let hi = state.tracks.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (compareTrackTitle(state.tracks[mid], existing) <= 0) lo = mid + 1
+      else hi = mid
+    }
+    state.tracks.splice(lo, 0, existing)
+    const start = Math.min(existingIdx, lo)
+    const end = Math.max(existingIdx, lo)
+    for (let i = start; i <= end && i < state.tracks.length; i++) {
+      const t = state.tracks[i]
+      if (t && t.path) _trackIndexByPath.set(t.path, i)
+    }
+    _indexedTracksRef = state.tracks
+    _indexedTracksLen = state.tracks.length
+    if (curPath) {
+      const nextCur = _trackIndexByPath.get(curPath)
+      state.cur = nextCur === undefined ? -1 : nextCur
+    }
+    return { inserted: false, updated: true, index: lo, indicesShifted: lo !== existingIdx }
+  }
+
+  let lo = 0
+  let hi = state.tracks.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (compareTrackTitle(state.tracks[mid], track) <= 0) lo = mid + 1
+    else hi = mid
+  }
+  const insertIdx = lo
+  state.tracks.splice(insertIdx, 0, track)
+  for (let i = insertIdx; i < state.tracks.length; i++) {
+    const t = state.tracks[i]
+    if (t && t.path) _trackIndexByPath.set(t.path, i)
+  }
+  _indexedTracksRef = state.tracks
+  _indexedTracksLen = state.tracks.length
+  if (curPath) {
+    const nextCur = _trackIndexByPath.get(curPath)
+    state.cur = nextCur === undefined ? -1 : nextCur
+  }
+  return { inserted: true, updated: false, index: insertIdx, indicesShifted: insertIdx < state.tracks.length - 1 }
+}
+
+export function patchTrackFields(path, patch) {
+  if (!path || !patch || typeof patch !== 'object') return null
+  const idx = getTrackIndex(path)
+  if (idx < 0) return null
+  const t = state.tracks[idx]
+  const searchFieldChanged =
+    (Object.prototype.hasOwnProperty.call(patch, 'title') && patch.title !== t.title) ||
+    (Object.prototype.hasOwnProperty.call(patch, 'artist') && patch.artist !== t.artist) ||
+    (Object.prototype.hasOwnProperty.call(patch, 'album') && patch.album !== t.album)
+  Object.assign(t, patch, { path: t.path })
+  if (searchFieldChanged) delete t._searchHay
+  return t
+}

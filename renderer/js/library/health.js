@@ -2,11 +2,10 @@
  * library/health.js — 曲库体检（重复/缺歌词/缺标签/异常短音频）与一键修复
  */
 import { $, $$, cleanTitle, esc, ico } from '../core/dom.js'
-import { getTrackIndex, state } from '../core/state.js'
+import { getTrackIndex, patchTrackFields, state } from '../core/state.js'
 import { finishTask, recordTaskError, startTask, stepTask } from '../core/task.js'
 import { getSongChunkToken, nextSongChunkToken, waitNavYield } from '../core/nav.js'
-import { coverCache, observeCovers } from './cover.js'
-import { rescan } from './scan.js'
+import { coverCache, observeCovers, refreshVisibleCovers } from './cover.js'
 import { trackRowHtml } from '../views/lists.js'
 import { normKey } from '../views/sheet.js'
 import { render } from '../views/router.js'
@@ -167,15 +166,49 @@ export function viewHealth() {
 }
 
 
+export function refreshHealthViewInPlace(updatedCoverPaths) {
+  const viewEl = $('#view')
+  const savedScroll = viewEl ? viewEl.scrollTop : 0
+  const body = $('#healthListBody')
+  if (body) {
+    const h = analyzeLibraryHealth()
+    const counts = {
+      dup: h.dups.length,
+      lrc: h.noLrc.length,
+      meta: h.noMeta.length,
+      short: h.shortClips.length,
+    }
+    $$('.health-stat[data-health-tab]').forEach((el) => {
+      const k = el.dataset.healthTab
+      const numEl = el.querySelector('.health-stat-num')
+      if (numEl && Object.prototype.hasOwnProperty.call(counts, k)) {
+        numEl.textContent = String(counts[k])
+      }
+    })
+    const subCount = document.querySelector('.health-wrap .page-head .page-sub .tnum')
+    if (subCount) subCount.textContent = String(state.tracks.length)
+    updateHealthTabBody()
+  }
+  if (updatedCoverPaths && updatedCoverPaths.size) {
+    refreshVisibleCovers(updatedCoverPaths)
+  }
+  if (viewEl) viewEl.scrollTop = savedScroll
+}
+
+
 export async function healthFixAll() {
   const btn = $('#btnHealthFixAll')
   if (btn) { btn.disabled = true; btn.textContent = '正在补齐…' }
   const total = state.tracks.length
-  if (!total) return
+  if (!total) {
+    if (btn) { btn.disabled = false; btn.innerHTML = `${ico('sparkle', 'ic--xs')}<span>一键补齐缺失歌词与封面</span>` }
+    return
+  }
   window.__deskHealthStop = false
   startTask('healthfix', '正在补齐缺失歌词与高清封面…', `共扫描 ${total} 首曲目`, total, false, '停止')
   let lrcDone = 0, covDone = 0, step = 0
-  for (const t of state.tracks) {
+  const updatedCoverPaths = new Set()
+  for (const t of state.tracks.slice()) {
     if (window.__deskHealthStop) break
     await waitNavYield()
     step++
@@ -184,7 +217,7 @@ export async function healthFixAll() {
       try {
         const r = await window.api.autoLyric({ title: cleanTitle(t.title), artist: t.artist, filePath: t.path })
         if (r && r.ok) {
-          t.hasLrc = true
+          patchTrackFields(t.path, { hasLrc: true })
           lrcDone++
         } else {
           recordTaskError(cleanTitle(t.title), '歌词补齐失败：' + ((r && r.reason) || '未搜到匹配歌词'))
@@ -198,6 +231,7 @@ export async function healthFixAll() {
       if (cr && cr.done > 0) {
         covDone += cr.done
         coverCache.delete(t.path)
+        updatedCoverPaths.add(t.path)
       } else if (cr && Array.isArray(cr.errors) && cr.errors.length) {
         cr.errors.forEach((er) => recordTaskError(er.name, er.reason))
       }
@@ -205,12 +239,16 @@ export async function healthFixAll() {
       recordTaskError(cleanTitle(t.title), '封面补齐错误：' + (e.message || e))
     }
   }
-  await rescan(false)
   invalidateHealthCache()
   finishTask(
     window.__deskHealthStop ? '曲库修复已停止' : '曲库体检修复完成',
     `新补齐歌词 ${lrcDone} 首，高清封面 ${covDone} 张${state.task.errors.length ? ` · 异常/未匹配 ${state.task.errors.length} 项` : ''}`,
     5500
   )
-  render()
+  const endBtn = $('#btnHealthFixAll')
+  if (endBtn) {
+    endBtn.disabled = false
+    endBtn.innerHTML = `${ico('sparkle', 'ic--xs')}<span>一键补齐缺失歌词与封面</span>`
+  }
+  refreshHealthViewInPlace(updatedCoverPaths)
 }

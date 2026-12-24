@@ -227,6 +227,28 @@ function flushLoudnessCacheSync() {
   }
 }
 
+function flushScanCacheSync() {
+  if (scanCacheFlushTimer) {
+    clearTimeout(scanCacheFlushTimer)
+    scanCacheFlushTimer = null
+  }
+  if (!scanCacheDirty || !scanCacheMap) return
+  const target = scanCachePath()
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
+  try {
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(tmp, JSON.stringify({
+      version: SCAN_CACHE_VERSION,
+      updatedAt: Date.now(),
+      entries: scanCacheMap,
+    }), 'utf8')
+    fs.renameSync(tmp, target)
+    scanCacheDirty = false
+  } catch {
+    try { fs.unlinkSync(tmp) } catch { /* 忽略 */ }
+  }
+}
+
 function invalidateLoudness(filePath) {
   if (!filePath) return
   const k = loudnessKey(filePath)
@@ -246,6 +268,9 @@ function invalidateLoudness(filePath) {
 }
 
 let scanCacheMap = null
+let scanCacheDirty = false
+let scanCacheFlushTimer = null
+const SCAN_CACHE_FLUSH_DELAY_MS = 1500
 
 function scanCachePath() {
   return path.join(app.getPath('userData'), SCAN_CACHE_FILE)
@@ -266,6 +291,11 @@ async function loadScanCache() {
 }
 async function saveScanCache(entries) {
   scanCacheMap = entries
+  scanCacheDirty = false
+  if (scanCacheFlushTimer) {
+    clearTimeout(scanCacheFlushTimer)
+    scanCacheFlushTimer = null
+  }
   const target = scanCachePath()
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
   try {
@@ -275,6 +305,189 @@ async function saveScanCache(entries) {
   } catch {
     try { await fsp.unlink(tmp) } catch { /* 忽略 */ }
   }
+}
+
+function markScanCacheDirty() {
+  scanCacheDirty = true
+  if (scanCacheFlushTimer) clearTimeout(scanCacheFlushTimer)
+  scanCacheFlushTimer = setTimeout(() => {
+    scanCacheFlushTimer = null
+    flushScanCache().catch(() => {})
+  }, SCAN_CACHE_FLUSH_DELAY_MS)
+  if (typeof scanCacheFlushTimer.unref === 'function') scanCacheFlushTimer.unref()
+}
+
+async function flushScanCache() {
+  if (scanCacheFlushTimer) {
+    clearTimeout(scanCacheFlushTimer)
+    scanCacheFlushTimer = null
+  }
+  if (!scanCacheDirty || !scanCacheMap) return
+  await saveScanCache(scanCacheMap)
+}
+
+function readCachedLoudness(f, stat, loudCache) {
+  if (!stat || !loudCache) return { lufs: null, peakDb: null, gainDb: null, loudnessMeasured: false }
+  const entry = loudCache[loudnessKey(f)]
+  if (
+    entry &&
+    entry.size === stat.size &&
+    entry.mtimeMs === stat.mtimeMs &&
+    Number.isFinite(entry.lufs) &&
+    Number.isFinite(entry.gainDb)
+  ) {
+    return {
+      lufs: entry.lufs,
+      peakDb: Number.isFinite(entry.peakDb) ? entry.peakDb : null,
+      gainDb: entry.gainDb,
+      loudnessMeasured: true,
+    }
+  }
+  return { lufs: null, peakDb: null, gainDb: null, loudnessMeasured: false }
+}
+
+async function hasSidecarLrcFor(f, lrcSets) {
+  const set = lrcSets && lrcSets.get(path.dirname(f))
+  if (set) return set.has(path.basename(f, path.extname(f)).toLowerCase())
+  const lrcPath = path.join(path.dirname(f), path.basename(f, path.extname(f)) + '.lrc')
+  return pathExists(lrcPath)
+}
+
+/**
+ * 单曲元数据解析（handleScan 与增量单曲下载共用同一套 music-metadata / MP3 兜底 /
+ * 文件名猜标签 / .lrc 侧车检测 / loudnessCache & ReplayGain 逻辑）。
+ */
+async function parseTrackFile(f, opts = {}) {
+  let stat = null
+  try { stat = await fsp.stat(f) } catch { /* 取不到 stat 时按缓存未命中处理 */ }
+  const hasLrc = await hasSidecarLrcFor(f, opts.lrcSets)
+  const loudCache = opts.loudCache || await loadLoudnessCache()
+  const scanCache = opts.useScanCache === false ? null : (opts.scanCache || null)
+  // 缓存命中：(path, size, mtimeMs) 全一致才复用；若之前因 MpegContentError 存成 duration=0 且无歌手的 MP3，则重走兜底解析自愈。
+  const cached = stat && scanCache && scanCache[f] && scanCache[f].size === stat.size && scanCache[f].mtimeMs === stat.mtimeMs ? scanCache[f] : null
+  const needsMp3Heal = !!(cached && !cached.artist && !(cached.duration > 0) && path.extname(f).toLowerCase() === '.mp3')
+  if (cached && !needsMp3Heal) {
+    const c = cached
+    const loud = readCachedLoudness(f, stat, loudCache)
+    const cacheEntry = { size: stat.size, mtimeMs: stat.mtimeMs, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc }
+    return {
+      track: { path: f, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc, ...loud },
+      cacheEntry,
+      dirty: c.hasLrc !== hasLrc,
+    }
+  }
+  const mm = opts.mm !== undefined ? opts.mm : await mmModule().catch(() => null)
+  const baseName = path.basename(f, path.extname(f))
+  let title = baseName
+  let artist = '', album = '', duration = 0, bitrate = 0, tagGain = null, tagPeakRatio = null
+  let mmFailed = false
+  if (mm) {
+    try {
+      const meta = await mm.parseFile(f, { duration: true, skipCovers: true })
+      title = meta.common.title || title
+      artist = meta.common.artist || ''
+      album = meta.common.album || ''
+      duration = meta.format.duration || 0
+      bitrate = Math.round((meta.format.bitrate || 0) / 1000)
+      if (meta.common.replaygain_track_gain) tagGain = meta.common.replaygain_track_gain
+      if (meta.common.replaygain_track_peak != null) {
+        const pkRaw = typeof meta.common.replaygain_track_peak === 'object'
+          ? meta.common.replaygain_track_peak.ratio
+          : meta.common.replaygain_track_peak
+        const pkNum = Number(pkRaw)
+        if (Number.isFinite(pkNum) && pkNum > 0) tagPeakRatio = pkNum
+      }
+    } catch {
+      mmFailed = true
+    }
+  }
+  // music-metadata 遇到部分播客 MP3 会抛 MpegContentError 导致整条标签与时长丢失：用纯 JS ID3v2 + MPEG 帧兜底恢复
+  if ((mmFailed || (!artist && !(duration > 0))) && path.extname(f).toLowerCase() === '.mp3') {
+    const fb = await fallbackReadMp3Meta(f)
+    if (fb) {
+      if (fb.title && title === baseName) title = fb.title
+      if (fb.artist && !artist) artist = fb.artist
+      if (fb.album && !album) album = fb.album
+      if (fb.duration > 0 && !(duration > 0)) duration = fb.duration
+      if (fb.bitrate > 0 && !(bitrate > 0)) bitrate = fb.bitrate
+    }
+  }
+  // 没有标签时用文件名兜底
+  if (!artist || title === baseName) {
+    const g = parseName(baseName)
+    if (g.artist) {
+      if (title === baseName) title = g.title
+      if (!artist) artist = g.artist
+    }
+  }
+  let loud = readCachedLoudness(f, stat, loudCache)
+  if (!loud.loudnessMeasured && tagGain != null) {
+    const rg = parseReplayGainTag(tagGain)
+    if (rg !== null) {
+      const lufs = replayGainToLufs(rg)
+      const peakDb = tagPeakRatio ? Math.round(20 * Math.log10(tagPeakRatio) * 10) / 10 : null
+      const computed = computeGainFromLoudness({ enabled: true, preset: 'standard', lufs, peakDb })
+      loud = { lufs, peakDb, gainDb: computed.autoDb, loudnessMeasured: true }
+      if (stat) {
+        const k = loudnessKey(f)
+        const entry = {
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          lufs,
+          peakDb,
+          gainDb: computed.autoDb,
+        }
+        loudCache[k] = entry
+        if (Array.isArray(opts.loudJournalBatch)) {
+          opts.loudJournalBatch.push({ op: 'set', k, v: entry })
+        } else {
+          await appendLoudnessJournal([{ op: 'set', k, v: entry }])
+        }
+      }
+    }
+  }
+  const cacheEntry = stat ? { size: stat.size, mtimeMs: stat.mtimeMs, title, artist, album, duration, bitrate, hasLrc } : null
+  return {
+    track: { path: f, title, artist, album, duration, bitrate, hasLrc, ...loud },
+    cacheEntry,
+    dirty: true,
+  }
+}
+
+async function parseAndUpsertTrack(filePath) {
+  if (!filePath) return null
+  const { track, cacheEntry } = await parseTrackFile(filePath, { useScanCache: false })
+  if (cacheEntry) {
+    const cache = await loadScanCache()
+    cache[filePath] = cacheEntry
+    markScanCacheDirty()
+  }
+  return track
+}
+
+async function removeScanCacheEntry(filePath) {
+  if (!filePath) return false
+  const cache = await loadScanCache()
+  if (Object.prototype.hasOwnProperty.call(cache, filePath)) {
+    delete cache[filePath]
+    markScanCacheDirty()
+    return true
+  }
+  return false
+}
+
+async function markScanCacheHasLrc(filePath, hasLrc = true) {
+  if (!filePath) return false
+  const cache = await loadScanCache()
+  if (Object.prototype.hasOwnProperty.call(cache, filePath)) {
+    const next = !!hasLrc
+    if (cache[filePath].hasLrc !== next) {
+      cache[filePath] = { ...cache[filePath], hasLrc: next }
+      markScanCacheDirty()
+    }
+    return true
+  }
+  return false
 }
 
 // 有限并发任务队列（手写，不引入新依赖）：limit 个 worker 各自取下一个任务，
@@ -446,12 +659,6 @@ async function handleScan(event, dir) {
     total: scanned.total,
   })
   const lrcSets = scanned.lrcSets || new Map()
-  const hasLrcFor = async (f) => {
-    const set = lrcSets.get(path.dirname(f))
-    if (set) return set.has(path.basename(f, path.extname(f)).toLowerCase())
-    const lrcPath = path.join(path.dirname(f), path.basename(f, path.extname(f)) + '.lrc')
-    return pathExists(lrcPath)
-  }
   const cache = await loadScanCache()
   const loudCache = await loadLoudnessCache()
   const loudJournalBatch = []
@@ -466,107 +673,18 @@ async function handleScan(event, dir) {
     lastSent = done
     sendProgress({ phase: 'parse', done, total: limited.length, totalFiles: total, cancelled: scanCancelRequested })
   }
-  const readCachedLoudness = (f, stat) => {
-    if (!stat) return { lufs: null, peakDb: null, gainDb: null, loudnessMeasured: false }
-    const entry = loudCache[loudnessKey(f)]
-    if (
-      entry &&
-      entry.size === stat.size &&
-      entry.mtimeMs === stat.mtimeMs &&
-      Number.isFinite(entry.lufs) &&
-      Number.isFinite(entry.gainDb)
-    ) {
-      return {
-        lufs: entry.lufs,
-        peakDb: Number.isFinite(entry.peakDb) ? entry.peakDb : null,
-        gainDb: entry.gainDb,
-        loudnessMeasured: true,
-      }
-    }
-    return { lufs: null, peakDb: null, gainDb: null, loudnessMeasured: false }
-  }
   const parseOne = async (f) => {
-    let stat = null
-    try { stat = await fsp.stat(f) } catch { /* 取不到 stat 时按缓存未命中处理 */ }
-    const hasLrc = await hasLrcFor(f)
-    // 缓存命中：(path, size, mtimeMs) 全一致才复用；若之前因 MpegContentError 存成 duration=0 且无歌手的 MP3，则重走兜底解析自愈。
-    const cached = stat && cache[f] && cache[f].size === stat.size && cache[f].mtimeMs === stat.mtimeMs ? cache[f] : null
-    const needsMp3Heal = !!(cached && !cached.artist && !(cached.duration > 0) && path.extname(f).toLowerCase() === '.mp3')
-    if (cached && !needsMp3Heal) {
-      const c = cached
-      if (c.hasLrc !== hasLrc) scanDirty = true
-      const loud = readCachedLoudness(f, stat)
-      newCache[f] = { size: stat.size, mtimeMs: stat.mtimeMs, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc }
-      return { path: f, title: c.title, artist: c.artist, album: c.album, duration: c.duration, bitrate: c.bitrate, hasLrc, ...loud }
-    }
-    scanDirty = true
-    const baseName = path.basename(f, path.extname(f))
-    let title = baseName
-    let artist = '', album = '', duration = 0, bitrate = 0, tagGain = null, tagPeakRatio = null
-    let mmFailed = false
-    if (mm) {
-      try {
-        const meta = await mm.parseFile(f, { duration: true, skipCovers: true })
-        title = meta.common.title || title
-        artist = meta.common.artist || ''
-        album = meta.common.album || ''
-        duration = meta.format.duration || 0
-        bitrate = Math.round((meta.format.bitrate || 0) / 1000)
-        if (meta.common.replaygain_track_gain) tagGain = meta.common.replaygain_track_gain
-        if (meta.common.replaygain_track_peak != null) {
-          const pkRaw = typeof meta.common.replaygain_track_peak === 'object'
-            ? meta.common.replaygain_track_peak.ratio
-            : meta.common.replaygain_track_peak
-          const pkNum = Number(pkRaw)
-          if (Number.isFinite(pkNum) && pkNum > 0) tagPeakRatio = pkNum
-        }
-      } catch {
-        mmFailed = true
-      }
-    }
-    // music-metadata 遇到部分播客 MP3 会抛 MpegContentError 导致整条标签与时长丢失：用纯 JS ID3v2 + MPEG 帧兜底恢复
-    if ((mmFailed || (!artist && !(duration > 0))) && path.extname(f).toLowerCase() === '.mp3') {
-      const fb = await fallbackReadMp3Meta(f)
-      if (fb) {
-        if (fb.title && title === baseName) title = fb.title
-        if (fb.artist && !artist) artist = fb.artist
-        if (fb.album && !album) album = fb.album
-        if (fb.duration > 0 && !(duration > 0)) duration = fb.duration
-        if (fb.bitrate > 0 && !(bitrate > 0)) bitrate = fb.bitrate
-      }
-    }
-    // 没有标签时用文件名兜底
-    if (!artist || title === baseName) {
-      const g = parseName(baseName)
-      if (g.artist) {
-        if (title === baseName) title = g.title
-        if (!artist) artist = g.artist
-      }
-    }
-    let loud = readCachedLoudness(f, stat)
-    if (!loud.loudnessMeasured && tagGain != null) {
-      const rg = parseReplayGainTag(tagGain)
-      if (rg !== null) {
-        const lufs = replayGainToLufs(rg)
-        const peakDb = tagPeakRatio ? Math.round(20 * Math.log10(tagPeakRatio) * 10) / 10 : null
-        const computed = computeGainFromLoudness({ enabled: true, preset: 'standard', lufs, peakDb })
-        loud = { lufs, peakDb, gainDb: computed.autoDb, loudnessMeasured: true }
-        if (stat) {
-          const k = loudnessKey(f)
-          const entry = {
-            size: stat.size,
-            mtimeMs: stat.mtimeMs,
-            lufs,
-            peakDb,
-            gainDb: computed.autoDb,
-          }
-          loudCache[k] = entry
-          loudJournalBatch.push({ op: 'set', k, v: entry })
-        }
-      }
-    }
-    if (stat) newCache[f] = { size: stat.size, mtimeMs: stat.mtimeMs, title, artist, album, duration, bitrate, hasLrc }
-    return { path: f, title, artist, album, duration, bitrate, hasLrc, ...loud }
+    const res = await parseTrackFile(f, {
+      mm,
+      lrcSets,
+      scanCache: cache,
+      loudCache,
+      loudJournalBatch,
+      useScanCache: true,
+    })
+    if (res.dirty) scanDirty = true
+    if (res.cacheEntry) newCache[f] = res.cacheEntry
+    return res.track
   }
   // 有限并发解析；每完成一批（每 10 首或全部完成）推送一次真实进度。
   // 取消或被新一代扫描取代时立即停止（不再让旧扫描空跑并污染进度条）。
@@ -589,7 +707,7 @@ async function handleScan(event, dir) {
   }
   // 只保留本次扫描到的文件条目（已删除文件的旧缓存随之丢弃，避免缓存文件无界增长）；
   // 零变更扫描跳过写盘；取消时只保存已处理部分的条目，未处理文件下次重新解析。
-  if (stillCurrent && scanDirty) await saveScanCache(newCache)
+  if (stillCurrent && (scanDirty || scanCacheDirty)) await saveScanCache(newCache)
   if (loudJournalBatch.length > 0) await appendLoudnessJournal(loudJournalBatch)
   sortTracksByTitle(tracks)
   return { root: target, tracks, total, truncated, cancelled: scanCancelRequested || !stillCurrent }
@@ -848,7 +966,9 @@ async function handleDelete(filePath) {
     invalidateLoudness(filePath)
     invalidateLoudness(checked)
     if (trashFailed) return { ok: false, reason: 'TRASH_FAILED：移入回收站失败，文件未删除', removed }
-    return { ok: true, removed }
+    await removeScanCacheEntry(checked)
+    if (filePath && filePath !== checked) await removeScanCacheEntry(filePath)
+    return { ok: true, removed, path: checked }
   } catch (e) {
     return { ok: false, reason: String(e.message || e) }
   }
@@ -864,11 +984,17 @@ module.exports = {
   assertInsideLibraryAsync,
   assertSafeWriteTarget,
   assertSafeWriteTargetAsync,
-  // 封面与响度缓存失效
+  // 封面、响度与扫描缓存增量维护
   invalidateCover,
   clearCoverCache,
   invalidateLoudness,
   flushLoudnessCacheSync,
+  flushScanCache,
+  flushScanCacheSync,
+  parseTrackFile,
+  parseAndUpsertTrack,
+  removeScanCacheEntry,
+  markScanCacheHasLrc,
   // IPC 业务实现
   handleScan,
   handleScanCancel,

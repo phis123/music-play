@@ -3,13 +3,15 @@
  * 本文件由 renderer/js/app.js 阶段4 模块化拆分而来：函数体逐字保留，仅新增 import/export。
  */
 import { $, audio, cleanTitle } from '../core/dom.js'
-import { setTracks, state } from '../core/state.js'
-import { favSet, getPlaylists, getRecent, saveFavSet, savePlaylists, saveRecent } from '../core/store.js'
+import { removeTrackByPath, setTracks, state } from '../core/state.js'
+import { FAV_DIR, favSet, getPlaylists, getRecent, saveFavSet, savePlaylists, saveRecent } from '../core/store.js'
 import { askConfirm, toast } from '../core/ui.js'
 import { finishTask, recordTaskError, startTask, stepTask } from '../core/task.js'
 import { waitNavYield } from '../core/nav.js'
-import { coverCache } from './cover.js'
-import { renderSidebar } from '../views/lists.js'
+import { coverCache, refreshVisibleCovers } from './cover.js'
+import { invalidateHealthCache, refreshHealthViewInPlace } from './health.js'
+import { updateHomeSearchBody } from './search.js'
+import { currentListBaseTracks, favTracks, renderSidebar, totalDurStr, updateListBody } from '../views/lists.js'
 import { render } from '../views/router.js'
 
 
@@ -90,9 +92,44 @@ export async function deleteTrack(t) {
     audio.removeAttribute('src')
     state.cur = -1
   }
-  await rescan()
+  coverCache.delete(t.path)
+  removeTrackByPath(t.path)
+  invalidateHealthCache()
   renderSidebar()
-  render()
+
+  const viewEl = $('#view')
+  const savedScroll = viewEl ? viewEl.scrollTop : 0
+  const hash = location.hash || '#/home'
+  if ($('#listBody')) {
+    const base = currentListBaseTracks()
+    if (!base.length) {
+      render()
+    } else {
+      const subEl = document.querySelector('#view .hero-sub')
+      if (subEl) {
+        if (hash === '#/liked') {
+          const list = favTracks()
+          subEl.textContent = `共 ${list.length} 首${totalDurStr(list)} · ${state.root}\\${FAV_DIR}`
+        } else if (hash === '#/recent') {
+          subEl.textContent = `最近 ${rec.length} 首${totalDurStr(base)}`
+        } else if (hash.startsWith('#/playlist/')) {
+          const plId = hash.split('/').pop()
+          const pl = pls.find((p) => p.id === plId)
+          if (pl) subEl.textContent = `共 ${pl.tracks.length} 首${totalDurStr(base)}`
+        } else {
+          subEl.textContent = `共 ${state.tracks.length} 首${totalDurStr(state.tracks)} · 目录：${state.root || '未设置'}`
+        }
+      }
+      updateListBody()
+    }
+  } else if ($('#healthListBody')) {
+    refreshHealthViewInPlace()
+  } else if ($('#homeSearchBody')) {
+    updateHomeSearchBody()
+  } else {
+    render()
+  }
+  if (viewEl) viewEl.scrollTop = savedScroll
 }
 
 
@@ -108,7 +145,8 @@ export async function fixCovers() {
   window.__deskCoverStop = false
   startTask('cover', '正在匹配高清封面…', `准备检查 ${total} 首本地曲目`, total, false, '停止')
   let done = 0, step = 0
-  for (const t of state.tracks) {
+  const updatedPaths = new Set()
+  for (const t of state.tracks.slice()) {
     if (window.__deskCoverStop) break
     await waitNavYield()
     step++
@@ -118,6 +156,7 @@ export async function fixCovers() {
       if (r && r.done > 0) {
         done += r.done
         coverCache.delete(t.path)
+        updatedPaths.add(t.path)
       } else if (r && Array.isArray(r.errors) && r.errors.length) {
         r.errors.forEach((er) => recordTaskError(er.name, er.reason))
       }
@@ -125,13 +164,17 @@ export async function fixCovers() {
       recordTaskError(cleanTitle(t.title), '封面下载失败：' + (e.message || e))
     }
   }
-  await rescan(false)
   finishTask(
     window.__deskCoverStop ? '高清封面补齐已停止' : '高清封面匹配完成',
     `新补齐 ${done} 张封面（检查 ${step} 首）${state.task.errors.length ? ` · 失败 ${state.task.errors.length} 首` : ''}`,
     5000
   )
-  render()
+  const endBtn = $('#btnFixCover')
+  if (endBtn) { endBtn.disabled = false; endBtn.textContent = '补高清封面' }
+  const viewEl = $('#view')
+  const savedScroll = viewEl ? viewEl.scrollTop : 0
+  if (updatedPaths.size) refreshVisibleCovers(updatedPaths)
+  if (viewEl) viewEl.scrollTop = savedScroll
 }
 
 
