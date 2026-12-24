@@ -159,9 +159,68 @@ window.onMediaToggleLyrics = function (enabled, locked) {
   }
 };
 
-window.onLoudnessReady = function (path, lufs, peakDb, gainDb) {
+let _loudnessMeterTimer = null;
+let _loudnessMeterLastPaintAt = 0;
+let _loudnessMeterPendingCount = null;
+const LOUDNESS_METER_THROTTLE_MS = 100;
+
+function _paintLoudnessMeterNow(explicitCount) {
+  const statEl = document.getElementById('mobLoudnessStatsText');
+  if (!statEl) return;
+  const total = Array.isArray(S.tracks) ? S.tracks.length : 0;
+  let c;
+  if (explicitCount != null && Number.isFinite(Number(explicitCount))) {
+    c = Math.min(total, Math.max(0, Math.round(Number(explicitCount))));
+  } else {
+    c = 0;
+    for (let i = 0; i < total; i++) {
+      if (S.tracks[i] && S.tracks[i].loudnessMeasured) c++;
+    }
+  }
+  statEl.textContent = `已精确测算 ${c} / ${total} 首（支持 MP3/FLAC/M4A/OGG/WAV）`;
+  const barEl = document.getElementById('mobLoudnessMeterBar');
+  if (barEl && total) barEl.style.width = Math.round((c / total) * 100) + '%';
+  const clearBtn = document.querySelector('[data-set-clearloud]');
+  if (clearBtn) clearBtn.disabled = c === 0;
+  _loudnessMeterLastPaintAt = Date.now();
+}
+
+function _scheduleLoudnessMeterUpdate(cachedCount, immediate) {
+  if (cachedCount != null && Number.isFinite(Number(cachedCount))) {
+    _loudnessMeterPendingCount = Number(cachedCount);
+  }
+  if (immediate) {
+    if (_loudnessMeterTimer) {
+      clearTimeout(_loudnessMeterTimer);
+      _loudnessMeterTimer = null;
+    }
+    const count = _loudnessMeterPendingCount;
+    _loudnessMeterPendingCount = null;
+    _paintLoudnessMeterNow(count);
+    return;
+  }
+  const now = Date.now();
+  if (!_loudnessMeterTimer && (now - _loudnessMeterLastPaintAt) >= LOUDNESS_METER_THROTTLE_MS) {
+    const count = _loudnessMeterPendingCount;
+    _loudnessMeterPendingCount = null;
+    _paintLoudnessMeterNow(count);
+    return;
+  }
+  if (!_loudnessMeterTimer) {
+    const delay = Math.max(16, LOUDNESS_METER_THROTTLE_MS - (now - _loudnessMeterLastPaintAt));
+    _loudnessMeterTimer = setTimeout(() => {
+      _loudnessMeterTimer = null;
+      const count = _loudnessMeterPendingCount;
+      _loudnessMeterPendingCount = null;
+      _paintLoudnessMeterNow(count);
+    }, delay);
+  }
+}
+
+window.onLoudnessReady = function (path, lufs, peakDb, gainDb, cachedCount) {
   try {
     if (typeof _pendingLoudness !== 'undefined') _pendingLoudness.delete(path);
+    if (typeof _unmeasuredLoudness !== 'undefined') _unmeasuredLoudness.delete(path);
     const t = typeof trackByPath === 'function' ? trackByPath(path) : null;
     if (t) {
       t.lufs = Number.isFinite(Number(lufs)) ? Number(lufs) : null;
@@ -173,17 +232,8 @@ window.onLoudnessReady = function (path, lufs, peakDb, gainDb) {
       applyCurrentTrackGain();
       if (S.sheet && S.sheet.kind === 'npset') refreshOpenSheet();
     }
-    const statEl = document.getElementById('mobLoudnessStatsText');
-    if (statEl && A && typeof A.loudnessStats === 'function') {
-      try {
-        const st = JSON.parse(A.loudnessStats() || '{}');
-        const c = Math.min(S.tracks.length, Number(st.cached) || 0);
-        statEl.textContent = `已精确测算 ${c} / ${S.tracks.length} 首（支持 MP3/FLAC/M4A/OGG/WAV）`;
-        const barEl = document.getElementById('mobLoudnessMeterBar');
-        if (barEl && S.tracks.length) barEl.style.width = Math.round((c / S.tracks.length) * 100) + '%';
-        const clearBtn = document.querySelector('[data-set-clearloud]');
-        if (clearBtn) clearBtn.disabled = c === 0;
-      } catch (e2) { }
+    if (document.getElementById('mobLoudnessStatsText')) {
+      _scheduleLoudnessMeterUpdate(cachedCount, false);
     }
   } catch (e) { }
 };
@@ -196,6 +246,9 @@ window.onLoudnessScanProgress = function (done, total, ok, fail) {
 };
 
 window.onLoudnessScanDone = function (done, total, ok, fail) {
+  if (_loudnessMeterTimer || _loudnessMeterPendingCount != null) {
+    _scheduleLoudnessMeterUpdate(_loudnessMeterPendingCount, true);
+  }
   if (S.task && S.task.kind === 'loudness') {
     finishTask('响度分析完成', total > 0 ? `共处理 ${done} 首，成功 ${ok} 首` : '全部曲目已完成测算');
   }

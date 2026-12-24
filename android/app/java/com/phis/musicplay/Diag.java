@@ -8,6 +8,7 @@ import android.os.Environment;
 import android.os.StatFs;
 import android.webkit.WebView;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -18,6 +19,9 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 import java.util.TimeZone;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -34,17 +38,46 @@ public final class Diag {
 
     private static final String DIR = "diag";
     private static final long MAX_LOG = 1024 * 1024;
+    static volatile long maxLogBytes = MAX_LOG;
     private static final int KEEP_LOGS = 2;
+    private static final int MAX_QUEUE_SIZE = 512;
+    private static final long FLUSH_TIMEOUT_MS = 3000L;
     private static final Object LOCK = new Object();
-    private static final SimpleDateFormat TS = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US);
+    private static final Object WRITER_LOCK = new Object();
+    private static final ThreadLocal<SimpleDateFormat> TS_LOCAL = new ThreadLocal<SimpleDateFormat>() {
+        @Override
+        protected SimpleDateFormat initialValue() {
+            SimpleDateFormat sdf = new SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US);
+            sdf.setTimeZone(TimeZone.getDefault());
+            return sdf;
+        }
+    };
+    private static final LinkedBlockingQueue<LogItem> LOG_QUEUE = new LinkedBlockingQueue<LogItem>(MAX_QUEUE_SIZE);
+    private static volatile Thread writerThread = null;
     private static volatile boolean installed = false;
     private static volatile String lastExport = "";
 
-    private Diag() { }
+    private static final class LogItem {
+        final Context ctx;
+        final String line;
+        final CountDownLatch flushLatch;
 
-    static {
-        TS.setTimeZone(TimeZone.getDefault());
+        LogItem(Context ctx, String line, CountDownLatch flushLatch) {
+            this.ctx = ctx;
+            this.line = line;
+            this.flushLatch = flushLatch;
+        }
+
+        static LogItem line(Context ctx, String line) {
+            return new LogItem(ctx, line, null);
+        }
+
+        static LogItem barrier(CountDownLatch latch) {
+            return new LogItem(null, null, latch);
+        }
     }
+
+    private Diag() { }
 
     public static File dir(Context ctx) {
         File d = new File(ctx.getExternalFilesDir(null), DIR);
@@ -73,6 +106,7 @@ public final class Diag {
                     File f = new File(dir(ctx), "crash-" + stamp() + ".txt");
                     writeFile(f, sb.toString());
                     write("crash", "未捕获异常：" + (e == null ? "?" : e.toString()));
+                    flush();
                 } catch (Throwable ignored) {
                 }
                 if (prev != null) prev.uncaughtException(t, e);
@@ -86,12 +120,10 @@ public final class Diag {
     }
 
     private static String now() {
-        synchronized (LOCK) {
-            try {
-                return TS.format(new Date());
-            } catch (Throwable t) {
-                return "00-00 00:00:00.000";
-            }
+        try {
+            return TS_LOCAL.get().format(new Date());
+        } catch (Throwable t) {
+            return "00-00 00:00:00.000";
         }
     }
 
@@ -104,7 +136,120 @@ public final class Diag {
         }
     }
 
-    /** 追加一行日志；同时打 logcat，方便 adb 直接看 */
+    private static void ensureWriterStarted() {
+        if (writerThread != null) return;
+        synchronized (WRITER_LOCK) {
+            if (writerThread != null) return;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    writerLoop();
+                }
+            }, "mp-diag-writer");
+            t.setDaemon(true);
+            t.start();
+            writerThread = t;
+        }
+    }
+
+    private static void closeQuietly(BufferedOutputStream bos) {
+        if (bos != null) {
+            try { bos.flush(); } catch (Throwable ignored) { }
+            try { bos.close(); } catch (Throwable ignored) { }
+        }
+    }
+
+    private static void writerLoop() {
+        BufferedOutputStream bos = null;
+        File currentFile = null;
+        long currentBytes = 0L;
+        while (true) {
+            LogItem item;
+            try {
+                item = LOG_QUEUE.take();
+            } catch (InterruptedException ignored) {
+                continue;
+            }
+            if (item.flushLatch != null) {
+                closeQuietly(bos);
+                bos = null;
+                currentFile = null;
+                currentBytes = 0L;
+                item.flushLatch.countDown();
+                continue;
+            }
+            if (item.ctx == null || item.line == null) continue;
+            try {
+                File targetFile = new File(dir(item.ctx), "session.log");
+                byte[] bytes = item.line.getBytes("UTF-8");
+                if (bos != null && (currentFile == null || !currentFile.equals(targetFile) || !targetFile.exists())) {
+                    closeQuietly(bos);
+                    bos = null;
+                    currentFile = null;
+                    currentBytes = 0L;
+                }
+                if (bos == null) {
+                    currentFile = targetFile;
+                    currentBytes = targetFile.exists() ? targetFile.length() : 0L;
+                }
+                long limit = maxLogBytes;
+                if (currentBytes > limit || (currentBytes > 0L && currentBytes + bytes.length > limit)) {
+                    closeQuietly(bos);
+                    bos = null;
+                    rotate(item.ctx);
+                    currentFile = targetFile;
+                    currentBytes = 0L;
+                }
+                if (bos == null) {
+                    bos = new BufferedOutputStream(new FileOutputStream(targetFile, true), 8192);
+                }
+                bos.write(bytes);
+                currentBytes += bytes.length;
+                if (LOG_QUEUE.isEmpty()) {
+                    bos.flush();
+                }
+            } catch (Throwable ignored) {
+                closeQuietly(bos);
+                bos = null;
+                currentFile = null;
+                currentBytes = 0L;
+            }
+        }
+    }
+
+    /** 同步屏障：等待后台日志队列全部落盘并关闭句柄（供 export/clear/crash 使用） */
+    public static void flush() {
+        if (writerThread == null) return;
+        CountDownLatch latch = new CountDownLatch(1);
+        LogItem barrier = LogItem.barrier(latch);
+        boolean enqueued = false;
+        for (int tries = 0; tries < 8; tries++) {
+            if (LOG_QUEUE.offer(barrier)) {
+                enqueued = true;
+                break;
+            }
+            LogItem dropped = LOG_QUEUE.poll();
+            if (dropped != null && dropped.flushLatch != null) {
+                dropped.flushLatch.countDown();
+            }
+        }
+        if (!enqueued) {
+            try {
+                enqueued = LOG_QUEUE.offer(barrier, 500L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (enqueued) {
+            try {
+                latch.await(FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    /** 追加一行日志；同时打 logcat，方便 adb 直接看。非阻塞入队，后台单线程顺序落盘 */
     public static void write(String tag, String msg) {
         String line;
         try {
@@ -113,19 +258,16 @@ public final class Diag {
             line = "00-00 00:00:00.000 " + tag + ": " + msg + "\n";
         }
         try { android.util.Log.i("MusicPlay", tag + ": " + msg); } catch (Throwable ignored) { }
-        synchronized (LOCK) {
-            FileOutputStream out = null;
-            try {
-                Context ctx = appCtx;
-                if (ctx == null) return;
-                File f = new File(dir(ctx), "session.log");
-                if (f.length() > MAX_LOG) rotate(ctx);
-                out = new FileOutputStream(f, true);
-                out.write(line.getBytes("UTF-8"));
-            } catch (Throwable ignored) {
-            } finally {
-                if (out != null) try { out.close(); } catch (Throwable ignored) { }
+        Context ctx = appCtx;
+        if (ctx == null) return;
+        ensureWriterStarted();
+        LogItem item = LogItem.line(ctx, line);
+        if (!LOG_QUEUE.offer(item)) {
+            LogItem dropped = LOG_QUEUE.poll();
+            if (dropped != null && dropped.flushLatch != null) {
+                dropped.flushLatch.countDown();
             }
+            LOG_QUEUE.offer(item);
         }
     }
 
@@ -338,6 +480,7 @@ public final class Diag {
      * 返回 zip 绝对路径（失败返回空串）。
      */
     public static String export(Context ctx) {
+        flush();
         File d = dir(ctx);
         String name = "export-" + stamp() + ".zip";
         File zip = new File(d, name);
@@ -427,6 +570,7 @@ public final class Diag {
     }
 
     public static void clear(Context ctx) {
+        flush();
         File d = dir(ctx);
         File[] files = d.listFiles();
         if (files == null) return;

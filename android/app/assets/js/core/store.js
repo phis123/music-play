@@ -5,28 +5,76 @@
 'use strict';
 window.MP = window.MP || {};
 
+let _trackGainMapCache = null;
+let _trackGainSaveTimer = null;
+let _trackGainDirty = false;
+const TRACK_GAIN_SAVE_DEBOUNCE_MS = 180;
+
+function _ensureTrackGainMapCache() {
+  if (_trackGainMapCache) return _trackGainMapCache;
+  try {
+    const parsed = JSON.parse(localStorage.getItem('mob:trackGainMap') || '{}');
+    _trackGainMapCache = (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : {};
+  } catch (e) {
+    _trackGainMapCache = {};
+  }
+  return _trackGainMapCache;
+}
+
 function getTrackGainMap() {
-  try { return JSON.parse(localStorage.getItem('mob:trackGainMap') || '{}'); } catch (e) { return {}; }
+  return { ..._ensureTrackGainMapCache() };
 }
 
 function getUserTrackGain(path) {
   if (!path) return 0;
-  const m = getTrackGainMap();
+  const m = _ensureTrackGainMapCache();
   const v = Number(m[path]);
   return Number.isFinite(v) ? Math.max(-12, Math.min(12, Math.round(v * 10) / 10)) : 0;
 }
 
-function setUserTrackGain(path, db) {
+function flushTrackGainMap() {
+  if (_trackGainSaveTimer) {
+    clearTimeout(_trackGainSaveTimer);
+    _trackGainSaveTimer = null;
+  }
+  if (!_trackGainDirty) return;
+  _trackGainDirty = false;
+  try { localStorage.setItem('mob:trackGainMap', JSON.stringify(_trackGainMapCache || {})); } catch (e) { }
+}
+
+function setUserTrackGain(path, db, opts) {
   if (!path) return;
-  const m = getTrackGainMap();
+  const m = _ensureTrackGainMapCache();
   const val = Math.max(-12, Math.min(12, Math.round((+db || 0) * 10) / 10));
   if (Math.abs(val) < 0.05) delete m[path];
   else m[path] = val;
-  try { localStorage.setItem('mob:trackGainMap', JSON.stringify(m)); } catch (e) { }
+  _trackGainDirty = true;
+  if (opts && opts.immediate) {
+    flushTrackGainMap();
+    return;
+  }
+  if (_trackGainSaveTimer) clearTimeout(_trackGainSaveTimer);
+  _trackGainSaveTimer = setTimeout(flushTrackGainMap, TRACK_GAIN_SAVE_DEBOUNCE_MS);
 }
 
 function clearAllUserTrackGains() {
+  if (_trackGainSaveTimer) {
+    clearTimeout(_trackGainSaveTimer);
+    _trackGainSaveTimer = null;
+  }
+  _trackGainDirty = false;
+  _trackGainMapCache = {};
   try { localStorage.removeItem('mob:trackGainMap'); } catch (e) { }
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pagehide', flushTrackGainMap);
+  window.addEventListener('beforeunload', flushTrackGainMap);
+}
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushTrackGainMap();
+  });
 }
 
 let _playCountsCache = null;
@@ -61,12 +109,18 @@ function clearPlayCounts() {
 }
 
 const _pendingLoudness = new Set();
+const _unmeasuredLoudness = new Set();
 let _loudPrefetchTimer = 0;
+
+function resetLoudnessProbeState() {
+  _pendingLoudness.clear();
+  _unmeasuredLoudness.clear();
+}
 
 function syncTrackLoudnessFromNative(t, triggerAnalyze) {
   if (!t || !t.path) return false;
   if (t.loudnessMeasured && typeof t.gainDb === 'number') return true;
-  if (A && typeof A.loudnessInfo === 'function') {
+  if (!_pendingLoudness.has(t.path) && !_unmeasuredLoudness.has(t.path) && A && typeof A.loudnessInfo === 'function') {
     try {
       const info = JSON.parse(A.loudnessInfo(t.path) || '{}');
       if (info && info.measured) {
@@ -74,8 +128,10 @@ function syncTrackLoudnessFromNative(t, triggerAnalyze) {
         t.peakDb = Number.isFinite(Number(info.peakDb)) ? Number(info.peakDb) : null;
         t.gainDb = Number.isFinite(Number(info.gainDb)) ? Number(info.gainDb) : 0;
         t.loudnessMeasured = true;
+        _unmeasuredLoudness.delete(t.path);
         return true;
       }
+      _unmeasuredLoudness.add(t.path);
     } catch (e) { }
   }
   if (triggerAnalyze && S.normEnabled && A && typeof A.analyzeLoudnessAsync === 'function' && !_pendingLoudness.has(t.path)) {
@@ -251,7 +307,9 @@ function clearSearchHist() {
   try { localStorage.removeItem('searchHist'); } catch (e) { }
 }
 
-window.MP.store = { getTrackGainMap: getTrackGainMap, setUserTrackGain: setUserTrackGain,
+window.MP.store = { getTrackGainMap: getTrackGainMap, getUserTrackGain: getUserTrackGain,
+  setUserTrackGain: setUserTrackGain, clearAllUserTrackGains: clearAllUserTrackGains,
+  flushTrackGainMap: flushTrackGainMap, resetLoudnessProbeState: resetLoudnessProbeState,
   getPlayCounts: getPlayCounts, getPlayCount: getPlayCount, incPlayCount: incPlayCount,
   clearPlayCounts: clearPlayCounts, getRecentPaths: getRecentPaths,
   pushRecent: pushRecent, loadFavs: loadFavs, saveFavs: saveFavs, loadPlaylists: loadPlaylists,
