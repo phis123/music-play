@@ -706,9 +706,12 @@ function applyAuthoritativeTrackMeta(oldTrack, song, opts) {
   if (metaObj.album) oldTrack.album = metaObj.album;
   oldTrack.hasLrc = metaObj.hasLrc;
   if (metaObj.cover) {
-    oldTrack.cover = metaObj.cover;
-    if (typeof setCoverCache === 'function') setCoverCache(oldTrack.path, metaObj.cover);
-    else S.covers.set(oldTrack.path, metaObj.cover);
+    const safeCover = typeof safeCssUrl === 'function' ? safeCssUrl(metaObj.cover) : '';
+    if (safeCover) {
+      oldTrack.cover = safeCover;
+      if (typeof setCoverCache === 'function') setCoverCache(oldTrack.path, safeCover);
+      else S.covers.set(oldTrack.path, safeCover);
+    }
   }
   oldTrack.alias = aliasArr;
   oldTrack._metaSource = 'import';

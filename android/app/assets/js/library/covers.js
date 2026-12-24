@@ -8,13 +8,16 @@ window.MP = window.MP || {};
 const COVER_CACHE_MAX = 200;
 
 function setCoverCache(key, val) {
-  if (!key) return;
+  if (!key) return '';
+  const safe = typeof safeCssUrl === 'function' ? safeCssUrl(val) : '';
+  if (!safe) return '';
   if (S.covers.has(key)) S.covers.delete(key);
   else if (S.covers.size >= COVER_CACHE_MAX) {
     const oldest = S.covers.keys().next().value;
     if (oldest !== undefined) S.covers.delete(oldest);
   }
-  S.covers.set(key, val);
+  S.covers.set(key, safe);
+  return safe;
 }
 
 const COVER_MAX_INFLIGHT = 4;
@@ -32,12 +35,12 @@ const _elCoverKey = new WeakMap();
 const _coverMiss = new Set();
 
 function applyCoverBg(el, rawUrl, cacheKey) {
-  const safe = typeof safeCssUrl === 'function' ? safeCssUrl(rawUrl) : String(rawUrl || '');
+  const safe = typeof safeCssUrl === 'function' ? safeCssUrl(rawUrl) : '';
   if (safe) {
     el.style.backgroundImage = `url("${safe}")`;
     if (el.id === 'npCover') {
       document.documentElement.style.setProperty('--cover-url', `url("${safe}")`);
-      if (typeof extractAmbientColor === 'function') extractAmbientColor(rawUrl, cacheKey);
+      if (typeof extractAmbientColor === 'function') extractAmbientColor(safe, cacheKey);
     }
   }
 }
@@ -87,11 +90,11 @@ window.__onCoverResp = function (reqId, dataUri) {
   const waiters = _coverWaiters.get(key);
   _coverWaiters.delete(key);
   const data = typeof dataUri === 'string' ? dataUri : '';
-  if (data) {
-    setCoverCache(key, data);
-    paintCoverWaiters(waiters, key, data);
+  const safe = data ? setCoverCache(key, data) : '';
+  if (safe) {
+    paintCoverWaiters(waiters, key, safe);
   } else {
-    // 取不到就先记下来，不写进 S.covers（避免空串把「以后可能成功」永久锁死）
+    // 取不到或地址非法就先记下来，不写进 S.covers（避免空串把「以后可能成功」永久锁死）
     _coverMiss.add(key);
   }
   if (_jniCoverQueue.length && !_jniCoverRaf) {
@@ -149,11 +152,11 @@ function pumpJniCoverQueue() {
     }
     let data = '';
     try { data = A && A.cover ? A.cover(key) : ''; } catch (e) { data = ''; }
-    if (data) {
-      setCoverCache(key, data);
-      paintCoverWaiters(waiters, key, data);
+    const safe = data ? setCoverCache(key, data) : '';
+    if (safe) {
+      paintCoverWaiters(waiters, key, safe);
     } else {
-      // 取不到就先记下来，不写进 S.covers（避免空串把「以后可能成功」永久锁死）
+      // 取不到或地址非法就先记下来，不写进 S.covers（避免空串把「以后可能成功」永久锁死）
       _coverMiss.add(key);
     }
     budget--;
@@ -170,14 +173,19 @@ function coverFor(t, el) {
   _elCoverKey.set(el, key);
   if (S.covers.has(key)) {
     const v = S.covers.get(key);
-    setCoverCache(key, v);
-    if (v) applyCoverBg(el, v, key);
-    return;
+    const safe = setCoverCache(key, v);
+    if (safe) {
+      applyCoverBg(el, safe, key);
+      return;
+    }
+    S.covers.delete(key);
   }
   if (t.cover) {
-    setCoverCache(key, t.cover);
-    applyCoverBg(el, t.cover, key);
-    return;
+    const safe = setCoverCache(key, t.cover);
+    if (safe) {
+      applyCoverBg(el, safe, key);
+      return;
+    }
   }
   if (_coverMiss.has(key)) return;
   let waiters = _coverWaiters.get(key);
