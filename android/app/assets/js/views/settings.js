@@ -36,6 +36,8 @@ function viewSettings() {
     } catch (e) { }
     return !!S.overlayLocked;
   })();
+  S.overlayShown = overlayOn;
+  S.overlayLocked = overlayLocked;
   return `<div class="page-shell">${backBar('设置')}<div class="set-wrap">
     <div class="set-group">
       <div class="set-group-label">曲库与存储</div>

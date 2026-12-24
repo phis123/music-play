@@ -59,6 +59,8 @@ const S = {
   floatColor: (function () { try { return localStorage.getItem('mob:floatColor') || '#ffffff'; } catch (e) { return '#ffffff'; } })(),
   floatSizeSp: (function () { try { return Math.min(28, Math.max(12, +(localStorage.getItem('mob:floatSizeSp') || 18))); } catch (e) { return 18; } })(),
   floatBgOpacity: (function () { try { return Math.min(80, Math.max(0, +(localStorage.getItem('mob:floatBgOpacity') || 0))); } catch (e) { return 0; } })(),
+  overlayShown: false,
+  overlayLocked: false,
   diagLastPath: '',
   diagSnapshotText: '',
 };

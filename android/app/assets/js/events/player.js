@@ -212,16 +212,20 @@ function bindPlayerControls() {
       return;
     }
     if (e.target.closest('#npFloat')) {
-      if (!A.overlayAllowed || !A.overlayAllowed()) {
+      if (!A || !A.overlayAllowed || !A.overlayAllowed()) {
         toast('请先允许「显示在其他应用上层」');
-        if (A.overlaySettings) A.overlaySettings();
+        if (A && A.overlaySettings) A.overlaySettings();
         return;
       }
       if (A.overlayShown && A.overlayShown()) {
         A.hideOverlay();
+        S.overlayShown = false;
+        S.overlayLocked = false;
         toast('悬浮歌词已关闭');
       } else {
         A.showOverlay();
+        S.overlayShown = true;
+        S.overlayLocked = false;
         toast('已开启：拖动移动，长按锁定，锁定后可在通知栏解锁');
         pushOverlay();
       }

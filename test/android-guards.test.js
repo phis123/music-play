@@ -399,3 +399,246 @@ test('Android JVM 单测：BridgeNet.validateUrl 与 PlaybackPathGuard 拦截 SS
     fs.rmSync(outDir, { recursive: true, force: true })
   }
 })
+
+test('Bridge 状态合并与隐藏图层暂停防回归：Bridge.java / mobile.css 静态契约', () => {
+  const bridge = fs.readFileSync(path.join(JAVA_DIR, 'Bridge.java'), 'utf8')
+  const coalescer = fs.readFileSync(path.join(JAVA_DIR, 'BridgeStateCoalescer.java'), 'utf8')
+  const css = fs.readFileSync(path.join(ASSETS_DIR, 'css/mobile.css'), 'utf8')
+
+  // 1. Bridge.onState 合并为单次 evaluateJavascript，且在 destroy/onComplete/切歌/错误处重置状态缓存
+  const onStateBlock = bridge.match(/public\s+void\s+onState\s*\([\s\S]*?^\s{12}\}/m)
+  assert.ok(onStateBlock, 'Bridge.java 应定义 onState')
+  const evalCalls = onStateBlock[0].match(/evaluateJavascript\s*\(/g) || []
+  assert.equal(evalCalls.length, 1, `Bridge.onState 应合并为单次 evaluateJavascript 调用，实测 ${evalCalls.length}`)
+  assert.match(onStateBlock[0], /stateCoalescer\.nextScript\s*\(\s*playing\s*,\s*posSec\s*,\s*durSec\s*\)/)
+  assert.match(bridge, /void\s+destroy\s*\(\s*\)\s*\{[\s\S]*?stateCoalescer\.reset\s*\(\s*\)/)
+  assert.match(bridge, /public\s+void\s+onComplete\s*\(\s*\)\s*\{[\s\S]*?stateCoalescer\.reset\s*\(\s*\)/)
+  assert.match(bridge, /public\s+void\s+playEx\s*\([\s\S]*?stateCoalescer\.reset\s*\(\s*\)/)
+  assert.match(bridge, /public\s+void\s+previewEx\s*\([\s\S]*?stateCoalescer\.reset\s*\(\s*\)/)
+  assert.match(coalescer, /window\.onTick&&window\.onTick\("\s*\+\s*posSec\s*\+\s*"\);window\.onPlaying&&window\.onPlaying\("\s*\+\s*durSec\s*\+\s*"\)/)
+
+  // 2. mobile.css：隐藏/歌词模式下暂停黑胶旋转，并在 .np.hidden / .np.hidden .np-bg 上延迟 visibility: hidden 与释放 will-change
+  assert.match(css, /\.np\s*\{[\s\S]*?visibility:\s*visible;[\s\S]*?visibility\s+0s\s+linear\s+0s/)
+  assert.match(css, /\.np\.hidden\s*\{[\s\S]*?visibility:\s*hidden;[\s\S]*?will-change:\s*auto;[\s\S]*?visibility\s+0s\s+linear\s+0\.28s/)
+  assert.match(css, /\.np\.hidden\s+\.np-bg\s*\{[\s\S]*?visibility:\s*hidden;[\s\S]*?will-change:\s*auto;/)
+  assert.match(css, /#np\.hidden\s+\.np-vinyl-disc[\s\S]*?#np\.mode-lyrics\s+\.np-vinyl-disc[\s\S]*?animation-play-state:\s*paused;[\s\S]*?will-change:\s*auto;/)
+})
+
+test('Android JVM 单测：BridgeStateCoalescer 稳态播放节流、暂停恢复、时长变更与重置', (t) => {
+  const javacCheck = spawnSync('javac', ['-version'], { encoding: 'utf8' })
+  if (javacCheck.error || javacCheck.status !== 0) {
+    t.skip('当前环境未安装 JDK (javac)，跳过 JVM 单测')
+    return
+  }
+
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mp-bridge-coalescer-'))
+  try {
+    const sources = [
+      path.join(JAVA_DIR, 'BridgeStateCoalescer.java'),
+      path.join(ROOT, 'android/test/java/com/phis/musicplay/BridgeStateCoalescerTest.java'),
+    ]
+    const compile = spawnSync(
+      'javac',
+      ['-encoding', 'UTF-8', '-source', '8', '-target', '8', '-d', outDir, ...sources],
+      { encoding: 'utf8' },
+    )
+    assert.equal(compile.status, 0, `javac 编译失败:\n${compile.stderr}\n${compile.stdout}`)
+
+    const run = spawnSync(
+      'java',
+      ['-cp', outDir, 'com.phis.musicplay.BridgeStateCoalescerTest'],
+      { encoding: 'utf8' },
+    )
+    assert.equal(run.status, 0, `BridgeStateCoalescerTest 失败:\n${run.stderr}\n${run.stdout}`)
+    assert.match(run.stdout, /BridgeStateCoalescerTest OK/)
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true })
+  }
+})
+
+test('WebView 稳态播放回归：onPlaying 去重不重写图标/时长，onTick 零次同步调用 A.overlayShown() 且正确推送悬浮词', () => {
+  const vm = require('node:vm')
+
+  const writes = { miniIcon: 0, npIcon: 0, npDur: 0, eqQuery: 0, overlayShownCalls: 0, overlayTexts: [] }
+  let nativeOverlayShown = false
+
+  function makeClassList(initial = []) {
+    const set = new Set(initial)
+    return {
+      contains: (c) => set.has(c),
+      add: (c) => set.add(c),
+      remove: (c) => set.delete(c),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (set.has(c)) { set.delete(c); return false }
+          set.add(c); return true
+        }
+        if (force) set.add(c); else set.delete(c)
+        return !!force
+      },
+    }
+  }
+
+  const eqEl = { classList: makeClassList() }
+  const npEl = { id: 'np', classList: makeClassList(['np', 'hidden']) }
+  const npStageEl = { classList: makeClassList(['np-stage']) }
+  const miniBarEl = { style: { width: '' } }
+  let miniIconHtml = ''
+  let npIconHtml = ''
+  let npDurText = ''
+
+  const miniIconEl = {
+    get innerHTML() { return miniIconHtml },
+    set innerHTML(v) { writes.miniIcon++; miniIconHtml = v },
+  }
+  const npIconEl = {
+    get innerHTML() { return npIconHtml },
+    set innerHTML(v) { writes.npIcon++; npIconHtml = v },
+  }
+  const npDurEl = {
+    get textContent() { return npDurText },
+    set textContent(v) { writes.npDur++; npDurText = v },
+  }
+
+  const clickListeners = []
+  const mockA = {
+    overlayAllowed() { return true },
+    overlayShown() { writes.overlayShownCalls++; return nativeOverlayShown },
+    showOverlay() { nativeOverlayShown = true },
+    hideOverlay() { nativeOverlayShown = false },
+    overlayText(a, b) { writes.overlayTexts.push([a, b]) },
+  }
+
+  const sandbox = {
+    console,
+    Date,
+    Math,
+    JSON,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    window: null,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    A: mockA,
+    S: {
+      playing: false,
+      pos: 0,
+      dur: 0,
+      lyrics: [
+        { t: 0, text: 'Line 1', tr: 'Tr 1' },
+        { t: 5, text: 'Line 2', tr: 'Tr 2' },
+        { t: 10, text: 'Line 3', tr: '' },
+      ],
+      lyricIdx: -1,
+      offset: 0,
+      overlayShown: false,
+      overlayLocked: false,
+      page: { name: 'home' },
+      sheet: { kind: '' },
+      queuePaths: [],
+      cur: -1,
+      tracks: [],
+      favs: new Set(),
+      covers: new Map(),
+      voices: { busy: {}, activeKey: '' },
+    },
+    $(sel) {
+      if (sel === '#miniBar') return miniBarEl
+      if (sel === '#miniIcon') return miniIconEl
+      if (sel === '#npIcon') return npIconEl
+      if (sel === '#npDur') return npDurEl
+      if (sel === '#np') return npEl
+      return null
+    },
+    document: {
+      getElementById(id) { return id === 'np' ? npEl : null },
+      querySelector(sel) { return sel === '.np-stage' ? npStageEl : null },
+      querySelectorAll(sel) {
+        if (sel === '.eq-bars') { writes.eqQuery++; return [eqEl] }
+        return []
+      },
+      addEventListener(evt, fn) { if (evt === 'click') clickListeners.push(fn) },
+    },
+    fmt(sec) { return `${Math.floor(sec / 60)}:${String(Math.floor(sec % 60)).padStart(2, '0')}` },
+    grabBridge() { return true },
+    maybeRefreshLibraryOnResume() {},
+    toast() {},
+    render() {},
+    syncLyric() {},
+    findLyricIndex(lyrics, t) {
+      let idx = -1
+      for (let i = 0; i < lyrics.length; i++) {
+        if (lyrics[i].t <= t) idx = i
+      }
+      return idx
+    },
+  }
+  sandbox.window = sandbox
+  vm.createContext(sandbox)
+
+  vm.runInContext(fs.readFileSync(path.join(ASSETS_DIR, 'js/player/playback.js'), 'utf8'), sandbox, { filename: 'playback.js' })
+  vm.runInContext(fs.readFileSync(path.join(ASSETS_DIR, 'js/player/lyrics-sync.js'), 'utf8'), sandbox, { filename: 'lyrics-sync.js' })
+  vm.runInContext(fs.readFileSync(path.join(ASSETS_DIR, 'js/native-callbacks.js'), 'utf8'), sandbox, { filename: 'native-callbacks.js' })
+  vm.runInContext(fs.readFileSync(path.join(ASSETS_DIR, 'js/events/player.js'), 'utf8'), sandbox, { filename: 'events/player.js' })
+
+  // 1) 首次 onPlaying(240) 写入图标与时长一次
+  sandbox.onPlaying(240)
+  assert.equal(writes.miniIcon, 1)
+  assert.equal(writes.npIcon, 1)
+  assert.equal(writes.npDur, 1)
+  assert.equal(writes.eqQuery, 1)
+  assert.equal(npDurText, '4:00')
+
+  // 2) 连续 10 次相同 dur/playing 调用 onPlaying(240) -> 0 次 DOM 写入与 .eq-bars 查询
+  for (let i = 0; i < 10; i++) sandbox.onPlaying(240)
+  assert.equal(writes.miniIcon, 1, '重复 onPlaying 不应重写 #miniIcon.innerHTML')
+  assert.equal(writes.npIcon, 1, '重复 onPlaying 不应重写 #npIcon.innerHTML')
+  assert.equal(writes.npDur, 1, '重复 onPlaying 不应重写 #npDur.textContent')
+  assert.equal(writes.eqQuery, 1, '重复 onPlaying 不应重复查询 .eq-bars')
+
+  // 3) 时长变化时仅更新 #npDur，不重写播放图标
+  sandbox.onPlaying(185)
+  assert.equal(writes.npDur, 2)
+  assert.equal(npDurText, '3:05')
+  assert.equal(writes.miniIcon, 1)
+  assert.equal(writes.npIcon, 1)
+  assert.equal(writes.eqQuery, 1)
+
+  // 4) 稳态 onTick（#np 隐藏且有歌词）：先关闭悬浮词 -> 0 次 A.overlayShown()，0 次 overlayText
+  writes.overlayShownCalls = 0
+  for (let sec = 1; sec <= 4; sec++) sandbox.onTick(sec)
+  assert.equal(writes.overlayShownCalls, 0, 'onTick 不得同步轮询 A.overlayShown()')
+  assert.equal(writes.overlayTexts.length, 0)
+
+  // 5) 开启悬浮词（通过 onMediaToggleLyrics）后 onTick 仍 0 次调用 A.overlayShown()，并在切行时推送 overlayText
+  sandbox.onMediaToggleLyrics(true, false)
+  assert.equal(sandbox.S.overlayShown, true)
+  writes.overlayShownCalls = 0
+  writes.overlayTexts.length = 0
+  sandbox.onTick(1)
+  sandbox.onTick(2)
+  sandbox.onTick(6)
+  sandbox.onTick(7)
+  assert.equal(writes.overlayShownCalls, 0, '开启悬浮词后 onTick/pushOverlay 仍不得同步调用 A.overlayShown()')
+  assert.deepEqual(
+    writes.overlayTexts.map((pair) => [pair[0], pair[1]]),
+    [['Line 1', 'Tr 1'], ['Line 2', 'Tr 2']],
+  )
+
+  // 6) #npFloat 点击切换同步更新 S.overlayShown
+  sandbox.bindPlayerControls()
+  nativeOverlayShown = true
+  clickListeners[0]({ target: { closest: (s) => (s === '#npFloat' ? {} : null) } })
+  assert.equal(sandbox.S.overlayShown, false)
+  clickListeners[0]({ target: { closest: (s) => (s === '#npFloat' ? {} : null) } })
+  assert.equal(sandbox.S.overlayShown, true)
+
+  // 7) onAppResume 从原生同步 S.overlayShown
+  nativeOverlayShown = false
+  sandbox.onAppResume()
+  assert.equal(sandbox.S.overlayShown, false)
+})

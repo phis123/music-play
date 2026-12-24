@@ -43,6 +43,7 @@ function boot() {
   loadPlaylists();
   restoreImpState();
   grabBridge();
+  if (typeof syncOverlayStateFromNative === 'function') syncOverlayStateFromNative();
   render();
   // 首屏可能是空的（权限弹窗还没点、媒体库还没索引），多试几轮
   refreshLibrary([0, 900, 2200, 4000, 7000, 11000]);

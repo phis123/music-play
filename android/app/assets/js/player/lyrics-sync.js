@@ -139,7 +139,7 @@ function renderLyrics() {
 }
 
 function pushOverlay() {
-  if (!A || !A.overlayText || !A.overlayShown || !A.overlayShown()) return;
+  if (!A || !A.overlayText || !S.overlayShown) return;
   const i = S.lyricIdx;
   if (i == null || i < 0 || !S.lyrics[i]) { A.overlayText('', ''); return; }
   A.overlayText(S.lyrics[i].text || '', S.lyrics[i].tr || '');

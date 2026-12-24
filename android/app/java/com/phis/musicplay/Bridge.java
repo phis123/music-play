@@ -39,6 +39,7 @@ public class Bridge {
     private final BridgeNet net;
     private final Mp3LoudnessEstimator loudness;
     private final AtomicInteger previewGen = new AtomicInteger(0);
+    private final BridgeStateCoalescer stateCoalescer = new BridgeStateCoalescer();
     private volatile boolean destroyed = false;
 
     public Bridge(Activity act, WebView web) {
@@ -66,10 +67,8 @@ public class Bridge {
                     @Override
                     public void run() {
                         if (destroyed || Bridge.this.web == null || act.isDestroyed()) return;
-                        Bridge.this.web.evaluateJavascript("window.onTick&&window.onTick(" + posSec + ")", null);
-                        if (playing) {
-                            Bridge.this.web.evaluateJavascript("window.onPlaying&&window.onPlaying(" + durSec + ")", null);
-                        }
+                        String script = stateCoalescer.nextScript(playing, posSec, durSec);
+                        Bridge.this.web.evaluateJavascript(script, null);
                     }
                 });
             }
@@ -79,6 +78,7 @@ public class Bridge {
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
+                        stateCoalescer.reset();
                         if (!destroyed && Bridge.this.web != null && !act.isDestroyed()) {
                             Bridge.this.web.evaluateJavascript("window.onEnded&&window.onEnded()", null);
                         }
@@ -90,6 +90,7 @@ public class Bridge {
 
     void destroy() {
         destroyed = true;
+        stateCoalescer.reset();
         previewGen.incrementAndGet();
         PlaybackService.setListener(null);
         storage.shutdown();
@@ -113,6 +114,7 @@ public class Bridge {
 
     private void notifyServiceMissing(String what) {
         Log.w(TAG, "播放服务未就绪，命令被丢弃: " + what);
+        stateCoalescer.reset();
         mainHandler.post(() -> {
             if (!destroyed && web != null && !act.isDestroyed()) {
                 web.evaluateJavascript("window.onPlayerError&&window.onPlayerError(-2,0)", null);
@@ -149,6 +151,7 @@ public class Bridge {
     @JavascriptInterface
     public void recover() {
         Log.i(TAG, "JS recover");
+        stateCoalescer.reset();
         PlaybackService s = svc();
         if (s != null) s.recover(); else notifyServiceMissing("recover");
     }
@@ -156,6 +159,7 @@ public class Bridge {
     @JavascriptInterface
     public void playEx(String path, String title, String artist, String cover) {
         previewGen.incrementAndGet();
+        stateCoalescer.reset();
         String safePath = storage.resolveAllowedPlaybackFile(path);
         if (safePath == null) {
             Log.w(TAG, "JS playEx 拒绝非法路径: " + path);
@@ -184,6 +188,7 @@ public class Bridge {
     public void previewEx(final String url, final String title, final String artist, final String cover) {
         Log.i(TAG, "JS previewEx title=" + title + " artist=" + artist + " url=" + url);
         final int gen = previewGen.incrementAndGet();
+        stateCoalescer.reset();
         if (!BridgeNet.isAllowedHttpUrlSyntax(url)) {
             Log.w(TAG, "JS previewEx 拒绝非法 URL: " + url);
             js("window.onPlayerError&&window.onPlayerError(-1,0)");
@@ -195,12 +200,14 @@ public class Bridge {
             @Override
             public void onAllowed(String resolvedUrl) {
                 if (destroyed || gen != previewGen.get()) return;
+                stateCoalescer.reset();
                 PlaybackService.play(act, resolvedUrl, safeTitle, safeArtist, "", cover);
             }
 
             @Override
             public void onRejected(String reason) {
                 if (destroyed || gen != previewGen.get()) return;
+                stateCoalescer.reset();
                 Log.w(TAG, "JS previewEx URL 校验失败: " + reason);
                 js("window.onPlayerError&&window.onPlayerError(-1,0)");
             }
