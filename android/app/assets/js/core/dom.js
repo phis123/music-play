@@ -19,7 +19,8 @@ const esc = (s) => String(s == null ? '' : s)
 
 /** 校验并净化 CSS url(...) 用的封面地址（仅放行 https/http/data:image，拒绝控制符/反斜杠，转义引号/括号/空白） */
 function safeCssUrl(u) {
-  const s = String(u == null ? '' : u).trim();
+  if (typeof u !== 'string') return '';
+  const s = u.trim();
   if (!s) return '';
   if (!/^(?:https?:\/\/|data:image\/[a-z0-9.+-]+;base64,)/i.test(s)) return '';
   if (/[\u0000-\u001f\\]/.test(s)) return '';

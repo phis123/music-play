@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 本地曲库：MediaStore 优先，磁盘兜底（保证「下完就能看到」）。
@@ -41,6 +42,8 @@ public class AudioStore {
             ".mp3", ".flac", ".m4a", ".wav", ".ogg", ".aac", ".opus", ".wma", ".ape"
     };
     private static final long MAX_META_JSON_BYTES = 256L * 1024;
+    private static final Pattern SAFE_COVER_URL_PREFIX =
+            Pattern.compile("^(?:https?://|data:image/[a-z0-9.+-]+;base64,)", Pattern.CASE_INSENSITIVE);
 
     private static volatile String customRootPath = null;
     private static volatile File cachedPrivateMusicDir = null;
@@ -572,7 +575,7 @@ public class AudioStore {
             }
 
             String curCover = o.optString("cover", "");
-            String mCover = meta.optString("cover", "");
+            String mCover = sanitizeSidecarCover(meta.optString("cover", ""));
             if (curCover.isEmpty() && !mCover.isEmpty()) {
                 o.put("cover", mCover);
             }
@@ -605,6 +608,19 @@ public class AudioStore {
                 if (o.optDouble("duration", 0) <= 0) o.put("duration", md);
             }
         } catch (Exception ignored) { }
+    }
+
+    /** 校验侧车封面地址：仅放行 http://、https:// 或 data:image/...;base64,，拒绝控制字符与反斜杠 */
+    static String sanitizeSidecarCover(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim();
+        if (s.isEmpty()) return "";
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x1F || c == 0x7F || c == '\\') return "";
+        }
+        if (!SAFE_COVER_URL_PREFIX.matcher(s).find()) return "";
+        return s;
     }
 
     private static String readSmallUtf8(File f) {

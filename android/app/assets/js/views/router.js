@@ -43,7 +43,14 @@ function paintCovers(rootEl) {
     if (!t) return;
     if (S.covers.has(t.path)) {
       const url = S.covers.get(t.path);
-      if (url) el.style.backgroundImage = `url("${url}")`;
+      if (url) {
+        if (typeof applyCoverBg === 'function') {
+          applyCoverBg(el, url, t.path);
+        } else {
+          const safe = typeof safeCssUrl === 'function' ? safeCssUrl(url) : '';
+          if (safe) el.style.backgroundImage = `url("${safe}")`;
+        }
+      }
       return;
     }
     if (io) {
