@@ -7,9 +7,13 @@
 //   main/diag.js          诊断日志出口 + app:info 快照
 //   main/ipc-registry.js  30 个 IPC 通道统一注册（统一注入 verifyIpc）
 // 本文件只保留「谁先谁后」的启动顺序，不再承载业务逻辑。
-const { app, dialog } = require('electron')
+const { app, dialog, protocol } = require('electron')
 const path = require('path')
 const fs = require('fs')
+const audioProtocol = require('./main/audio-protocol')
+
+// 必须在 app.whenReady() 前注册特权流式音频协议（music-audio://）
+audioProtocol.registerPrivilegedAudioScheme(protocol)
 
 // 兼容受管目录 / 低完整性级别启动：若默认 %APPDATA%\music-play 不可写，自动回退到程序旁 userdata 目录；
 // 仅在受限沙箱环境（DSH_SESSION_ID 或显式 ELECTRON_NO_SANDBOX=1）下追加 no-sandbox 兜底，常规桌面环境保持 Chromium 沙箱开启。
@@ -55,6 +59,7 @@ if (!gotLock) {
 ipcRegistry.registerAll()
 
 app.whenReady().then(() => {
+  audioProtocol.registerAudioProtocolHandler(protocol)
   windows.createMainWindow()
   windows.registerUnlockShortcut()
 }).catch((e) => {

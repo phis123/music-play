@@ -8,7 +8,7 @@ import { toast } from '../core/ui.js'
 import { extractAmbientColor } from '../core/theme.js'
 import { loadCover, setCover } from '../library/cover.js'
 import { stopPreview } from '../library/search.js'
-import { analyzeTrackLoudness, applyCurrentTrackGain, prefetchNextTrackLoudness } from './audio.js'
+import { analyzeTrackLoudness, applyCurrentTrackGain, cancelPendingLoudness, prefetchNextTrackLoudness } from './audio.js'
 import { measureLeadSilence, renderLpMiniPanel, renderLyrics, syncLyrics, updateOffsetChip } from './lyrics.js'
 import { patchQueueActive, patchQueueMode } from '../views/sheet.js'
 import { pickNextShuffleIndex } from '../app.js'
@@ -322,21 +322,17 @@ export async function playTrack(t, i, opts = {}) {
   pushRecent(t)
 
   stopPreview()
+  if (typeof cancelPendingLoudness === 'function') cancelPendingLoudness(t.path)
   const shouldAutoPlay = opts.autoPlay !== false
   if (shouldAutoPlay) incPlayCount(t.path)
-  let loudnessPromise = null
   if (state.normEnabled && !t.loudnessMeasured) {
-    loudnessPromise = analyzeTrackLoudness(t).then(() => {
+    analyzeTrackLoudness(t).then(() => {
       if (myToken !== _playToken) return
       if (state.tracks[state.cur] === t) {
         applyCurrentTrackGain()
         if (state.lpMiniOpen) renderLpMiniPanel()
       }
     }).catch(() => {})
-    if (shouldAutoPlay) {
-      await Promise.race([loudnessPromise, new Promise((resolve) => setTimeout(resolve, 250))])
-      if (myToken !== _playToken) return
-    }
   }
   audio.src = toFileUrl(t.path) + (opts.bustCache ? `?t=${Date.now()}` : '')
   applyVolume(state.vol, state.muted)

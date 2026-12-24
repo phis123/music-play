@@ -1,10 +1,18 @@
 /**
  * player/lyrics.js — 双语歌词渲染与自动跟随（scrollLyricsTo 是唯一程序滚动入口）
  */
-import { $, audio, cleanTitle, fmt, ico, toFileUrl } from '../core/dom.js'
+import { $, audio, cleanTitle, fmt, ico, toAudioProtocolUrl } from '../core/dom.js'
 import { state } from '../core/state.js'
 import { setOffset } from '../core/store.js'
-import { formatGainInfoText, getCurrentTrackEffectiveGain } from './audio.js'
+import {
+  cacheLeadSilence,
+  computeLeadSilenceFromChannels,
+  formatGainInfoText,
+  getCurrentTrackEffectiveGain,
+  getDecodeContext,
+  getSharedLeadSilence,
+  shouldMeasureLeadSilence,
+} from './audio.js'
 import { playTrack } from './queue.js'
 
 
@@ -161,13 +169,26 @@ export function syncLyrics(force) {
 
 
 const LEAD_SILENCE_MAX_BYTES = 768 * 1024
+let _standaloneLeadController = null
 
 export async function measureLeadSilence(path) {
-  let ctx = null
+  let controller = null
   try {
-    if (/\.(?:flac|wav|ape|m4a|ogg|opus)$/i.test(String(path || ''))) return null
-    const res = await fetch(toFileUrl(path))
-    if (!res.ok) return null
+    if (!shouldMeasureLeadSilence(path)) return null
+    const shared = getSharedLeadSilence(path)
+    if (shared !== undefined) return await shared
+
+    if (_standaloneLeadController) {
+      try { _standaloneLeadController.abort() } catch { }
+    }
+    controller = typeof AbortController === 'function' ? new AbortController() : null
+    _standaloneLeadController = controller
+
+    const res = await fetch(
+      toAudioProtocolUrl(path),
+      controller ? { signal: controller.signal } : undefined
+    )
+    if (!res || !res.ok) return null
     let buf = null
     if (res.body && typeof res.body.getReader === 'function') {
       const reader = res.body.getReader()
@@ -194,26 +215,24 @@ export async function measureLeadSilence(path) {
       const full = await res.arrayBuffer()
       buf = full.byteLength > LEAD_SILENCE_MAX_BYTES ? full.slice(0, LEAD_SILENCE_MAX_BYTES) : full
     }
-    const AC = window.AudioContext || window.webkitAudioContext
-    if (!AC) return null
-    ctx = new AC()
+    if (controller && controller.signal.aborted) return null
+    const ctx = getDecodeContext()
+    if (!ctx) return null
     const decoded = await ctx.decodeAudioData(buf)
-    const sr = decoded.sampleRate
-    const ch0 = decoded.getChannelData(0)
-    const ch1 = decoded.numberOfChannels > 1 ? decoded.getChannelData(1) : null
-    const limit = Math.min(ch0.length, Math.floor(sr * 30))
-    const TH = 0.012
-    let i = 0
-    for (; i < limit; i++) {
-      const v = Math.abs(ch0[i]) + (ch1 ? Math.abs(ch1[i]) : 0)
-      if (v > TH) break
+    if (controller && controller.signal.aborted) return null
+    if (!decoded || !decoded.numberOfChannels || !decoded.length) return null
+    const channels = []
+    for (let c = 0; c < decoded.numberOfChannels; c++) {
+      channels.push(decoded.getChannelData(c))
     }
-    return Math.round((i / sr) * 1000)
+    const leadMs = computeLeadSilenceFromChannels(channels, decoded.sampleRate)
+    if (leadMs != null) cacheLeadSilence(path, leadMs)
+    return leadMs
   } catch (e) {
     return null
   } finally {
-    if (ctx) {
-      try { await ctx.close() } catch { }
+    if (controller && _standaloneLeadController === controller) {
+      _standaloneLeadController = null
     }
   }
 }

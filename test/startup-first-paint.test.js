@@ -175,6 +175,7 @@ function loadPlayTrack(overrides = {}) {
     stopPreview: () => {},
     incPlayCount: () => {},
     analyzeTrackLoudness: overrides.analyzeTrackLoudness || (async () => null),
+    cancelPendingLoudness: overrides.cancelPendingLoudness || (() => {}),
     applyVolume: () => {},
     applyCurrentTrackGain: () => {
       const cur = state.tracks[state.cur]
@@ -393,6 +394,60 @@ test('后台会话恢复期间切歌：过期曲目的响度与歌词回调被 _
   assert.equal(state.lines[0].text, 'Track 2 LRC')
   assert.equal(elements.get('#lpSrc').textContent, '旁挂 LRC')
   assert.equal(gainAppliedFor.length, gainCountBeforeStale, '过期曲目的响度回调不应再次触发 applyCurrentTrackGain()')
+})
+
+test('未缓存曲目播放（normEnabled=true, autoPlay=true）：<20ms 立即赋值 audio.src 并触发 audio.play()，后台完成后平滑应用增益', async () => {
+  const loudnessDef = deferred()
+  const cancelledFor = []
+  let playCalls = 0
+  let srcAssignedAt = null
+  let playCalledAt = null
+
+  const track1 = { path: '/music/uncached.flac', title: 'Uncached Lossless', artist: 'A1', duration: 240, loudnessMeasured: false }
+  const { playTrack, audio, gainAppliedFor } = loadPlayTrack({
+    state: { tracks: [track1], normEnabled: true },
+    analyzeTrackLoudness: () => loudnessDef.promise,
+    cancelPendingLoudness: (p) => cancelledFor.push(p),
+    api: {
+      lyrics: async () => ({ source: 'none', lines: [] }),
+      autoLyric: async () => ({ ok: false }),
+    },
+  })
+
+  const origPlay = audio.play
+  audio.play = async () => {
+    playCalls++
+    playCalledAt = performance.now()
+    return origPlay()
+  }
+  let rawSrc = ''
+  Object.defineProperty(audio, 'src', {
+    get: () => rawSrc,
+    set: (v) => {
+      rawSrc = v
+      srcAssignedAt = performance.now()
+    },
+  })
+
+  const t0 = performance.now()
+  await playTrack(track1, 0, { autoPlay: true })
+  const elapsed = performance.now() - t0
+
+  assert.ok(elapsed < 20, `未缓存曲目开播不应等待响度分析，期望 <20ms，实际 ${elapsed.toFixed(2)}ms`)
+  assert.ok(srcAssignedAt != null && (srcAssignedAt - t0) < 20, 'audio.src 应在 <20ms 内赋值')
+  assert.ok(playCalledAt != null && (playCalledAt - t0) < 20, 'audio.play() 应在 <20ms 内调用')
+  assert.equal(playCalls, 1)
+  assert.ok(audio.src.includes('uncached.flac'))
+  assert.deepEqual(cancelledFor, [track1.path])
+
+  // 后台响度测算完成后，应为当前曲目重新应用增益
+  const gainBefore = gainAppliedFor.length
+  track1.loudnessMeasured = true
+  track1.gainDb = -4.2
+  loudnessDef.resolve({ lufs: -9.8, peakDb: -0.5, gainDb: -4.2 })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.ok(gainAppliedFor.length > gainBefore, '后台响度完成后应触发 applyCurrentTrackGain()')
+  assert.equal(gainAppliedFor[gainAppliedFor.length - 1].gainDb, -4.2)
 })
 
 test('回归守门：app.js 的 init() 不得在首次 renderSidebar()/render() 前 await scan() 或 autoLyric()', () => {
