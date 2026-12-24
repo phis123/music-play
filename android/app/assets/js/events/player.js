@@ -39,24 +39,22 @@ function handleSheetQueueSourceClick(e) {
   if (qRm) {
     e.stopPropagation();
     const rmIdx = +qRm.dataset.qRm;
-    if (rmIdx >= 0 && rmIdx < S.queuePaths.length) {
-      const wasCur = rmIdx === S.cur;
-      S.queuePaths.splice(rmIdx, 1);
+    const res = removeQueueItemAt(rmIdx);
+    if (res.removed) {
       if (!S.queuePaths.length) {
         S.cur = -1;
         S.playing = false;
         if (A && A.pause) A.pause();
         paintPlayIcon();
-      } else if (wasCur) {
-        S.cur = Math.min(rmIdx, S.queuePaths.length - 1);
+      } else if (res.wasCurrent) {
         const nt = trackByPath(S.queuePaths[S.cur]);
         if (nt) {
           if (A) A.playEx(nt.path, nt.title || '', nt.artist || '', nt.cover || '');
           showMini(nt);
           loadLyrics(nt);
+        } else {
+          queueNext(1, false);
         }
-      } else if (rmIdx < S.cur) {
-        S.cur--;
       }
       paintShuffle();
       savePlayerSession();
@@ -92,8 +90,7 @@ function handleSheetQueueSourceClick(e) {
   }
   if (e.target.closest('[data-q-clear]')) {
     e.stopPropagation();
-    S.queuePaths = [];
-    S.cur = -1;
+    clearQueueState();
     S.playing = false;
     if (A && A.pause) A.pause();
     paintPlayIcon();

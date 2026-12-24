@@ -12,7 +12,7 @@ import { restoreImpState } from './library/import.js'
 import { bindScanProgress } from './library/scan.js'
 import { doSearch, search, updateHomeSearchBody } from './library/search.js'
 import { applyCurrentTrackGain, formatGainInfoText, stopLoudnessScan } from './player/audio.js'
-import { applyVolume, cyclePlayMode, paintPlayMode, play, playTrack, maybeAutoSavePosition, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
+import { applyVolume, clearQueueState, cyclePlayMode, paintPlayMode, play, playTrack, maybeAutoSavePosition, reconcileQueueWithLibrary, removeQueueItemAt, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
 import { applyLyricsStyle, closeLyrics, nudgeOffset, openLyrics, pushFloat, pushFloatStyle, renderLpMiniPanel, syncLyrics, toggleLpMiniPanel, updateOffsetChip } from './player/lyrics.js'
 import { openAddMenu, renderSidebar, toggleFav } from './views/lists.js'
 import { applySourceDialogCand, closeSheetDialog, openQueueDialog, openSourceDialog, patchQueueActive, patchQueueRemove, previewSourceDialogCand, restoreSourceOriginal, searchSourceDialogCands } from './views/sheet.js'
@@ -98,6 +98,7 @@ export function bindGlobal() {
     const lib = await window.api.scan(dir)
     setTracks(lib.tracks)
     state.root = lib.root
+    reconcileQueueWithLibrary()
     location.hash = '#/local'
     render()
   })
@@ -206,19 +207,15 @@ export function bindGlobal() {
       if (qRm) {
         e.stopPropagation()
         const rmIdx = +qRm.dataset.qRm
-        if (rmIdx >= 0 && rmIdx < state.queuePaths.length) {
-          const wasCur = rmIdx === state.qPos
-          state.queuePaths.splice(rmIdx, 1)
+        const res = removeQueueItemAt(rmIdx)
+        if (res.removed) {
           if (!state.queuePaths.length) {
-            state.qPos = -1
             state.cur = -1
             audio.pause()
-          } else if (wasCur) {
-            state.qPos = Math.min(rmIdx, state.queuePaths.length - 1)
+          } else if (res.wasCurrent) {
             const nt = trackByPath(state.queuePaths[state.qPos])
             if (nt) playTrack(nt, state.tracks.indexOf(nt), { keepQueue: true })
-          } else if (rmIdx < state.qPos) {
-            state.qPos--
+            else stepQueue(1, false)
           }
           paintPlayMode()
           savePlayerSession()
@@ -231,8 +228,7 @@ export function bindGlobal() {
         return
       }
       if (e.target.closest('[data-q-clear]')) {
-        state.queuePaths = []
-        state.qPos = -1
+        clearQueueState()
         state.cur = -1
         audio.pause()
         paintPlayMode()

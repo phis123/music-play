@@ -45,8 +45,7 @@ function restorePlayerSession() {
     if (idx < 0) idx = Math.min(Math.max(0, raw.cur || 0), valid.length - 1);
     const t = trackByPath(valid[idx]);
     if (!t) return;
-    S.queuePaths = valid;
-    S.cur = idx;
+    replaceQueueState(valid, idx);
     const posObj = JSON.parse(localStorage.getItem('player:pos') || 'null');
     const savedSec = (posObj && posObj.path === t.path && posObj.pos > 0) ? posObj.pos : 0;
     S.pos = savedSec;

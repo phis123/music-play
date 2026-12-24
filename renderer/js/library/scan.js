@@ -9,6 +9,7 @@ import { askConfirm, toast } from '../core/ui.js'
 import { finishTask, recordTaskError, startTask, stepTask } from '../core/task.js'
 import { waitNavYield } from '../core/nav.js'
 import { coverCache } from './cover.js'
+import { pruneDeletedPathFromQueue, reconcileQueueWithLibrary } from '../player/queue.js'
 import { renderSidebar } from '../views/lists.js'
 import { render } from '../views/router.js'
 
@@ -47,6 +48,7 @@ export async function rescan(showFeedback) {
     setTracks(lib.tracks || [])
     state.root = lib.root || state.root
     state.libraryLoading = false
+    reconcileQueueWithLibrary()
     if (showFeedback) {
       const diff = state.tracks.length - prevCount
       const diffTxt = diff > 0 ? `新增 ${diff} 首` : diff < 0 ? `减少 ${Math.abs(diff)} 首` : '曲目数量无变化'
@@ -85,6 +87,7 @@ export async function deleteTrack(t) {
   const pls = getPlaylists()
   for (const p of pls) p.tracks = p.tracks.filter((x) => x.path !== t.path)
   savePlaylists(pls)
+  pruneDeletedPathFromQueue(t.path)
   if (state.cur >= 0 && state.tracks[state.cur] && state.tracks[state.cur].path === t.path) {
     audio.pause()
     audio.removeAttribute('src')

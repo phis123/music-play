@@ -13,7 +13,7 @@ import { bindHomeBodyEvents, doSearch, search, stopPreview, updateHomeSearchBody
 import { doImportParse, firstArtistClean, imp, importAll, importInlineSearch, importRekw, importSwap, matchAllImport, mountImportRowsChunked, refreshOpenImpPanel, scheduleSaveImpState, updateSingleImpRow, viewImport } from '../library/import.js'
 import { healthFixAll, mountHealthRowsChunked, updateHealthTabBody, viewHealth } from '../library/health.js'
 import { analyzeAllUncachedLoudness, applyCurrentTrackGain } from '../player/audio.js'
-import { paintPlayMode, play, playNextInsert, playPath, playTrack, setPlayMode } from '../player/queue.js'
+import { paintPlayMode, play, playNextInsert, playPath, playTrack, replaceQueueState, setPlayMode } from '../player/queue.js'
 import { applyLyricsStyle, openLyrics } from '../player/lyrics.js'
 import { bindListBodyEvents, currentListBaseTracks, deletePlaylist, filterAndSortTracks, mountListRowsChunked, openAddMenu, patchSidebarPlaylistCount, removePlaylistTrackInView, renderSidebar, toggleFav, updateListBody, viewLiked, viewLocal, viewPlaylist, viewRecent } from './lists.js'
 import { viewSettings } from './settings.js'
@@ -127,8 +127,7 @@ export function bindRowActions() {
       e.stopPropagation()
       const list = filterAndSortTracks(currentListBaseTracks())
       if (!list.length) { toast('列表为空'); return }
-      state.queuePaths = list.map((x) => x.path)
-      state.qPos = 0
+      replaceQueueState(list.map((x) => x.path), 0)
       const first = list[0]
       playTrack(first, getTrackIndex(first.path), { keepQueue: true })
       return
@@ -139,8 +138,7 @@ export function bindRowActions() {
       if (!list.length) { toast('列表为空'); return }
       setPlayMode('shuffle')
       const rIdx = Math.floor(Math.random() * list.length)
-      state.queuePaths = list.map((x) => x.path)
-      state.qPos = rIdx
+      replaceQueueState(list.map((x) => x.path), rIdx)
       const chosen = list[rIdx]
       playTrack(chosen, getTrackIndex(chosen.path), { keepQueue: true })
       toast('随机播放 ' + list.length + ' 首')
