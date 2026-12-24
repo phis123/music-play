@@ -96,6 +96,7 @@ function handleSettingsClick(e) {
   if (e.target.closest('[data-set-clearloud]')) {
     e.stopPropagation();
     if (A && typeof A.clearLoudnessCache === 'function') A.clearLoudnessCache();
+    if (typeof resetLoudnessProbeState === 'function') resetLoudnessProbeState();
     for (let i = 0; i < S.tracks.length; i++) {
       const tr = S.tracks[i];
       if (!tr) continue;
@@ -370,6 +371,15 @@ function bindInputAndKeyEvents() {
   });
 
   document.addEventListener('change', (e) => {
+    if (e.target && e.target.id === 'mobMiniGainRange') {
+      const curPath = S.queuePaths[S.cur] || '';
+      if (curPath) {
+        setUserTrackGain(curPath, +e.target.value || 0, { immediate: true });
+      } else if (typeof flushTrackGainMap === 'function') {
+        flushTrackGainMap();
+      }
+      return;
+    }
     if (e.target && e.target.matches && e.target.matches('input[data-set-norm-switch]')) {
       S.normEnabled = !!e.target.checked;
       try { localStorage.setItem('mob:normEnabled', S.normEnabled ? '1' : '0'); } catch (err) { }

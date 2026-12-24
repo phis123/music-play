@@ -25,6 +25,7 @@ import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -75,6 +76,10 @@ final class BridgeStorage {
 
     /** 缓存已规范化的白名单根目录路径（在 setRootDir 时失效），避免每次桥调用重复 getCanonicalFile */
     private volatile List<String> cachedRootPaths = null;
+
+    /** 私有歌词按去扩展名基名建立的懒加载内存索引：base -> Set<lrc文件名> */
+    private final Object lyricIndexLock = new Object();
+    private Map<String, Set<String>> lyricBaseIndex = null;
 
     BridgeStorage(Activity act, SharedPreferences sp, BridgeNet.JsEval js) {
         this.act = act;
@@ -567,19 +572,84 @@ final class BridgeStorage {
         }
     }
 
+    private static String extractLyricBase(String audioPath) {
+        if (audioPath == null || audioPath.isEmpty()) return "";
+        int slash = audioPath.lastIndexOf('/');
+        String fileName = slash >= 0 ? audioPath.substring(slash + 1) : audioPath;
+        return fileName.replaceAll("\\.[^.]+$", "");
+    }
+
+    private Map<String, Set<String>> ensureLyricBaseIndexLocked() {
+        if (lyricBaseIndex != null) return lyricBaseIndex;
+        Map<String, Set<String>> index = new HashMap<String, Set<String>>();
+        try {
+            Map<String, ?> all = sp != null ? sp.getAll() : null;
+            if (all != null) {
+                for (Map.Entry<String, ?> entry : all.entrySet()) {
+                    String k = entry.getKey();
+                    Object v = entry.getValue();
+                    if (k == null || !k.startsWith("lrcpath:") || !(v instanceof String)) continue;
+                    String fileName = k.substring("lrcpath:".length());
+                    String saved = (String) v;
+                    if (fileName.isEmpty() || saved.isEmpty()) continue;
+                    String sb = extractLyricBase(saved);
+                    if (sb.isEmpty()) continue;
+                    Set<String> set = index.get(sb);
+                    if (set == null) {
+                        set = new LinkedHashSet<String>();
+                        index.put(sb, set);
+                    }
+                    set.add(fileName);
+                }
+            }
+        } catch (Exception ignored) { }
+        lyricBaseIndex = index;
+        return index;
+    }
+
+    private void indexRemoveFileLocked(String base, String fileName) {
+        if (lyricBaseIndex == null || base == null || base.isEmpty() || fileName == null || fileName.isEmpty()) return;
+        Set<String> set = lyricBaseIndex.get(base);
+        if (set != null) {
+            set.remove(fileName);
+            if (set.isEmpty()) lyricBaseIndex.remove(base);
+        }
+    }
+
+    private void indexPutFileLocked(String base, String fileName) {
+        if (lyricBaseIndex == null || base == null || base.isEmpty() || fileName == null || fileName.isEmpty()) return;
+        Set<String> set = lyricBaseIndex.get(base);
+        if (set == null) {
+            set = new LinkedHashSet<String>();
+            lyricBaseIndex.put(base, set);
+        }
+        set.add(fileName);
+    }
+
     boolean saveLyric(String audioPath, String text) {
         try {
             File dir = new File(act.getExternalFilesDir(null), "lyrics");
             if (!dir.exists()) dir.mkdirs();
             String key = Integer.toHexString(audioPath.hashCode());
             File f = new File(dir, key + ".lrc");
+            String fileName = f.getName();
+            String prevSaved = sp.getString("lrcpath:" + fileName, "");
             FileOutputStream fo = new FileOutputStream(f);
             try {
                 fo.write(text.getBytes("UTF-8"));
             } finally {
                 try { fo.close(); } catch (Exception ignored) { }
             }
-            sp.edit().putString("lrcpath:" + f.getName(), audioPath).apply();
+            sp.edit().putString("lrcpath:" + fileName, audioPath).apply();
+            synchronized (lyricIndexLock) {
+                if (lyricBaseIndex != null) {
+                    if (prevSaved != null && !prevSaved.isEmpty()) {
+                        String oldBase = extractLyricBase(prevSaved);
+                        indexRemoveFileLocked(oldBase, fileName);
+                    }
+                    indexPutFileLocked(extractLyricBase(audioPath), fileName);
+                }
+            }
             return true;
         } catch (Exception e) {
             return false;
@@ -587,17 +657,29 @@ final class BridgeStorage {
     }
 
     String loadLyricByBase(String audioPath) {
+        if (audioPath == null || audioPath.isEmpty()) return null;
         try {
             File dir = new File(act.getExternalFilesDir(null), "lyrics");
             if (!dir.exists()) return null;
-            String base = audioPath.substring(audioPath.lastIndexOf('/') + 1).replaceAll("\\.[^.]+$", "");
-            File[] files = dir.listFiles();
-            if (files == null) return null;
-            for (File f : files) {
-                String saved = sp.getString("lrcpath:" + f.getName(), "");
-                if (saved.isEmpty()) continue;
-                String sb = saved.substring(saved.lastIndexOf('/') + 1).replaceAll("\\.[^.]+$", "");
-                if (sb.equals(base)) return readText(f.getAbsolutePath());
+            String base = extractLyricBase(audioPath);
+            if (base.isEmpty()) return null;
+            List<String> candidates;
+            synchronized (lyricIndexLock) {
+                Map<String, Set<String>> index = ensureLyricBaseIndexLocked();
+                Set<String> set = index.get(base);
+                if (set == null || set.isEmpty()) return null;
+                candidates = new ArrayList<String>(set);
+            }
+            for (String fileName : candidates) {
+                File f = new File(dir, fileName);
+                if (f.isFile()) {
+                    String txt = readText(f.getAbsolutePath());
+                    if (txt != null) return txt;
+                } else if (!f.exists()) {
+                    synchronized (lyricIndexLock) {
+                        indexRemoveFileLocked(base, fileName);
+                    }
+                }
             }
             return null;
         } catch (Exception e) {
@@ -626,24 +708,31 @@ final class BridgeStorage {
             String key = Integer.toHexString(audioPath.hashCode());
             SharedPreferences.Editor ed = sp.edit();
             File exact = new File(dir, key + ".lrc");
+            String exactName = exact.getName();
+            String exactPrev = sp.getString("lrcpath:" + exactName, "");
             if (exact.exists()) exact.delete();
-            ed.remove("lrcpath:" + exact.getName());
+            ed.remove("lrcpath:" + exactName);
 
-            int slash = audioPath.lastIndexOf('/');
-            String fileName = slash >= 0 ? audioPath.substring(slash + 1) : audioPath;
-            String base = fileName.replaceAll("\\.[^.]+$", "");
-            File[] files = dir.listFiles();
-            if (files != null && !base.isEmpty()) {
-                for (File f : files) {
-                    String saved = sp.getString("lrcpath:" + f.getName(), "");
-                    if (saved.isEmpty()) continue;
-                    int sSlash = saved.lastIndexOf('/');
-                    String sf = sSlash >= 0 ? saved.substring(sSlash + 1) : saved;
-                    String sb = sf.replaceAll("\\.[^.]+$", "");
-                    if (sb.equals(base)) {
-                        f.delete();
-                        ed.remove("lrcpath:" + f.getName());
+            String base = extractLyricBase(audioPath);
+            List<String> toDelete = null;
+            synchronized (lyricIndexLock) {
+                Map<String, Set<String>> index = ensureLyricBaseIndexLocked();
+                if (exactPrev != null && !exactPrev.isEmpty()) {
+                    indexRemoveFileLocked(extractLyricBase(exactPrev), exactName);
+                }
+                if (!base.isEmpty()) {
+                    Set<String> matched = index.remove(base);
+                    if (matched != null && !matched.isEmpty()) {
+                        toDelete = new ArrayList<String>(matched);
                     }
+                }
+            }
+            if (toDelete != null) {
+                for (String fileName : toDelete) {
+                    if (exactName.equals(fileName)) continue;
+                    File f = new File(dir, fileName);
+                    if (f.exists()) f.delete();
+                    ed.remove("lrcpath:" + fileName);
                 }
             }
             ed.apply();

@@ -12,6 +12,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -42,6 +43,7 @@ final class Mp3LoudnessEstimator {
     private static final String CACHE_FILE = "loudness-cache-v1.json";
     private static final String JOURNAL_FILE = "loudness-cache-v1.ndjson";
     private static final int JOURNAL_COMPACT_THRESHOLD = 500;
+    private static final int JOURNAL_FLUSH_BATCH_SIZE = 25;
 
     private static final double DEFAULT_TARGET_LUFS = -14.0;
     private static final double MIN_AUTO_GAIN_DB = -14.0;
@@ -76,6 +78,9 @@ final class Mp3LoudnessEstimator {
     private final Object loadLock = new Object();
     private final Object ioLock = new Object();
     private volatile ConcurrentHashMap<String, Result> cacheMap = null;
+    private final ConcurrentHashMap<String, Result> validatedPathCache = new ConcurrentHashMap<>();
+    private final ByteArrayOutputStream pendingJournalBuf = new ByteArrayOutputStream(4096);
+    private int pendingJournalCount = 0;
     private final AtomicInteger journalEntries = new AtomicInteger(0);
 
     private final Object queueLock = new Object();
@@ -131,15 +136,21 @@ final class Mp3LoudnessEstimator {
                 try {
                     Result r = getOrMeasureBlocking(prioPath);
                     if (r != null && jsEval != null && !workerShutdown) {
+                        int cachedCount = ensureCacheLoaded().size();
                         jsEval.eval("window.onLoudnessReady&&window.onLoudnessReady("
                                 + JSONObject.quote(prioPath) + ","
-                                + r.lufs + "," + r.peakDb + "," + r.gainDb + ")");
+                                + r.lufs + "," + r.peakDb + "," + r.gainDb + "," + cachedCount + ")");
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "按需 LUFS 测算失败: " + prioPath, t);
                 } finally {
+                    boolean idle;
                     synchronized (queueLock) {
                         pendingPrio.remove(prioPath);
+                        idle = prioQueue.isEmpty() && batchQueue.isEmpty();
+                    }
+                    if (idle) {
+                        flushJournal();
                     }
                 }
                 continue;
@@ -155,9 +166,10 @@ final class Mp3LoudnessEstimator {
                     Result r = getOrMeasureBlocking(batchPath);
                     ok = (r != null);
                     if (ok && jsEval != null && !workerShutdown) {
+                        int cachedCount = ensureCacheLoaded().size();
                         jsEval.eval("window.onLoudnessReady&&window.onLoudnessReady("
                                 + JSONObject.quote(batchPath) + ","
-                                + r.lufs + "," + r.peakDb + "," + r.gainDb + ")");
+                                + r.lufs + "," + r.peakDb + "," + r.gainDb + "," + cachedCount + ")");
                     }
                 } catch (Throwable t) {
                     Log.w(TAG, "批量 LUFS 测算失败: " + batchPath, t);
@@ -243,9 +255,10 @@ final class Mp3LoudnessEstimator {
         Result cached = lookupCached(path);
         if (cached != null) {
             if (jsEval != null) {
+                int cachedCount = ensureCacheLoaded().size();
                 jsEval.eval("window.onLoudnessReady&&window.onLoudnessReady("
                         + JSONObject.quote(path) + ","
-                        + cached.lufs + "," + cached.peakDb + "," + cached.gainDb + ")");
+                        + cached.lufs + "," + cached.peakDb + "," + cached.gainDb + "," + cachedCount + ")");
             }
             return;
         }
@@ -306,6 +319,9 @@ final class Mp3LoudnessEstimator {
             synchronized (ioLock) {
                 if (cacheMap != null) cacheMap.clear();
                 else cacheMap = new ConcurrentHashMap<>();
+                validatedPathCache.clear();
+                pendingJournalBuf.reset();
+                pendingJournalCount = 0;
                 journalEntries.set(0);
                 deleteQuietly(new File(ctx.getFilesDir(), CACHE_FILE));
                 deleteQuietly(new File(ctx.getFilesDir(), JOURNAL_FILE));
@@ -422,23 +438,38 @@ final class Mp3LoudnessEstimator {
         return f.getAbsolutePath() + "|" + f.length() + "|" + f.lastModified();
     }
 
-    private Result lookupCached(String path) {
+    Result lookupCached(String path) {
         if (path == null || path.isEmpty()) return null;
+        Result fast = validatedPathCache.get(path);
+        if (fast != null) return fast;
         File f = new File(path);
         if (!storage.isInsideAllowedRoot(f) || !f.isFile()) return null;
-        return ensureCacheLoaded().get(cacheKey(f));
+        Result res = ensureCacheLoaded().get(cacheKey(f));
+        if (res != null) {
+            validatedPathCache.put(path, res);
+        }
+        return res;
     }
 
     private void putCache(File f, Result res) {
+        putCache(f != null ? f.getAbsolutePath() : null, f, res);
+    }
+
+    private void putCache(String originalPath, File f, Result res) {
         if (f == null || res == null) return;
         if (Float.isNaN(res.lufs) || Float.isInfinite(res.lufs)
                 || Float.isNaN(res.gainDb) || Float.isInfinite(res.gainDb)) return;
         String key = cacheKey(f);
         ensureCacheLoaded().put(key, res);
+        String abs = f.getAbsolutePath();
+        validatedPathCache.put(abs, res);
+        if (originalPath != null && !originalPath.isEmpty() && !originalPath.equals(abs)) {
+            validatedPathCache.put(originalPath, res);
+        }
         appendJournalEntry(key, res);
     }
 
-    private void appendJournalEntry(String key, Result res) {
+    void appendJournalEntry(String key, Result res) {
         byte[] lineBytes;
         try {
             JSONObject rec = new JSONObject();
@@ -453,19 +484,15 @@ final class Mp3LoudnessEstimator {
         }
         int count;
         synchronized (ioLock) {
-            File dir = ctx.getFilesDir();
-            if (dir != null && !dir.exists()) dir.mkdirs();
-            File journal = new File(dir, JOURNAL_FILE);
-            FileOutputStream fos = null;
             try {
-                fos = new FileOutputStream(journal, true);
-                fos.write(lineBytes);
-                fos.flush();
+                pendingJournalBuf.write(lineBytes);
+                pendingJournalCount++;
                 count = journalEntries.incrementAndGet();
+                if (pendingJournalCount >= JOURNAL_FLUSH_BATCH_SIZE) {
+                    flushJournalLocked();
+                }
             } catch (Throwable ignored) {
                 return;
-            } finally {
-                if (fos != null) try { fos.close(); } catch (Throwable ignored2) { }
             }
         }
         if (count >= JOURNAL_COMPACT_THRESHOLD) {
@@ -473,14 +500,44 @@ final class Mp3LoudnessEstimator {
         }
     }
 
+    void flushJournal() {
+        synchronized (ioLock) {
+            flushJournalLocked();
+        }
+    }
+
+    private void flushJournalLocked() {
+        if (pendingJournalCount <= 0 || pendingJournalBuf.size() == 0) {
+            pendingJournalCount = 0;
+            return;
+        }
+        File dir = ctx.getFilesDir();
+        if (dir != null && !dir.exists()) dir.mkdirs();
+        File journal = new File(dir, JOURNAL_FILE);
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(journal, true);
+            pendingJournalBuf.writeTo(fos);
+            fos.flush();
+            pendingJournalBuf.reset();
+            pendingJournalCount = 0;
+        } catch (Throwable ignored) {
+        } finally {
+            if (fos != null) try { fos.close(); } catch (Throwable ignored2) { }
+        }
+    }
+
     private void compactCache(boolean force) {
         synchronized (ioLock) {
             ConcurrentHashMap<String, Result> map = cacheMap;
-            if (map == null) return;
+            if (map == null) {
+                flushJournalLocked();
+                return;
+            }
             File dir = ctx.getFilesDir();
             File journal = new File(dir, JOURNAL_FILE);
             if (!force && journalEntries.get() < JOURNAL_COMPACT_THRESHOLD) return;
-            if (journalEntries.get() == 0 && !journal.exists()) return;
+            if (journalEntries.get() == 0 && pendingJournalCount == 0 && !journal.exists()) return;
             if (dir != null && !dir.exists()) dir.mkdirs();
             JSONObject snapshot = new JSONObject();
             try {
@@ -494,6 +551,7 @@ final class Mp3LoudnessEstimator {
                     snapshot.put(entry.getKey(), o);
                 }
             } catch (Throwable ignored) {
+                flushJournalLocked();
                 return;
             }
             File target = new File(dir, CACHE_FILE);
@@ -509,10 +567,13 @@ final class Mp3LoudnessEstimator {
                     throw new java.io.IOException("rename 失败");
                 }
                 deleteQuietly(journal);
+                pendingJournalBuf.reset();
+                pendingJournalCount = 0;
                 journalEntries.set(0);
             } catch (Throwable ignored) {
                 if (fos != null) try { fos.close(); } catch (Throwable ignored2) { }
                 deleteQuietly(tmp);
+                flushJournalLocked();
             }
         }
     }
@@ -523,7 +584,7 @@ final class Mp3LoudnessEstimator {
         File f = new File(path);
         if (!storage.isInsideAllowedRoot(f) || !f.isFile() || f.length() < 512) return null;
         Result measured = measureFile(f);
-        if (measured != null) putCache(f, measured);
+        if (measured != null) putCache(path, f, measured);
         return measured;
     }
 
