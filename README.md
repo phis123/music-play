@@ -1,6 +1,6 @@
 # music-play
 
-**v1.0.20 · 正式版**
+**v1.0.21 · 正式版**
 
 一个专注**双语歌词**的本地音乐播放器——原文一行、译文一行，跟着播放平滑滚动。支持 Windows 桌面端（Electron 45）与 Android 移动端（原生 Java + WebView）。
 
@@ -30,7 +30,7 @@ I can't be helped because I love to play the victim
 <堕落天使手持剪刀狂奔，剪断我的三根手指>
 ```
 
-## 功能特性（v1.0.20）
+## 功能特性（v1.0.21）
 
 - **本地曲库管理**：递归扫描音频目录，支持 `mp3 / flac / wav / m4a / ogg / aac / opus`，自动记忆自定义音乐目录；增量扫描缓存（`scan-cache.json`）+ 封面缩略图 LRU，数百首曲库秒开；支持侧车 `<base>.meta.json` 持久化元信息，跨重装/拷机不丢歌手与封面
 - **播放控制与队列**：顺序循环 / 单曲循环 / 随机播放，内置可视化播放队列抽屉（当前曲目动态声波指示、插队「下一首播放」、移除与清空）；桌面端顶栏支持全局搜索（`Ctrl+K`）与三档响应式侧栏（`960px` 窄屏收起为 `68px` 图标栏），防碰撞三列播放栏与音量悬停桥接
@@ -55,9 +55,17 @@ I can't be helped because I love to play the victim
   - 纯 SDK 34 Edge-to-Edge 透明状态栏与导航栏，`WindowInsets` 自动注入 `--safe-top / --safe-bottom` 并随主题动态同步深浅色图标
   - 通知栏与 MediaSession（Android 13+ / MagicOS / 旧版同步）五键联动：`[喜欢 | 上一首 | 播放/暂停 | 下一首 | 词]`
   - 桌面悬浮歌词支持三态循环（关 → 开 → 锁定穿透 `词🔒` → 关，`FLAG_NOT_TOUCHABLE`），未锁定时轻点弹出锁/关迷你条
-- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、双端强制 HTTPS 与 DNS IP 绑定防 SSRF/重绑定、Android 播放 URL 与本地路径白名单、WebView 导航白名单与 CSP、播放次数数值强转与渲染转义；**244 项单元测试**（含 Android JVM 单测）+ 语法检查 + 共享资产守门 + GitHub Actions CI
+- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、双端强制 HTTPS 与 DNS IP 绑定防 SSRF/重绑定、Android 播放 URL 与本地路径白名单、WebView 导航白名单与 CSP、播放次数数值强转与渲染转义；**250 项单元测试**（含 Android JVM 单测）+ 语法检查 + 共享资产守门 + GitHub Actions CI
 
 ## 更新记录
+
+### v1.0.21
+- **Android 响度回调行分隔符转义（安全）**：`BridgeNet.safeJsQuote` 改为包级可见，`Mp3LoudnessEstimator` 全部 3 处 `onLoudnessReady` JS 回调统一转义 `\u2028` / `\u2029`
+- **桌面端排序与分片挂载优化**：`lib/library-scan.js`、`renderer/js/core/state.js`、`renderer/js/views/lists.js` 复用模块级 `Intl.Collator`；`observeCovers(rootEl, fromChildIndex)` 支持增量扫描，列表与体检分片追加时不再重复扫描已挂载行
+- **Android 侧车 `.meta.json` 解析缓存**：`AudioStore` 新增按 `(size|mtimeNs)` 校验的 `sidecarMetaCache`（LRU 上限 4096），避免每次扫库重读重解析未变更侧车；异常/畸形 JSON 不污染缓存，`clearTagCache` 同步清理
+- **批量导入单遍统计与进度节流**：双端 `import.js` 新增单遍计数器（桌面 `computeDeskImportStats` / 移动 `computeMobileImportStats`）并在匹配循环内增量维护 `matchDone`；移动端 `scheduleUpdImpBar` 对高频 `onDownload` 回调做 100ms 前缘+尾缘节流，完成时直调 `updImpBar()` 即时刷盘
+- **移动端播放队列弹层原地修补 DOM**：新增 `patchMobileQueueActive` / `patchMobileQueueMode` / `patchMobileQueueRemove`，切歌、`one -> loop` 模式切换与单行移出不再重建 `dlg.innerHTML`，涉及 `shuffle` 重排或清空末项时自动回退 `refreshOpenSheet()`
+- 严格保留网易云 API 串行限流逻辑不变；新增 `test/stitch-perf-and-security.test.js` 与 `AudioStore` / `safeJsQuote` JVM 回归测试（全量 250/250 通过）
 
 ### v1.0.20
 - **双端播放队列与会话持久化重构（PR #36 / #37 / #38 / #39 / #40 + 摘取 #41 `patchQueueInsert`）**：
@@ -134,9 +142,9 @@ I can't be helped because I love to play the victim
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| Windows 10/11 x64 | `music-play-Setup-1.0.19.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
-| Android 7.0+ | `music-play-1.0.19.apk` | 正式签名包（`versionCode 119`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
-| 源码 | `music-play-src-1.0.19.zip` | 桌面端 + Android 端完整源码（`v1.0.19`） |
+| Windows 10/11 x64 | `music-play-Setup-1.0.21.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
+| Android 7.0+ | `music-play-1.0.21.apk` | 正式签名包（`versionCode 121`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
+| 源码 | `music-play-src-1.0.21.zip` | 桌面端 + Android 端完整源码（`v1.0.21`） |
 
 Android 首次使用请允许「所有文件访问权限」（用于删除 / 写入 `Music/` 目录）与「显示在其他应用上层」（悬浮歌词）；Android 13+ 还需允许通知权限以显示播放控制。
 
@@ -151,7 +159,7 @@ pnpm start
 单元测试与守门检查：
 
 ```bash
-npm test                 # node --test，180 项全绿
+npm test                 # node --test，250 项全绿
 npm run lint:syntax      # 全部 JS/MJS 语法校验
 npm run verify:assets    # 校验双端 UMD 同步副本逐字节一致与页面引用
 ```
