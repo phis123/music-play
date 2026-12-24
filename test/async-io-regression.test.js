@@ -26,17 +26,34 @@ function stripComments(src) {
     .replace(/(^|[^:\\])\/\/[^\n]*/g, '$1')
 }
 
-function stripFlushLoudnessCacheSync(src) {
-  const start = src.indexOf('function flushLoudnessCacheSync()')
-  assert.ok(start >= 0, 'main/library.js 必须保留 flushLoudnessCacheSync（will-quit 同步落盘）')
-  const end = src.indexOf('\nfunction invalidateLoudness(', start)
-  assert.ok(end > start, '应能定位 flushLoudnessCacheSync 结束边界')
-  return src.slice(0, start) + src.slice(end)
+function stripNamedFunction(src, fnName) {
+  const sig = `function ${fnName}()`
+  const start = src.indexOf(sig)
+  assert.ok(start >= 0, `main/library.js 必须保留 ${fnName}（will-quit 同步落盘）`)
+  const open = src.indexOf('{', start)
+  assert.ok(open > start, `应能定位 ${fnName} 函数体起始括号`)
+  let depth = 0
+  for (let i = open; i < src.length; i++) {
+    const ch = src[i]
+    if (ch === '{') depth++
+    else if (ch === '}') {
+      depth--
+      if (depth === 0) return src.slice(0, start) + src.slice(i + 1)
+    }
+  }
+  assert.fail(`应能定位 ${fnName} 结束边界`)
+}
+
+function stripAllowedWillQuitSyncFns(src) {
+  return stripNamedFunction(
+    stripNamedFunction(src, 'flushLoudnessCacheSync'),
+    'flushScanCacheSync'
+  )
 }
 
 test('回归守门：主进程异步热路径不得回退同步 fs.*Sync / zlib.*Sync / NodeID3.write', () => {
   const targets = [
-    { rel: 'main/library.js', transform: stripFlushLoudnessCacheSync },
+    { rel: 'main/library.js', transform: stripAllowedWillQuitSyncFns },
     { rel: 'main/net.js' },
     { rel: 'main/diag.js' },
     { rel: 'lib/weapi.js' },
