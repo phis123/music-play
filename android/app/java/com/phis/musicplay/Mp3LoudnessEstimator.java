@@ -77,8 +77,20 @@ final class Mp3LoudnessEstimator {
 
     private final Object loadLock = new Object();
     private final Object ioLock = new Object();
+    private static final class ValidatedEntry {
+        final long size;
+        final long mtime;
+        final Result result;
+
+        ValidatedEntry(long size, long mtime, Result result) {
+            this.size = size;
+            this.mtime = mtime;
+            this.result = result;
+        }
+    }
+
     private volatile ConcurrentHashMap<String, Result> cacheMap = null;
-    private final ConcurrentHashMap<String, Result> validatedPathCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, ValidatedEntry> validatedPathCache = new ConcurrentHashMap<>();
     private final ByteArrayOutputStream pendingJournalBuf = new ByteArrayOutputStream(4096);
     private int pendingJournalCount = 0;
     private final AtomicInteger journalEntries = new AtomicInteger(0);
@@ -440,18 +452,23 @@ final class Mp3LoudnessEstimator {
 
     private Result lookupCached(String path) {
         if (path == null || path.isEmpty()) return null;
-        Result fast = validatedPathCache.get(path);
-        if (fast != null) return fast;
         File f = new File(path);
+        ValidatedEntry fast = validatedPathCache.get(path);
+        if (fast != null) {
+            if (f.isFile() && f.length() == fast.size && f.lastModified() == fast.mtime) {
+                return fast.result;
+            }
+            validatedPathCache.remove(path, fast);
+        }
         if (!storage.isInsideAllowedRoot(f) || !f.isFile()) return null;
         Result res = ensureCacheLoaded().get(cacheKey(f));
         if (res != null) {
-            validatedPathCache.put(path, res);
+            validatedPathCache.put(path, new ValidatedEntry(f.length(), f.lastModified(), res));
         }
         return res;
     }
 
-    private void putCache(File f, Result res) {
+    void putCache(File f, Result res) {
         putCache(f != null ? f.getAbsolutePath() : null, f, res);
     }
 
@@ -461,10 +478,11 @@ final class Mp3LoudnessEstimator {
                 || Float.isNaN(res.gainDb) || Float.isInfinite(res.gainDb)) return;
         String key = cacheKey(f);
         ensureCacheLoaded().put(key, res);
+        ValidatedEntry entry = new ValidatedEntry(f.length(), f.lastModified(), res);
         String abs = f.getAbsolutePath();
-        validatedPathCache.put(abs, res);
+        validatedPathCache.put(abs, entry);
         if (originalPath != null && !originalPath.isEmpty() && !originalPath.equals(abs)) {
-            validatedPathCache.put(originalPath, res);
+            validatedPathCache.put(originalPath, entry);
         }
         appendJournalEntry(key, res);
     }

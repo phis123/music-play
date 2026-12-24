@@ -513,6 +513,24 @@ public class HotPathCacheTest {
     outFos.close();
     assertTrue(est.loudnessInfoJson(outsideFile.getAbsolutePath()).contains("\"measured\":false"), "outside-root path must be rejected");
 
+    // Invalidation check: replacing audio file at same path (size/mtime changed) must invalidate validatedPathCache
+    File replacedFile = new File(musicDir, "replaced.mp3");
+    FileOutputStream repFos1 = new FileOutputStream(replacedFile);
+    repFos1.write(new byte[1024]);
+    repFos1.close();
+    replacedFile.setLastModified(100000L);
+    est.putCache(replacedFile, new Mp3LoudnessEstimator.Result(-12.5f, -0.5f, -1.5f));
+    assertTrue(est.loudnessInfoJson(replacedFile.getAbsolutePath()).contains("\"measured\":true"), "initial cached entry must hit");
+    FileOutputStream repFos2 = new FileOutputStream(replacedFile);
+    repFos2.write(new byte[2048]);
+    repFos2.close();
+    replacedFile.setLastModified(200000L);
+    assertTrue(est.loudnessInfoJson(replacedFile.getAbsolutePath()).contains("\"measured\":false"), "replaced file with new size/mtime must invalidate validatedPathCache");
+    // Re-cache updated entry and verify hit
+    est.putCache(replacedFile, new Mp3LoudnessEstimator.Result(-16.0f, -2.0f, 2.0f));
+    String updatedInfo = est.loudnessInfoJson(replacedFile.getAbsolutePath());
+    assertTrue(updatedInfo.contains("\"measured\":true") && updatedInfo.contains("-16"), "updated entry must cache new loudness");
+
     // ---- 3. Diag: non-blocking write, ordering, rotation, and flush before export/clear ----
     Diag.attach(act);
     Diag.clear(act);
