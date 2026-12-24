@@ -6,6 +6,13 @@
 window.MP = window.MP || {};
 
 /* ---------------- 原生回调 ---------------- */
+function syncOverlayStateFromNative() {
+  try {
+    S.overlayShown = !!(A && typeof A.overlayShown === 'function' && A.overlayShown());
+    S.overlayLocked = S.overlayShown && !!(A && ((typeof A.isOverlayLocked === 'function' && A.isOverlayLocked()) || (typeof A.overlayLocked === 'function' && A.overlayLocked())));
+  } catch (e) { }
+}
+
 window.onTick = function (sec) {
   S.pos = sec;
   const pct = S.dur ? Math.min(100, (sec / S.dur) * 100) : 0;
@@ -22,7 +29,7 @@ window.onTick = function (sec) {
       }
     }
     syncLyric(sec);
-  } else if (S.lyrics.length && A && A.overlayShown && A.overlayShown()) {
+  } else if (S.lyrics.length && S.overlayShown) {
     // 播放页收起但开启了桌面悬浮词时，用二分/游标定位，不触碰 #npLyrics DOM
     const t = sec - S.offset / 1000;
     const idx = typeof findLyricIndex === 'function' ? findLyricIndex(S.lyrics, t, S.lyricIdx) : -1;
@@ -38,12 +45,15 @@ window.onTick = function (sec) {
 };
 
 window.onPlaying = function (dur) {
+  const wasPlaying = !!S.playing;
   S.playing = true;
-  if (dur > 0) {
+  if (dur > 0 && dur !== S.dur) {
     S.dur = dur;
     $('#npDur').textContent = fmt(S.dur);
   }
-  paintPlayIcon();
+  if (!wasPlaying) {
+    paintPlayIcon();
+  }
 };
 
 window.onEnded = function () {
@@ -281,6 +291,7 @@ window.onAppResume = function () {
   // 回前台：若曲库文件数与脏标记均未变化，跳过同步扫描避免切回卡顿
   try {
     grabBridge();
+    syncOverlayStateFromNative();
     if (S.page.name === 'import') {
       render();
     } else if (typeof maybeRefreshLibraryOnResume === 'function') {

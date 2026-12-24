@@ -180,14 +180,19 @@ function enterPreviewMode(title, artist, coverUrl, durSec) {
 
 function exitPreviewMode() { S.previewPath = null; }
 
+let _lastPaintedPlaying = null;
+
 function paintPlayIcon() {
-  document.getElementById('np')?.classList.toggle('playing', !!S.playing);
-  document.querySelector('.np-stage')?.classList.toggle('playing', !!S.playing);
+  const playing = !!S.playing;
+  if (_lastPaintedPlaying === playing) return;
+  _lastPaintedPlaying = playing;
+  document.getElementById('np')?.classList.toggle('playing', playing);
+  document.querySelector('.np-stage')?.classList.toggle('playing', playing);
   const play = '<path d="M7.6 5.15c-.88-.52-1.98.11-1.98 1.13v11.44c0 1.02 1.1 1.65 1.98 1.13l9.78-5.72c.86-.5.86-1.76 0-2.26L7.6 5.15Z"/>';
   const pause = '<rect x="6" y="4.75" width="4.5" height="14.5" rx="1.6"/><rect x="13.5" y="4.75" width="4.5" height="14.5" rx="1.6"/>';
-  $('#miniIcon').innerHTML = S.playing ? pause : play;
-  $('#npIcon').innerHTML = S.playing ? pause : play;
-  document.querySelectorAll('.eq-bars').forEach((el) => el.classList.toggle('paused', !S.playing));
+  $('#miniIcon').innerHTML = playing ? pause : play;
+  $('#npIcon').innerHTML = playing ? pause : play;
+  document.querySelectorAll('.eq-bars').forEach((el) => el.classList.toggle('paused', !playing));
 }
 
 function togglePlayPause() {

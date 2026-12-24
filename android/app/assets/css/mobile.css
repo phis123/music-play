@@ -302,9 +302,14 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
   display: flex; flex-direction: column;
   padding: calc(var(--safe-top, var(--safe-t)) + 8px) 20px calc(var(--safe-bottom, var(--safe-b)) + 18px);
   background: #0C1018; color: #f4f5f8; overflow: hidden; isolation: isolate;
-  transition: transform 0.28s var(--ease-out), opacity 0.24s var(--ease-out);
+  visibility: visible;
+  transition: transform 0.28s var(--ease-out), opacity 0.24s var(--ease-out), visibility 0s linear 0s;
 }
-.np.hidden { display: flex !important; pointer-events: none; opacity: 0; transform: translateY(100%); }
+.np.hidden {
+  display: flex !important; pointer-events: none; opacity: 0; transform: translateY(100%);
+  visibility: hidden; will-change: auto;
+  transition: transform 0.28s var(--ease-out), opacity 0.24s var(--ease-out), visibility 0s linear 0.28s;
+}
 .np-bg {
   position: absolute; inset: -16%;
   background-color: #0E131F;
@@ -313,6 +318,11 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
   transform: scale(1.18); opacity: 0.90; pointer-events: none; z-index: 0;
   will-change: transform;
   transition: background-image 650ms ease;
+}
+.np.hidden .np-bg {
+  visibility: hidden;
+  will-change: auto;
+  transition: background-image 650ms ease, visibility 0s linear 0.28s;
 }
 .np-veil {
   position: absolute; inset: 0;
@@ -364,6 +374,7 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
 .np-needle-svg { display: block; width: 100%; height: 100%; overflow: visible; }
 #np.playing .np-needle,
 .np-stage.playing .np-needle { transform: rotate(-19deg); }
+.np.hidden .np-needle { will-change: auto; }
 .np-vinyl-halo {
   position: relative;
   width: var(--vinyl-size); height: var(--vinyl-size);
@@ -392,6 +403,13 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
 }
 #np.playing .np-vinyl-disc,
 .np-stage.playing .np-vinyl-disc { animation-play-state: running; }
+#np.hidden .np-vinyl-disc,
+#np.mode-lyrics .np-vinyl-disc,
+.np.hidden .np-vinyl-disc,
+.np.mode-lyrics .np-vinyl-disc {
+  animation-play-state: paused;
+  will-change: auto;
+}
 @keyframes npVinylSpin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }

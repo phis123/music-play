@@ -278,6 +278,8 @@ function sheetHtml() {
     const offSec = ((S.offset || 0) / 1000).toFixed(1);
     const floatShown = !!(A && A.overlayShown && A.overlayShown());
     const floatLocked = floatShown && !!(A && ((A.isOverlayLocked && A.isOverlayLocked()) || (A.overlayLocked && A.overlayLocked())));
+    S.overlayShown = floatShown;
+    S.overlayLocked = floatLocked;
     const floatSwatches = ['#ffffff', '#e53945', '#4da3ff', '#ffd54a', '#4ade80', '#ff8ad4', '#c084fc'];
     return `<div class="sheet">
       <div class="sheet-head-row">
