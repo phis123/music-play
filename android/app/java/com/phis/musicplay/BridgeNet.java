@@ -54,6 +54,10 @@ final class BridgeNet {
             "netease.com",
     };
 
+    private static final String[] ALLOWED_AUDIO_EXTS = {
+            ".mp3", ".flac", ".m4a", ".wav", ".ogg", ".aac", ".opus", ".wma", ".ape"
+    };
+
     interface JsEval {
         void eval(String code);
     }
@@ -630,8 +634,8 @@ final class BridgeNet {
             File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
             if (!dir.exists()) dir.mkdirs();
             String safe = sanitizeFileName(fileName, true);
-            File out = new File(dir, safe);
-            tmp = new File(dir, safe + ".downloading");
+            File out = resolveSafeChildFile(dir, safe);
+            tmp = resolveSafeChildFile(dir, safe + ".downloading");
             c = openAllowedConn(url, "GET", null, null, 15000, 30000);
             validateAudioResponse(c);
             long total = c.getContentLengthLong();
@@ -694,11 +698,13 @@ final class BridgeNet {
                 public void run() {
                     String safe = sanitizeFileName(fileName, false);
                     File dir = AudioStore.pickWritableDir(act);
-                    File out = new File(dir, safe);
-                    File tmp = new File(dir, safe + ".downloading");
+                    File out = null;
+                    File tmp = null;
                     long got = 0;
                     long total = 0;
                     try {
+                        out = resolveSafeChildFile(dir, safe);
+                        tmp = resolveSafeChildFile(dir, safe + ".downloading");
                         for (int attempt = 0; attempt < 2; attempt++) {
                             got = 0;
                             total = 0;
@@ -714,8 +720,8 @@ final class BridgeNet {
                                     fos = new FileOutputStream(tmp);
                                 } catch (Exception we) {
                                     dir = AudioStore.privateDir(act);
-                                    out = new File(dir, safe);
-                                    tmp = new File(dir, safe + ".downloading");
+                                    out = resolveSafeChildFile(dir, safe);
+                                    tmp = resolveSafeChildFile(dir, safe + ".downloading");
                                     fos = new FileOutputStream(tmp);
                                 }
                                 byte[] buf = new byte[65536];
@@ -753,7 +759,7 @@ final class BridgeNet {
                                 if (fos != null) try { fos.close(); } catch (Exception ignored) { }
                                 if (is != null) try { is.close(); } catch (Exception ignored) { }
                                 if (c != null) try { c.disconnect(); } catch (Exception ignored) { }
-                                try { if (tmp.exists()) tmp.delete(); } catch (Exception ignored) { }
+                                try { if (tmp != null && tmp.exists()) tmp.delete(); } catch (Exception ignored) { }
                                 if (attempt >= 1) throw e1;
                                 try { Thread.sleep(800); } catch (InterruptedException ignored) { }
                             }
@@ -779,20 +785,94 @@ final class BridgeNet {
         }
     }
 
-    private static String sanitizeFileName(String fileName, boolean clampLength) {
-        String safe = String.valueOf(fileName).replaceAll("[\\\\/:*?\"<>|]", "_");
-        if (clampLength && safe.length() > 100) {
-            int dot = safe.lastIndexOf('.');
-            safe = dot > 0 ? safe.substring(0, 96) + safe.substring(dot) : safe.substring(0, 100);
+    private static boolean isAllowedAudioExt(String ext) {
+        if (ext == null || ext.isEmpty()) return false;
+        String lower = ext.toLowerCase(Locale.ROOT);
+        for (String allowed : ALLOWED_AUDIO_EXTS) {
+            if (allowed.equals(lower)) return true;
         }
-        return safe;
+        return false;
     }
 
-    private static void writeSidecarLrc(File dir, String safeAudioName, String lrcText) throws IOException {
+    private static String stripTrailingDotsAndSpace(String s) {
+        int end = s.length();
+        while (end > 0 && (s.charAt(end - 1) == '.' || Character.isWhitespace(s.charAt(end - 1)))) {
+            end--;
+        }
+        return s.substring(0, end);
+    }
+
+    private static String stripEdgeDotsAndSpace(String s) {
+        int start = 0;
+        int end = s.length();
+        while (start < end && (s.charAt(start) == '.' || Character.isWhitespace(s.charAt(start)))) {
+            start++;
+        }
+        while (end > start && (s.charAt(end - 1) == '.' || Character.isWhitespace(s.charAt(end - 1)))) {
+            end--;
+        }
+        return s.substring(start, end);
+    }
+
+    static String sanitizeFileName(String fileName, boolean clampLength) {
+        String safe = fileName == null ? "" : fileName;
+        safe = safe.replaceAll("[\\u0000-\\u001F\\u007F]", "");
+        safe = safe.replaceAll("[\\\\/:*?\"<>|]", "_");
+        safe = stripTrailingDotsAndSpace(safe.trim());
+
+        String stem = safe;
+        String ext = ".mp3";
+        int dot = safe.lastIndexOf('.');
+        if (dot >= 0) {
+            String candidateExt = safe.substring(dot);
+            if (isAllowedAudioExt(candidateExt)) {
+                stem = safe.substring(0, dot);
+                ext = candidateExt;
+            }
+        }
+
+        stem = stripEdgeDotsAndSpace(stem);
+        if (stem.isEmpty()) {
+            stem = "download";
+        }
+
+        if (clampLength && stem.length() + ext.length() > 100) {
+            int maxStemLen = Math.max(1, 100 - ext.length());
+            if (stem.length() > maxStemLen) {
+                stem = stripEdgeDotsAndSpace(stem.substring(0, maxStemLen));
+                if (stem.isEmpty()) {
+                    stem = "download";
+                }
+            }
+        }
+        return stem + ext;
+    }
+
+    static File resolveSafeChildFile(File dir, String childName) throws IOException {
+        if (dir == null || childName == null || childName.isEmpty() || childName.indexOf('\0') >= 0) {
+            throw new IOException("非法下载路径");
+        }
+        String canonDir = PlaybackPathGuard.resolveCanonicalPath(dir);
+        File candidate = new File(dir, childName);
+        String canonCandidate = PlaybackPathGuard.resolveCanonicalPath(candidate);
+        if (canonCandidate.equals(canonDir)
+                || !PlaybackPathGuard.isInsideCanonicalRoots(candidate, Collections.singletonList(canonDir))) {
+            throw new IOException("下载路径越界，已拒绝写入");
+        }
+        return candidate;
+    }
+
+    static void writeSidecarLrc(File dir, String safeAudioName, String lrcText) throws IOException {
         if (lrcText == null || lrcText.length() == 0) return;
+        if (safeAudioName == null || safeAudioName.isEmpty()) {
+            throw new IOException("非法歌词文件名");
+        }
         String baseName = safeAudioName.replaceAll("\\.[^.]+$", "");
-        File lrc = new File(dir, baseName + ".lrc");
-        File tmp = new File(dir, baseName + ".lrc.tmp");
+        if (baseName.isEmpty() || ".".equals(baseName) || "..".equals(baseName)) {
+            throw new IOException("非法歌词文件名");
+        }
+        File lrc = resolveSafeChildFile(dir, baseName + ".lrc");
+        File tmp = resolveSafeChildFile(dir, baseName + ".lrc.tmp");
         FileOutputStream lf = new FileOutputStream(tmp);
         try {
             lf.write(lrcText.getBytes("UTF-8"));
