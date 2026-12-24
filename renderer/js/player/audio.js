@@ -1,7 +1,7 @@
 /**
  * player/audio.js — WebAudio 音量平衡管线（ITU-R BS.1770-4 LUFS 测算 + 透明防削波限幅器）
  */
-import { $, audio, cleanTitle } from '../core/dom.js'
+import { $, audio, cleanTitle, toAudioProtocolUrl } from '../core/dom.js'
 import { getTrackByPath, state } from '../core/state.js'
 import { getUserTrackGain } from '../core/store.js'
 import { finishTask, startTask, stepTask } from '../core/task.js'
@@ -17,11 +17,16 @@ export let _compNode = null
 
 let _decodeCtx = null
 const _inFlightLoudness = new Map()
+const _inFlightControllers = new Map()
+const _inFlightLeadSilence = new Map()
+const _leadSilenceCache = new Map()
+const LEAD_SILENCE_CACHE_LIMIT = 128
+const BULK_LOUDNESS_CONCURRENCY = 1
 let _bulkScanRunning = false
 let _bulkScanStop = false
 
 
-function getDecodeContext() {
+export function getDecodeContext() {
   if (!_decodeCtx) {
     const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext
     if (OAC) {
@@ -31,6 +36,62 @@ function getDecodeContext() {
     }
   }
   return _decodeCtx
+}
+
+
+export function shouldMeasureLeadSilence(filePath) {
+  if (!filePath) return false
+  return !/\.(?:flac|wav|ape|m4a|ogg|opus)$/i.test(String(filePath))
+}
+
+
+export function computeLeadSilenceFromChannels(channels, sampleRate) {
+  if (!Array.isArray(channels) || !channels.length || !sampleRate) return null
+  const ch0 = channels[0]
+  if (!ch0 || !ch0.length) return null
+  const ch1 = channels.length > 1 ? channels[1] : null
+  const limit = Math.min(ch0.length, Math.floor(sampleRate * 30))
+  const TH = 0.012
+  let i = 0
+  for (; i < limit; i++) {
+    const v = Math.abs(ch0[i]) + (ch1 ? Math.abs(ch1[i]) : 0)
+    if (v > TH) break
+  }
+  return Math.round((i / sampleRate) * 1000)
+}
+
+
+export function cacheLeadSilence(filePath, leadMs) {
+  if (!filePath || leadMs == null || !Number.isFinite(leadMs)) return
+  if (_leadSilenceCache.size >= LEAD_SILENCE_CACHE_LIMIT && !_leadSilenceCache.has(filePath)) {
+    const oldest = _leadSilenceCache.keys().next().value
+    if (oldest !== undefined) _leadSilenceCache.delete(oldest)
+  }
+  _leadSilenceCache.set(filePath, leadMs)
+}
+
+
+export function getSharedLeadSilence(filePath) {
+  if (!filePath) return undefined
+  if (_leadSilenceCache.has(filePath)) return _leadSilenceCache.get(filePath)
+  const pending = _inFlightLeadSilence.get(filePath)
+  if (pending) return pending.promise
+  return undefined
+}
+
+
+export function cancelPendingLoudness(exceptPath = '') {
+  for (const [p, entry] of Array.from(_inFlightControllers.entries())) {
+    if (entry.bulk || p === exceptPath) continue
+    _inFlightControllers.delete(p)
+    if (_inFlightLoudness.get(p) === entry.task) _inFlightLoudness.delete(p)
+    const leadEntry = _inFlightLeadSilence.get(p)
+    if (leadEntry && leadEntry.task === entry.task) {
+      _inFlightLeadSilence.delete(p)
+      leadEntry.resolve(null)
+    }
+    try { entry.controller.abort() } catch { }
+  }
 }
 
 
@@ -82,7 +143,7 @@ export function formatGainInfoText({ autoDb, totalDb, lufs, measured }) {
 }
 
 
-export async function analyzeTrackLoudness(t) {
+export async function analyzeTrackLoudness(t, opts = {}) {
   if (!t || !t.path) return null
   if (t.loudnessMeasured && Number.isFinite(Number(t.gainDb))) {
     return { lufs: t.lufs ?? null, peakDb: t.peakDb ?? null, gainDb: t.gainDb }
@@ -90,42 +151,70 @@ export async function analyzeTrackLoudness(t) {
   const existing = _inFlightLoudness.get(t.path)
   if (existing) return existing
 
+  const wantLeadSilence = shouldMeasureLeadSilence(t.path) && !_leadSilenceCache.has(t.path)
+  let resolveLead = null
+  let leadEntry = null
+  if (wantLeadSilence) {
+    const leadPromise = new Promise((res) => { resolveLead = res })
+    leadEntry = { promise: leadPromise, resolve: resolveLead, task: null }
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  const ctrlEntry = controller ? { controller, bulk: !!opts.bulk, task: null } : null
+
   const task = (async () => {
+    let leadResolved = false
+    const finishLead = (val) => {
+      if (leadResolved || !resolveLead) return
+      leadResolved = true
+      resolveLead(val)
+    }
     try {
-      if (!window.api || typeof window.api.readAudioBytes !== 'function') return null
+      if (typeof fetch !== 'function') return null
       const Lufs = window.MusicPlayLufs
       if (!Lufs || typeof Lufs.measureLufsFromChannelsAsync !== 'function') return null
       const ctx = getDecodeContext()
       if (!ctx) return null
 
-      const bytes = await window.api.readAudioBytes(t.path)
-      if (!bytes || !bytes.byteLength) return null
-      const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+      const res = await fetch(
+        toAudioProtocolUrl(t.path),
+        controller ? { signal: controller.signal } : undefined
+      )
+      if (!res || !res.ok) return null
+      const ab = await res.arrayBuffer()
+      if (!ab || !ab.byteLength) return null
+      if (controller && controller.signal.aborted) return null
       const audioBuf = await ctx.decodeAudioData(ab)
+      if (controller && controller.signal.aborted) return null
       if (!audioBuf || !audioBuf.numberOfChannels || !audioBuf.length) return null
 
       const channels = []
       for (let c = 0; c < audioBuf.numberOfChannels; c++) {
         channels.push(audioBuf.getChannelData(c))
       }
-      const res = await Lufs.measureLufsFromChannelsAsync(channels, audioBuf.sampleRate)
-      if (!res || !Number.isFinite(res.lufs)) return null
+      if (wantLeadSilence) {
+        const leadMs = computeLeadSilenceFromChannels(channels, audioBuf.sampleRate)
+        if (leadMs != null) cacheLeadSilence(t.path, leadMs)
+        finishLead(leadMs)
+      }
+      const lufsRes = await Lufs.measureLufsFromChannelsAsync(channels, audioBuf.sampleRate)
+      if (controller && controller.signal.aborted) return null
+      if (!lufsRes || !Number.isFinite(lufsRes.lufs)) return null
 
       const calc = Lufs.computeGainFromLoudness({
         enabled: true,
         preset: 'standard',
-        lufs: res.lufs,
-        peakDb: res.peakDb,
+        lufs: lufsRes.lufs,
+        peakDb: lufsRes.peakDb,
       })
-      t.lufs = res.lufs
-      t.peakDb = res.peakDb
+      t.lufs = lufsRes.lufs
+      t.peakDb = lufsRes.peakDb
       t.gainDb = calc.autoDb
       t.loudnessMeasured = true
 
-      window.api.saveLoudness?.({
+      window.api?.saveLoudness?.({
         filePath: t.path,
-        lufs: res.lufs,
-        peakDb: res.peakDb,
+        lufs: lufsRes.lufs,
+        peakDb: lufsRes.peakDb,
         gainDb: calc.autoDb,
       }).catch(() => {})
 
@@ -133,15 +222,28 @@ export async function analyzeTrackLoudness(t) {
       if (state.tracks[state.cur] === t) {
         applyCurrentTrackGain()
       }
-      return { lufs: res.lufs, peakDb: res.peakDb, gainDb: calc.autoDb }
+      return { lufs: lufsRes.lufs, peakDb: lufsRes.peakDb, gainDb: calc.autoDb }
     } catch (e) {
-      console.warn('LUFS 测算失败:', t.path, e)
+      if (!(e && e.name === 'AbortError') && !(controller && controller.signal.aborted)) {
+        console.warn('LUFS 测算失败:', t.path, e)
+      }
       return null
     } finally {
-      _inFlightLoudness.delete(t.path)
+      finishLead(null)
+      if (_inFlightLoudness.get(t.path) === task) _inFlightLoudness.delete(t.path)
+      if (ctrlEntry && _inFlightControllers.get(t.path) === ctrlEntry) _inFlightControllers.delete(t.path)
+      if (leadEntry && _inFlightLeadSilence.get(t.path) === leadEntry) _inFlightLeadSilence.delete(t.path)
     }
   })()
 
+  if (ctrlEntry) {
+    ctrlEntry.task = task
+    _inFlightControllers.set(t.path, ctrlEntry)
+  }
+  if (leadEntry) {
+    leadEntry.task = task
+    _inFlightLeadSilence.set(t.path, leadEntry)
+  }
   _inFlightLoudness.set(t.path, task)
   return task
 }
@@ -162,6 +264,12 @@ export function prefetchNextTrackLoudness() {
 
 export function stopLoudnessScan() {
   _bulkScanStop = true
+  for (const [p, entry] of Array.from(_inFlightControllers.entries())) {
+    if (!entry.bulk) continue
+    _inFlightControllers.delete(p)
+    if (_inFlightLoudness.get(p) === entry.task) _inFlightLoudness.delete(p)
+    try { entry.controller.abort() } catch { }
+  }
 }
 
 
@@ -185,7 +293,7 @@ export async function analyzeAllUncachedLoudness() {
   const worker = async () => {
     while (idx < pending.length && !_bulkScanStop) {
       const t = pending[idx++]
-      const res = await analyzeTrackLoudness(t)
+      const res = await analyzeTrackLoudness(t, { bulk: true })
       done++
       if (res) ok++
       stepTask(done, `${cleanTitle(t.title)} (${done}/${pending.length})`)
@@ -193,7 +301,7 @@ export async function analyzeAllUncachedLoudness() {
   }
 
   try {
-    const workers = Array.from({ length: Math.min(2, pending.length) }, () => worker())
+    const workers = Array.from({ length: Math.min(BULK_LOUDNESS_CONCURRENCY, pending.length) }, () => worker())
     await Promise.all(workers)
     const summary = _bulkScanStop
       ? `已停止：本次完成 ${ok}/${done} 首`

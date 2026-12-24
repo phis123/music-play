@@ -86,7 +86,7 @@ const LOUDNESS_CACHE_FILE = 'loudness-cache.json'
 const LOUDNESS_JOURNAL_FILE = 'loudness-cache.ndjson'
 const LOUDNESS_CACHE_VERSION = 1
 const LOUDNESS_JOURNAL_COMPACT_THRESHOLD = 500
-const MAX_AUDIO_DECODE_BYTES = 120 * 1024 * 1024
+const { MAX_AUDIO_DECODE_BYTES } = require('./audio-protocol')
 // 由渲染层“取消”按钮经 'library:scan-cancel' 置位；扫描在每批处理间隙检查。
 let scanCancelRequested = false
 /** 每次扫描的代际号：并发/重叠扫描时旧扫描不会误清新扫描的取消标志 */

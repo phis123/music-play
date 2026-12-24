@@ -46,6 +46,11 @@ export function safeCssUrl(raw) {
 export const toFileUrl = (p) => 'file:///' + String(p).replace(/\\/g, '/').split('/')
   .map((seg, i) => (i === 0 ? seg : encodeURIComponent(seg))).join('/')
 
+export const AUDIO_PROTOCOL_SCHEME = 'music-audio'
+
+export const toAudioProtocolUrl = (p) =>
+  `${AUDIO_PROTOCOL_SCHEME}://local?path=${encodeURIComponent(String(p || ''))}`
+
 export const fmtDur = (sec) => {
   sec = Math.round(sec || 0)
   return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`
