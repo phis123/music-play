@@ -312,6 +312,7 @@ async function loadTrackLyrics(t, myToken) {
 
 export async function playTrack(t, i, opts = {}) {
   if (!t) return
+  if (!state._errorSkipping) state._consecutiveErrors = 0
   const myToken = ++_playToken
   if (_pendingMetaHandler) {
     audio.removeEventListener('loadedmetadata', _pendingMetaHandler)
@@ -323,6 +324,8 @@ export async function playTrack(t, i, opts = {}) {
 
   stopPreview()
   const shouldAutoPlay = opts.autoPlay !== false
+  state._pausedRestoreLoad = !shouldAutoPlay
+  state._expectPlaying = shouldAutoPlay
   if (shouldAutoPlay) incPlayCount(t.path)
   let loudnessPromise = null
   if (state.normEnabled && !t.loudnessMeasured) {

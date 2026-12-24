@@ -128,6 +128,8 @@ function pickNextShuffleIndexMobile() {
 function playAt(list, i) {
   const t = list[i];
   if (!t) return;
+  if (S._errSkipTimer) { clearTimeout(S._errSkipTimer); S._errSkipTimer = null; }
+  S._consecutiveErrors = 0;
   pushRecent(t.path);
   incPlayCount(t.path);
   S.queuePaths = list.map((x) => x.path);
@@ -147,6 +149,10 @@ function playAt(list, i) {
 
 function queueNext(delta, autoEnded) {
   if (!S.queuePaths.length) return;
+  if (!S._errorSkipping) {
+    if (S._errSkipTimer) { clearTimeout(S._errSkipTimer); S._errSkipTimer = null; }
+    S._consecutiveErrors = 0;
+  }
   let i;
   if (autoEnded && S.mode === 'one' && S.cur >= 0) {
     i = S.cur;

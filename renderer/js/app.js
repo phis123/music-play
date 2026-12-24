@@ -464,13 +464,44 @@ export function bindGlobal() {
     syncLyrics(false)
   })
   audio.addEventListener('play', () => {
+    state._pausedRestoreLoad = false
+    state._expectPlaying = true
     setPlayIcon(true)
     document.body.classList.add('mp-playing')
     applyCurrentTrackGain()
   })
-  audio.addEventListener('pause', () => { setPlayIcon(false); document.body.classList.remove('mp-playing') })
+  audio.addEventListener('playing', () => {
+    state._consecutiveErrors = 0
+  })
+  audio.addEventListener('pause', () => {
+    state._expectPlaying = false
+    setPlayIcon(false)
+    document.body.classList.remove('mp-playing')
+  })
   audio.addEventListener('ended', () => {
     stepQueue(1, true)
+  })
+  audio.addEventListener('error', () => {
+    if (!audio.src || state._pausedRestoreLoad || (audio.paused && !state._expectPlaying)) return
+    const qLen = state.queuePaths ? state.queuePaths.length : 0
+    const maxSkips = Math.min(5, qLen - 1)
+    const nextErrCount = (state._consecutiveErrors || 0) + 1
+    if (qLen > 1 && nextErrCount <= maxSkips) {
+      state._consecutiveErrors = nextErrCount
+      state._errorSkipping = true
+      try {
+        stepQueue(1, false)
+      } finally {
+        state._errorSkipping = false
+      }
+      return
+    }
+    state._consecutiveErrors = 0
+    state._expectPlaying = false
+    try { audio.pause() } catch { }
+    setPlayIcon(false)
+    document.body.classList.remove('mp-playing')
+    toast(qLen > 1 ? '连续多首曲目无法播放，已停止' : '当前曲目无法播放')
   })
 
   window.api.onPlayerCmd?.((cmd) => {
