@@ -1,5 +1,5 @@
 /**
- * library/cover.js — 封面 LRU 缓存（COVER_CACHE_MAX=240）、视口懒加载与去重取图队列
+ * library/cover.js — 封面 LRU 缓存（COVER_CACHE_MAX=2000）、视口懒加载、去重取图队列与离屏缩放回写
  */
 import { safeCssUrl } from '../core/dom.js'
 import { state } from '../core/state.js'
@@ -12,9 +12,14 @@ export let coverBusy = 0
 
 export const coverCache = new Map()
 
-export const COVER_CACHE_MAX = 240
+export const COVER_CACHE_MAX = 2000
 
+const COVER_THUMB_MAX_DIM = 160
+const DOWNSCALE_CONCURRENCY = 2
 const _inflightCovers = new Map()
+const _downscaleQ = []
+const _inflightDownscale = new Set()
+let _downscaleBusy = 0
 
 /** 写入封面缓存并做 LRU 淘汰，避免几千首曲库把渲染进程内存吃满 */
 export function cacheCover(path, url) {
@@ -26,6 +31,82 @@ export function cacheCover(path, url) {
     if (first !== undefined) coverCache.delete(first)
   }
   return url
+}
+
+/** 判断主进程返回的 file:// URL 是否为尚未缩略的大尺寸内嵌封面原图 */
+export function isRawCoverCacheUrl(url) {
+  return typeof url === 'string' &&
+    url.startsWith('file://') &&
+    /\/cover-cache\/[^/]+\.raw\.[a-z0-9]+$/i.test(url)
+}
+
+/** 使用 createImageBitmap + OffscreenCanvas 在渲染进程离屏缩放到 160px JPEG */
+export async function downscaleCoverUrl(url, maxDim = COVER_THUMB_MAX_DIM) {
+  if (
+    typeof fetch !== 'function' ||
+    typeof createImageBitmap !== 'function' ||
+    typeof OffscreenCanvas !== 'function'
+  ) {
+    return null
+  }
+  const res = await fetch(url)
+  if (!res || !res.ok) return null
+  const blob = await res.blob()
+  const bmp = await createImageBitmap(blob)
+  try {
+    const srcW = bmp.width || 0
+    const srcH = bmp.height || 0
+    if (srcW <= 0 || srcH <= 0) return null
+    let dstW = srcW
+    let dstH = srcH
+    if (srcW > maxDim || srcH > maxDim) {
+      const scale = maxDim / Math.max(srcW, srcH)
+      dstW = Math.max(1, Math.round(srcW * scale))
+      dstH = Math.max(1, Math.round(srcH * scale))
+    }
+    const canvas = new OffscreenCanvas(dstW, dstH)
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.drawImage(bmp, 0, 0, dstW, dstH)
+    const outBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 })
+    const ab = await outBlob.arrayBuffer()
+    return new Uint8Array(ab)
+  } finally {
+    if (typeof bmp.close === 'function') bmp.close()
+  }
+}
+
+function pumpDownscale() {
+  while (_downscaleBusy < DOWNSCALE_CONCURRENCY && _downscaleQ.length) {
+    const item = _downscaleQ.shift()
+    if (!item) continue
+    _downscaleBusy++
+    ;(async () => {
+      try {
+        const bytes = await downscaleCoverUrl(item.url, COVER_THUMB_MAX_DIM)
+        if (!bytes || !bytes.length) return
+        const api = typeof window !== 'undefined' ? window.api : null
+        if (!api || typeof api.saveCoverThumb !== 'function') return
+        const r = await api.saveCoverThumb({ filePath: item.path, bytes })
+        if (r && r.ok && r.url && coverCache.get(item.path) === item.url) {
+          cacheCover(item.path, r.url)
+        }
+      } catch { /* 离屏缩放或持久化失败时保持原 file:// 缓存地址即可 */ }
+    })().finally(() => {
+      _inflightDownscale.delete(item.path)
+      _downscaleBusy--
+      pumpDownscale()
+    })
+  }
+}
+
+function scheduleDownscale(path, url) {
+  if (!path || !isRawCoverCacheUrl(url) || _inflightDownscale.has(path)) return
+  const api = typeof window !== 'undefined' ? window.api : null
+  if (!api || typeof api.saveCoverThumb !== 'function') return
+  _inflightDownscale.add(path)
+  _downscaleQ.push({ path, url })
+  pumpDownscale()
 }
 
 
@@ -52,6 +133,7 @@ export function pumpCover() {
       for (const w of waiters) {
         if (!w.el || w.el.isConnected) w.apply(url)
       }
+      if (isRawCoverCacheUrl(url)) scheduleDownscale(job.path, url)
     }).catch(() => {
       _inflightCovers.delete(job.path)
     }).finally(finish)
