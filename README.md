@@ -1,6 +1,6 @@
 # music-play
 
-**v1.0.19 · 正式版**
+**v1.0.20 · 正式版**
 
 一个专注**双语歌词**的本地音乐播放器——原文一行、译文一行，跟着播放平滑滚动。支持 Windows 桌面端（Electron 45）与 Android 移动端（原生 Java + WebView）。
 
@@ -30,7 +30,7 @@ I can't be helped because I love to play the victim
 <堕落天使手持剪刀狂奔，剪断我的三根手指>
 ```
 
-## 功能特性（v1.0.19）
+## 功能特性（v1.0.20）
 
 - **本地曲库管理**：递归扫描音频目录，支持 `mp3 / flac / wav / m4a / ogg / aac / opus`，自动记忆自定义音乐目录；增量扫描缓存（`scan-cache.json`）+ 封面缩略图 LRU，数百首曲库秒开；支持侧车 `<base>.meta.json` 持久化元信息，跨重装/拷机不丢歌手与封面
 - **播放控制与队列**：顺序循环 / 单曲循环 / 随机播放，内置可视化播放队列抽屉（当前曲目动态声波指示、插队「下一首播放」、移除与清空）；桌面端顶栏支持全局搜索（`Ctrl+K`）与三档响应式侧栏（`960px` 窄屏收起为 `68px` 图标栏），防碰撞三列播放栏与音量悬停桥接
@@ -55,9 +55,25 @@ I can't be helped because I love to play the victim
   - 纯 SDK 34 Edge-to-Edge 透明状态栏与导航栏，`WindowInsets` 自动注入 `--safe-top / --safe-bottom` 并随主题动态同步深浅色图标
   - 通知栏与 MediaSession（Android 13+ / MagicOS / 旧版同步）五键联动：`[喜欢 | 上一首 | 播放/暂停 | 下一首 | 词]`
   - 桌面悬浮歌词支持三态循环（关 → 开 → 锁定穿透 `词🔒` → 关，`FLAG_NOT_TOUCHABLE`），未锁定时轻点弹出锁/关迷你条
-- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、双端强制 HTTPS 与 DNS IP 绑定防 SSRF/重绑定、Android 播放 URL 与本地路径白名单、WebView 导航白名单与 CSP、播放次数数值强转与渲染转义；**180 项单元测试**（含 Android JVM 单测）+ 语法检查 + 共享资产守门 + GitHub Actions CI
+- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、双端强制 HTTPS 与 DNS IP 绑定防 SSRF/重绑定、Android 播放 URL 与本地路径白名单、WebView 导航白名单与 CSP、播放次数数值强转与渲染转义；**244 项单元测试**（含 Android JVM 单测）+ 语法检查 + 共享资产守门 + GitHub Actions CI
 
 ## 更新记录
+
+### v1.0.20
+- **双端播放队列与会话持久化重构（PR #36 / #37 / #38 / #39 / #40 + 摘取 #41 `patchQueueInsert`）**：
+  - 确定性随机洗牌牌组（`buildShuffleOrder` + `originalQueuePaths`）：切到随机时一次性洗成真实播放队列，所见即所得、切回顺序无损还原、线性 `qPos ± 1` 天然支持插队与响度预取，并消除 Android 双重预洗牌
+  - 新增共享 UMD 队列状态机（`lib/queue-state.js`）：删歌/重扫双表剪枝、单趟有界跳过失效路径防停播
+  - 新增共享 UMD 紧凑会话存储（`lib/session.js`）：公共前缀 + 复目录表压缩、取消 500 首截断、拆分 `:queue / :session / :pos / :origQueue`、超限居中窗口降级与兼容旧版 v1 格式
+  - 双端播放错误有界自动跳歌（最多连跳 5 首，单曲循环不死循环，隔离试听与服务未就绪）；Android 删歌/跳转统一走 `playQueueIndex`（修复暂停态删当前歌误播）；桌面端队列抽屉插队增量 DOM 修补（`patchQueueInsert`）
+- **安全与稳定性加固（PR #28 / #29 / #30）**：
+  - Android `BridgeNet` 下载文件名净化与规范目录 containment（修复 CWE-22）
+  - Android 封面 URL 缓存 / 渲染 / 侧车 `meta.json` 三层强制 `safeCssUrl` 校验
+  - Android 试听音频改经 `BridgeNet`（DNS IP 绑定 + 每跳重定向与 64MB 大小校验）写入私有临时文件后以 `FileDescriptor` 交付 `MediaPlayer`
+- **桌面端 & Android 性能优化（PR #31 / #32 / #33 / #34 / #35）**：
+  - Electron 新增 `music-audio://` 流式特权协议、共享响度与前奏静音解码并移除 250ms 起播等待
+  - 单曲增删/下载/补封面增量维护状态与 `scan-cache.json`，避免全库重扫（5000 首单删提速 218×）
+  - 异步磁盘封面缩略图缓存 + 受控 `cover:readRaw` IPC 离屏缩略（规避 Electron `webSecurity` 下 `fetch('file://')` 失效）
+  - Android Bridge 状态回调合并与隐藏播放页暂停 GPU 图层；热路径歌词索引、增益防抖、负缓存、响度日志批量刷盘（补齐 `size + lastModified` 校验防换源命中旧响度）与异步诊断日志队列
 
 ### v1.0.19
 - **全链路安全加固（PR #18 / #19 / #21 / #22 / #23）**：
