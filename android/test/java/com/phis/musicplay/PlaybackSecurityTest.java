@@ -295,10 +295,151 @@ public class PlaybackSecurityTest {
         f.delete();
     }
 
+    private static boolean hasAllowedAudioExt(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        String[] exts = {".mp3", ".flac", ".m4a", ".wav", ".ogg", ".aac", ".opus", ".wma", ".ape"};
+        for (String ext : exts) {
+            if (lower.endsWith(ext)) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasControlChar(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= 0x1F || c == 0x7F) return true;
+        }
+        return false;
+    }
+
+    private static String repeatChar(char c, int count) {
+        StringBuilder sb = new StringBuilder(count);
+        for (int i = 0; i < count; i++) sb.append(c);
+        return sb.toString();
+    }
+
+    private static void testBridgeNetDownloadFilenameAndContainment() throws Exception {
+        Path base = Files.createTempDirectory("mp-bridgenet-sanitize-test-");
+        try {
+            File musicDir = new File(base.toFile(), "Music/music-play");
+            File outsideDir = new File(base.toFile(), "outside");
+            assertTrue(musicDir.mkdirs(), "create musicDir");
+            assertTrue(outsideDir.mkdirs(), "create outsideDir");
+            String canonMusicDir = PlaybackPathGuard.resolveCanonicalPath(musicDir);
+            List<String> roots = Collections.singletonList(canonMusicDir);
+
+            // 1) Unsafe/malicious/edge filenames must normalize into safe direct audio children inside musicDir
+            String[] unsafeInputs = new String[]{
+                    null,
+                    "",
+                    "   ",
+                    ".",
+                    "..",
+                    "...",
+                    " . . ",
+                    ".nomedia",
+                    ".mp3",
+                    "..mp3",
+                    "...mp3",
+                    "track\0name.mp3",
+                    "track\r\n\tname.mp3",
+                    "test.meta.json",
+                    "../escape.mp3",
+                    "..\\escape.mp3",
+                    "a/b\\c:d*e?f\"g<h>i|j.mp3",
+                    repeatChar('a', 140) + ".mp3",
+                    repeatChar('b', 140) + ".flac",
+                    "a." + repeatChar('c', 120),
+                    "a" + repeatChar('.', 95) + "b.flac",
+            };
+
+            for (boolean clamp : new boolean[]{true, false}) {
+                for (String raw : unsafeInputs) {
+                    String safe = BridgeNet.sanitizeFileName(raw, clamp);
+                    assertTrue(safe != null && !safe.isEmpty(), "safe name non-empty for: " + raw);
+                    assertFalse(safe.startsWith("."), "safe name must not be a hidden dotfile: " + safe + " (from " + raw + ")");
+                    assertFalse(hasControlChar(safe), "safe name must not contain control chars: " + safe);
+                    assertTrue(hasAllowedAudioExt(safe), "safe name must end with allowed audio ext: " + safe + " (from " + raw + ")");
+                    if (clamp) {
+                        assertTrue(safe.length() <= 100, "clamped name must be <= 100 chars: len=" + safe.length() + " (" + safe + ")");
+                    }
+                    File out = BridgeNet.resolveSafeChildFile(musicDir, safe);
+                    File tmp = BridgeNet.resolveSafeChildFile(musicDir, safe + ".downloading");
+                    assertTrue(PlaybackPathGuard.isInsideCanonicalRoots(out, roots), "out inside musicDir: " + safe);
+                    assertFalse(PlaybackPathGuard.resolveCanonicalPath(out).equals(canonMusicDir), "out must not equal musicDir: " + safe);
+                    assertTrue(PlaybackPathGuard.isInsideCanonicalRoots(tmp, roots), "tmp inside musicDir: " + safe);
+                    assertFalse(PlaybackPathGuard.resolveCanonicalPath(tmp).equals(canonMusicDir), "tmp must not equal musicDir: " + safe);
+                }
+            }
+
+            // 2) Exact expected normalization for key cases & normal song names
+            assertEquals("download.mp3", BridgeNet.sanitizeFileName("..", true), ".. falls back to download.mp3");
+            assertEquals("download.mp3", BridgeNet.sanitizeFileName(".", true), ". falls back to download.mp3");
+            assertEquals("download.mp3", BridgeNet.sanitizeFileName("", true), "empty falls back to download.mp3");
+            assertEquals("download.mp3", BridgeNet.sanitizeFileName("...", true), "... falls back to download.mp3");
+            assertEquals("download.mp3", BridgeNet.sanitizeFileName("   ", true), "whitespace falls back to download.mp3");
+            assertEquals("download.mp3", BridgeNet.sanitizeFileName(".mp3", true), ".mp3 falls back to download.mp3");
+            assertEquals("download.mp3", BridgeNet.sanitizeFileName("..mp3", true), "..mp3 falls back to download.mp3");
+            assertEquals("trackname.mp3", BridgeNet.sanitizeFileName("track\0name.mp3", true), "NUL stripped");
+            assertEquals("nomedia.mp3", BridgeNet.sanitizeFileName(".nomedia", true), ".nomedia normalized to audio");
+            assertEquals("test.meta.json.mp3", BridgeNet.sanitizeFileName("test.meta.json", true), "non-audio ext gets .mp3");
+            assertEquals("Mr. Brightside.mp3", BridgeNet.sanitizeFileName("Mr. Brightside.mp3", true), "multi-dot song preserved");
+            assertEquals("Mr. Brightside.mp3", BridgeNet.sanitizeFileName("..Mr. Brightside...mp3", true), "leading/trailing stem dots trimmed");
+            assertEquals("Song.FLAC", BridgeNet.sanitizeFileName("Song.FLAC", false), "uppercase allowed audio ext preserved");
+
+            // 3) resolveSafeChildFile must reject traversal, self-dir, NUL, and escaping symlinks
+            String[] badChildren = new String[]{"", ".", "..", "../outside.mp3", "sub/../../outside.mp3", "a\0b.mp3"};
+            for (String bad : badChildren) {
+                try {
+                    BridgeNet.resolveSafeChildFile(musicDir, bad);
+                    throw new AssertionError("Expected resolveSafeChildFile to reject: " + bad);
+                } catch (IOException expected) {
+                    passed++;
+                }
+            }
+
+            File outsideFile = new File(outsideDir, "secret.mp3");
+            writeDummy(outsideFile);
+            Path escapingLink = new File(musicDir, "escape.mp3").toPath();
+            boolean symlinksSupported = true;
+            try {
+                Files.createSymbolicLink(escapingLink, outsideFile.toPath());
+            } catch (UnsupportedOperationException | IOException | SecurityException e) {
+                symlinksSupported = false;
+            }
+            if (symlinksSupported) {
+                try {
+                    BridgeNet.resolveSafeChildFile(musicDir, "escape.mp3");
+                    throw new AssertionError("Expected resolveSafeChildFile to reject escaping symlink");
+                } catch (IOException expected) {
+                    passed++;
+                }
+            }
+
+            // 4) writeSidecarLrc writes safely inside musicDir and rejects traversal
+            BridgeNet.writeSidecarLrc(musicDir, "Mr. Brightside.mp3", "[00:00.00]Coming out of my cage");
+            File writtenLrc = new File(musicDir, "Mr. Brightside.lrc");
+            assertTrue(writtenLrc.isFile(), "sidecar lrc created inside musicDir");
+            assertTrue(PlaybackPathGuard.isInsideCanonicalRoots(writtenLrc, roots), "sidecar lrc inside musicDir");
+
+            try {
+                BridgeNet.writeSidecarLrc(musicDir, "../escape.mp3", "[00:00.00]evil");
+                throw new AssertionError("Expected writeSidecarLrc to reject traversal filename");
+            } catch (IOException expected) {
+                passed++;
+            }
+            assertFalse(new File(musicDir.getParentFile(), "escape.lrc").exists(), "traversal lrc must not be created");
+        } finally {
+            deleteRecursive(base.toFile());
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         testValidateUrlRejectsDisallowedInputs();
         testResolveAllowedPlaybackUrlBlocksLoopbackBeforeConnect();
         testPlaybackPathGuard();
+        testBridgeNetDownloadFilenameAndContainment();
         System.out.println("PlaybackSecurityTest OK (" + passed + " assertions passed)");
     }
 }
