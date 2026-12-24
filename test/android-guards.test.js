@@ -406,7 +406,6 @@ test('Android JVM 单测：BridgeNet.validateUrl 与 PlaybackPathGuard 拦截 SS
   }
 })
 
-<<<<<<< HEAD
 test('Bridge 状态合并与隐藏图层暂停防回归：Bridge.java / mobile.css 静态契约', () => {
   const bridge = fs.readFileSync(path.join(JAVA_DIR, 'Bridge.java'), 'utf8')
   const coalescer = fs.readFileSync(path.join(JAVA_DIR, 'BridgeStateCoalescer.java'), 'utf8')
@@ -682,47 +681,10 @@ test('Android 队列播放统一入口：playQueueIndex / [data-q-rm] / [data-q-
       miniIcon,
       npIcon,
       sheetDlg: dlg,
-=======
-test('Android 播放错误恢复：150ms 延迟有界自动跳歌、单曲循环不死循环、what=-2 与试听隔离、计数重置', () => {
-  const vm = require('node:vm')
-
-  function createAndroidErrorHarness(tracks, opts = {}) {
-    let nextTimerId = 1
-    const timers = new Map()
-    const scheduledDelays = []
-    const played = []
-    const toasts = []
-    let paintPlayIconCalls = 0
-    let exitPreviewCalls = 0
-
-    const S = {
-      tracks: tracks.slice(),
-      queuePaths: tracks.map((t) => t.path),
-      cur: 0,
-      mode: opts.mode || 'loop',
-      shuffle: opts.mode === 'shuffle',
-      hist: [],
-      playing: true,
-      pos: 0,
-      dur: 0,
-      lyrics: [],
-      lyricIdx: -1,
-      offset: 0,
-      favs: new Set(),
-      covers: new Map(),
-      page: { name: 'home' },
-      sheet: { kind: '' },
-      voices: { busy: {}, activeKey: '' },
-      task: { errors: [] },
-      previewPath: '',
-      shufflePlayed: new Set(),
-      randomStrategy: 'no-repeat',
->>>>>>> refs/pr/37
     }
 
     const sandbox = {
       console,
-<<<<<<< HEAD
       setTimeout,
       clearTimeout,
       Math,
@@ -792,70 +754,11 @@ test('Android 播放错误恢复：150ms 延迟有界自动跳歌、单曲循环
       render() {},
       closeSheet() {},
       getPlayCount() { return 0 },
-=======
-      Date,
-      Math,
-      JSON,
-      Map,
-      Set,
-      Array,
-      Object,
-      String,
-      Number,
-      Boolean,
-      Error,
-      RegExp,
-      window: null,
-      document: {
-        getElementById: () => null,
-        querySelector: () => null,
-        querySelectorAll: () => [],
-      },
-      localStorage: {
-        getItem: () => null,
-        setItem: () => {},
-        removeItem: () => {},
-      },
-      $: () => ({ textContent: '', style: {} }),
-      fmt: (s) => String(s || 0),
-      setTimeout(fn, ms) {
-        const id = nextTimerId++
-        timers.set(id, { fn, ms })
-        scheduledDelays.push(ms)
-        return id
-      },
-      clearTimeout(id) {
-        timers.delete(id)
-      },
-      A: {
-        playEx(p, title) {
-          played.push({ path: p, title })
-        },
-      },
-      S,
-      imp: { busy: false, doneCount: 0, totalCount: 0, items: [] },
-      diag() {},
-      diagLog() {},
-      toast(msg) { toasts.push(String(msg)) },
-      paintPlayIcon() { paintPlayIconCalls++ },
-      exitPreviewMode() { exitPreviewCalls++; S.previewPath = '' },
-      trackByPath: (p) => S.tracks.find((t) => t.path === p),
-      pushRecent() {},
-      incPlayCount() {},
-      applyCurrentTrackGain() {},
-      prefetchNextTrackLoudnessMobile() {},
-      showMini() {},
-      loadLyrics() {},
-      savePlayerSession() {},
-      updatePlayingRowInPlace() {},
-      getPlayCount: () => 0,
->>>>>>> refs/pr/37
     }
     sandbox.window = sandbox
     vm.createContext(sandbox)
 
     const queueSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/player/queue.js'), 'utf8')
-<<<<<<< HEAD
     const eventsPlayerSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/events/player.js'), 'utf8')
     const playbackSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/player/playback.js'), 'utf8')
     vm.runInContext(queueSrc, sandbox, { filename: 'player/queue.js' })
@@ -1007,137 +910,6 @@ test('Android 播放错误恢复：150ms 延迟有界自动跳歌、单曲循环
     assert.equal(sandbox.document.getElementById('npHeadSub').textContent, '顺序循环 · 3 / 3')
   }
 })
-
-=======
-    const cbSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/native-callbacks.js'), 'utf8')
-    vm.runInContext(queueSrc, sandbox, { filename: 'android-queue.js' })
-    vm.runInContext(cbSrc, sandbox, { filename: 'android-native-callbacks.js' })
-
-    const flushTimers = () => {
-      const entries = [...timers.entries()]
-      timers.clear()
-      for (const [, entry] of entries) entry.fn()
-    }
-
-    return {
-      sandbox,
-      S,
-      timers,
-      scheduledDelays,
-      played,
-      toasts,
-      getPaintPlayIconCalls: () => paintPlayIconCalls,
-      getExitPreviewCalls: () => exitPreviewCalls,
-      flushTimers,
-    }
-  }
-
-  const mkTracks = (n) => Array.from({ length: n }, (_, i) => ({
-    path: `/sdcard/Music/a${i}.mp3`,
-    title: `Song ${i}`,
-    artist: 'Artist',
-    cover: '',
-  }))
-
-  // 1) 单曲不可读：150ms 后自动跳下一首，onPlaying 后清零连续错误计数
-  {
-    const h = createAndroidErrorHarness(mkTracks(4))
-    h.sandbox.onPlayerError(1, -1004)
-    assert.equal(h.scheduledDelays[0], 150, 'Android 错误跳歌应延迟 150ms')
-    assert.equal(h.played.length, 0, '150ms 定时器触发前不应立即切歌')
-    h.flushTimers()
-    assert.equal(h.S.cur, 1)
-    assert.equal(h.played.length, 1)
-    assert.equal(h.played[0].path, '/sdcard/Music/a1.mp3')
-    assert.equal(h.S._consecutiveErrors, 1)
-    assert.equal(h.toasts.length, 0)
-
-    h.sandbox.onPlaying(200)
-    assert.equal(h.S._consecutiveErrors, 0, 'window.onPlaying 应重置连续错误计数')
-  }
-
-  // 2) 单曲循环模式（mode = 'one'）出错时跳过坏轨而不是死循环
-  {
-    const h = createAndroidErrorHarness(mkTracks(3), { mode: 'one' })
-    h.sandbox.onPlayerError(1, -1004)
-    h.flushTimers()
-    assert.equal(h.S.cur, 1, '单曲循环出错应通过 queueNext(1, false) 前进到下一首')
-    assert.equal(h.played[0].path, '/sdcard/Music/a1.mp3')
-  }
-
-  // 3) 连续错误达到上限 Math.min(5, S.queuePaths.length - 1) 时停止播放并弹 toast
-  {
-    const h3 = createAndroidErrorHarness(mkTracks(3))
-    h3.sandbox.onPlayerError(1, -1004) // 1 <= 2
-    h3.flushTimers()
-    assert.equal(h3.S.cur, 1)
-    h3.sandbox.onPlayerError(1, -1004) // 2 <= 2
-    h3.flushTimers()
-    assert.equal(h3.S.cur, 2)
-    h3.sandbox.onPlayerError(1, -1004) // 3 > 2 -> halt
-    assert.equal(h3.timers.size, 0, '达到上限后不应再排期跳歌')
-    assert.equal(h3.S.playing, false)
-    assert.ok(h3.getPaintPlayIconCalls() >= 1)
-    assert.ok(h3.toasts.length >= 1)
-
-    const h8 = createAndroidErrorHarness(mkTracks(8))
-    for (let k = 1; k <= 5; k++) {
-      h8.sandbox.onPlayerError(1, -1004)
-      h8.flushTimers()
-      assert.equal(h8.S.cur, k)
-    }
-    h8.sandbox.onPlayerError(1, -1004)
-    assert.equal(h8.timers.size, 0, '超过 5 次上限应停止')
-    assert.equal(h8.S.playing, false)
-    assert.ok(h8.toasts.length >= 1)
-  }
-
-  // 4) what === -2（播放服务未就绪）或单首队列应立即停止且不跳歌
-  {
-    const hSvc = createAndroidErrorHarness(mkTracks(4))
-    hSvc.sandbox.onPlayerError(-2, 0)
-    assert.equal(hSvc.timers.size, 0, 'what === -2 应立即停止而不跳歌')
-    assert.equal(hSvc.S.playing, false)
-    assert.ok(hSvc.toasts.length >= 1)
-
-    const h1 = createAndroidErrorHarness(mkTracks(1))
-    h1.sandbox.onPlayerError(1, -1004)
-    assert.equal(h1.timers.size, 0, '单首队列出错应立即停止')
-    assert.equal(h1.S.playing, false)
-    assert.ok(h1.toasts.length >= 1)
-  }
-
-  // 5) 手动 playAt / queueNext 重置计数并取消待执行的错误跳歌定时器
-  {
-    const h = createAndroidErrorHarness(mkTracks(4))
-    h.sandbox.onPlayerError(1, -1004)
-    assert.equal(h.S._consecutiveErrors, 1)
-    assert.equal(h.timers.size, 1)
-    h.sandbox.playAt(h.S.tracks, 2)
-    assert.equal(h.S._consecutiveErrors, 0)
-    assert.equal(h.timers.size, 0, '手动 playAt 应取消待执行的自动跳歌定时器')
-
-    h.sandbox.onPlayerError(1, -1004)
-    assert.equal(h.S._consecutiveErrors, 1)
-    h.sandbox.queueNext(1)
-    assert.equal(h.S._consecutiveErrors, 0, '手动 queueNext 应重置连续错误计数')
-    assert.equal(h.timers.size, 0, '手动 queueNext 应取消待执行的自动跳歌定时器')
-  }
-
-  // 6) 试听错误隔离：S.previewPath 分支保持不变，不触碰队列
-  {
-    const h = createAndroidErrorHarness(mkTracks(4))
-    h.S.previewPath = 'https://example.com/preview.mp3'
-    h.sandbox.onPlayerError(1, -1004)
-    assert.equal(h.getExitPreviewCalls(), 1)
-    assert.equal(h.S.previewPath, '')
-    assert.equal(h.S.playing, false)
-    assert.equal(h.timers.size, 0, '试听错误不得触发队列自动跳歌')
-    assert.equal(h.S.cur, 0)
-    assert.ok(h.toasts.some((m) => m.includes('试听失败')))
-  }
-})
->>>>>>> refs/pr/37
 
 test('Android 播放错误恢复：150ms 延迟有界自动跳歌、单曲循环不死循环、what=-2 与试听隔离、计数重置', () => {
   const vm = require('node:vm')

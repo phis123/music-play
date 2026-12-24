@@ -37,11 +37,7 @@ public class Bridge {
     private final BridgeStorage storage;
     private final BridgeNet net;
     private final Mp3LoudnessEstimator loudness;
-<<<<<<< HEAD
-    private final AtomicInteger previewGen = new AtomicInteger(0);
     private final BridgeStateCoalescer stateCoalescer = new BridgeStateCoalescer();
-=======
->>>>>>> refs/pr/30
     private volatile boolean destroyed = false;
 
     public Bridge(Activity act, WebView web) {
@@ -92,11 +88,7 @@ public class Bridge {
 
     void destroy() {
         destroyed = true;
-<<<<<<< HEAD
         stateCoalescer.reset();
-        previewGen.incrementAndGet();
-=======
->>>>>>> refs/pr/30
         PlaybackService.setListener(null);
         storage.shutdown();
         net.shutdown();
@@ -163,11 +155,7 @@ public class Bridge {
 
     @JavascriptInterface
     public void playEx(String path, String title, String artist, String cover) {
-<<<<<<< HEAD
-        previewGen.incrementAndGet();
         stateCoalescer.reset();
-=======
->>>>>>> refs/pr/30
         String safePath = storage.resolveAllowedPlaybackFile(path);
         if (safePath == null) {
             Log.w(TAG, "JS playEx 拒绝非法路径: " + path);
