@@ -390,21 +390,24 @@ function createAndroidHarness(initialTracks) {
   }
 }
 
-test('Android 联调：移除下标 0 与 playNextInsert 保持随机上一首准确，deleteTrackNow 与重扫自动剪枝，queueNext 跳过缺失曲目', () => {
+test('Android 联调：确定性随机牌组下移除下标 0 与 playNextInsert 保持上一首准确，deleteTrackNow 与重扫自动剪枝，queueNext 跳过缺失曲目', () => {
   const tracks = makeTracks(['s0', 's1', 's2', 's3'])
   const h = createAndroidHarness(tracks)
   const { ctx } = h
 
-  // 固定随机输出为下标 3
-  ctx.pickNextShuffleIndexMobile = () => 3
-
-  // 播放列表从 s1 (idx=1) 开始，随机下一首到 s3 (idx=3)
+  // 播放列表 s0..s3，从 s1 (idx=1) 开始；shuffle 模式下构建确定性牌组并将 s1 固定在下标 0
   ctx.playAt(tracks, 1)
-  ctx.queueNext(1, false)
-  assert.equal(ctx.S.cur, 3)
-  assert.deepEqual(Array.from(ctx.S.hist), ['/music/s1.mp3'])
+  assert.equal(ctx.S.queuePaths[0], '/music/s1.mp3')
+  assert.equal(ctx.S.cur, 0)
+  const deck = Array.from(ctx.S.queuePaths)
+  assert.equal(deck.length, 4)
 
-  // 通过 [data-q-rm="0"] 移除下标 0 (s0)
+  // queueNext(1) 线性前进到牌组下标 1
+  ctx.queueNext(1, false)
+  assert.equal(ctx.S.cur, 1)
+  assert.equal(ctx.S.queuePaths[ctx.S.cur], deck[1])
+
+  // 通过 [data-q-rm="0"] 移除下标 0 (s1)，queuePaths 与 originalQueuePaths 同步剪枝，游标对齐到下标 0 (原 deck[1])
   const fakeClickRm0 = {
     stopPropagation() {},
     target: {
@@ -414,30 +417,33 @@ test('Android 联调：移除下标 0 与 playNextInsert 保持随机上一首�
     },
   }
   ctx.handleSheetQueueSourceClick(fakeClickRm0)
-  assert.deepEqual(Array.from(ctx.S.queuePaths), ['/music/s1.mp3', '/music/s2.mp3', '/music/s3.mp3'])
-  assert.equal(ctx.S.cur, 2)
+  assert.deepEqual(Array.from(ctx.S.queuePaths), deck.slice(1))
+  assert.equal(ctx.S.originalQueuePaths.includes('/music/s1.mp3'), false)
+  assert.equal(ctx.S.cur, 0)
+  assert.equal(ctx.S.queuePaths[ctx.S.cur], deck[1])
 
-  // 随机上一首必须回到 /music/s1.mp3 (新下标 0)
+  // 前进到 deck[2] 后再按上一首，必须确定性回到 deck[1]
+  ctx.queueNext(1, false)
+  assert.equal(ctx.S.cur, 1)
+  assert.equal(ctx.S.queuePaths[ctx.S.cur], deck[2])
   ctx.queueNext(-1, false)
   assert.equal(ctx.S.cur, 0)
-  assert.equal(ctx.S.queuePaths[ctx.S.cur], '/music/s1.mp3')
+  assert.equal(ctx.S.queuePaths[ctx.S.cur], deck[1])
 
-  // 再次随机前进到 s3，并用 playNextInsert 把 s1 移到 s3 之后，再按上一首
-  ctx.pickNextShuffleIndexMobile = () => 2
+  // playNextInsert 把 deck[3] 插到当前曲目之后 (下标 1)，queueNext(1) 立即播放它
+  const targetTrack = tracks.find((x) => x.path === deck[3])
+  ctx.playNextInsert(targetTrack)
+  assert.deepEqual(Array.from(ctx.S.queuePaths), [deck[1], deck[3], deck[2]])
+  assert.equal(ctx.S.cur, 0)
   ctx.queueNext(1, false)
-  assert.equal(ctx.S.cur, 2)
-  assert.deepEqual(Array.from(ctx.S.hist), ['/music/s1.mp3'])
-
-  ctx.playNextInsert(tracks[1]) // s1 移至队尾下标 2，当前 s3 在下标 1
-  assert.deepEqual(Array.from(ctx.S.queuePaths), ['/music/s2.mp3', '/music/s3.mp3', '/music/s1.mp3'])
   assert.equal(ctx.S.cur, 1)
-  ctx.queueNext(-1, false)
-  assert.equal(ctx.S.cur, 2)
-  assert.equal(ctx.S.queuePaths[ctx.S.cur], '/music/s1.mp3')
+  assert.equal(ctx.S.queuePaths[ctx.S.cur], deck[3])
 
-  // deleteTrackNow 删除队列中的 s2 (下标 0)，队列立即剪枝且游标对齐到 s1 (下标 1)
-  ctx.deleteTrackNow(tracks[2])
-  assert.deepEqual(Array.from(ctx.S.queuePaths), ['/music/s3.mp3', '/music/s1.mp3'])
+  // deleteTrackNow 删除队列中的 deck[2] (下标 2)，队列与 originalQueuePaths 立即剪枝
+  const delTrack = tracks.find((x) => x.path === deck[2])
+  ctx.deleteTrackNow(delTrack)
+  assert.deepEqual(Array.from(ctx.S.queuePaths), [deck[1], deck[3]])
+  assert.equal(ctx.S.originalQueuePaths.includes(deck[2]), false)
   assert.equal(ctx.S.cur, 1)
 
   // 模拟外部删歌未重扫时 queueNext 自动跳过缺失曲目
@@ -567,6 +573,7 @@ function loadDesktopModules(initialTracks) {
       'window',
       'document',
       'localStorage',
+      'location',
       src + footer,
     )
     const ls = new Map()
@@ -574,11 +581,12 @@ function loadDesktopModules(initialTracks) {
       mocks,
       queueState,
       windowObj,
-      { documentElement: { style: { setProperty() {} } } },
+      { documentElement: { style: { setProperty() {} } }, querySelector: () => null },
       {
         getItem: (k) => (ls.has(k) ? ls.get(k) : null),
         setItem: (k, v) => ls.set(k, String(v)),
       },
+      { hash: '#/local' },
     )
   }
 
@@ -594,8 +602,20 @@ function loadDesktopModules(initialTracks) {
     safeCssUrl: (u) => u || '',
     toFileUrl: (p) => 'file://' + p,
   }
-  const stateMock = { state, setTracks, getTrackByPath, getTrackIndex }
+  const stateMock = {
+    state,
+    setTracks,
+    getTrackByPath,
+    getTrackIndex,
+    removeTrackByPath: (p) => {
+      const i = state.tracks.findIndex((x) => x.path === p)
+      if (i >= 0) state.tracks.splice(i, 1)
+      setTracks(state.tracks)
+    },
+  }
   const storeMock = {
+    FAV_DIR: '收藏',
+    getPlayCount: () => 0,
     getOffset: () => 0,
     getRecent: () => [],
     incPlayCount: () => {},
@@ -617,9 +637,9 @@ function loadDesktopModules(initialTracks) {
     '../core/theme.js': { extractAmbientColor: () => {} },
     '../library/cover.js': { loadCover: () => {}, setCover: () => {} },
     '../library/search.js': { stopPreview: () => {} },
-    './audio.js': { analyzeTrackLoudness: async () => {}, applyCurrentTrackGain: () => {}, prefetchNextTrackLoudness: () => {} },
+    './audio.js': { analyzeTrackLoudness: async () => {}, applyCurrentTrackGain: () => {}, cancelPendingLoudness: () => {}, prefetchNextTrackLoudness: () => {} },
     './lyrics.js': { measureLeadSilence: async () => null, renderLpMiniPanel: () => {}, renderLyrics: () => {}, syncLyrics: () => {}, updateOffsetChip: () => {} },
-    '../views/sheet.js': { patchQueueActive: () => {}, patchQueueCount: () => {}, patchQueueMode: () => {} },
+    '../views/sheet.js': { patchQueueActive: () => {}, patchQueueCount: () => {}, patchQueueInsert: () => {}, patchQueueList: () => {}, patchQueueMode: () => {} },
     '../app.js': { pickNextShuffleIndex: () => nextShuffleIdx },
   })
 
@@ -630,9 +650,11 @@ function loadDesktopModules(initialTracks) {
     '../core/ui.js': { askConfirm: async () => true, toast: () => {} },
     '../core/task.js': { finishTask: () => {}, recordTaskError: () => {}, startTask: () => {}, stepTask: () => {} },
     '../core/nav.js': { waitNavYield: async () => {} },
-    './cover.js': { coverCache: new Map() },
+    './cover.js': { coverCache: new Map(), refreshVisibleCovers: () => {} },
+    './health.js': { invalidateHealthCache: () => {}, refreshHealthViewInPlace: () => {} },
+    './search.js': { updateHomeSearchBody: () => {} },
     '../player/queue.js': queueMod,
-    '../views/lists.js': { renderSidebar: () => {} },
+    '../views/lists.js': { currentListBaseTracks: () => state.tracks, favTracks: () => [], renderSidebar: () => {}, totalDurStr: () => '', updateListBody: () => {} },
     '../views/router.js': { render: () => {} },
   })
 
@@ -647,50 +669,49 @@ function loadDesktopModules(initialTracks) {
   }
 }
 
-test('Desktop 联调：removeQueueItemAt(0) 与 playNextInsert 保持随机上一首准确，deleteTrack/rescan 剪枝，stepQueue 跳过缺失曲目', async () => {
+test('Desktop 联调：确定性牌组下 removeQueueItemAt(0) 与 playNextInsert 保持上一首准确，deleteTrack/rescan 剪枝，stepQueue 跳过缺失曲目', async () => {
   const tracks = makeTracks(['d0', 'd1', 'd2', 'd3'])
   const d = loadDesktopModules(tracks)
 
-  // 初始化队列并从 d1 (idx=1) 随机前进到 d3 (idx=3)
+  // 初始化队列并从 d1 (idx=1) 线性前进到 d2 (idx=2)
   d.queueMod.replaceQueueState(tracks.map((t) => t.path), 1)
-  d.setNextShuffleIdx(3)
   d.queueMod.stepQueue(1, false)
-  assert.equal(d.state.qPos, 3)
-  assert.deepEqual(d.state.hist, ['/music/d1.mp3'])
+  assert.equal(d.state.qPos, 2)
+  assert.equal(d.state.queuePaths[d.state.qPos], '/music/d2.mp3')
 
-  // 移除下标 0 (d0)，游标调整到 2 (d3)，上一首仍回到 d1 (新下标 0)
+  // 移除下标 0 (d0)，queuePaths 与 originalQueuePaths 同步剪枝，游标调整到 1 (d2)，上一首回到 d1 (下标 0)
   const rm = d.queueMod.removeQueueItemAt(0)
   assert.equal(rm.removed, true)
-  assert.equal(d.state.qPos, 2)
+  assert.equal(d.state.qPos, 1)
+  assert.deepEqual(d.state.originalQueuePaths, ['/music/d1.mp3', '/music/d2.mp3', '/music/d3.mp3'])
   d.queueMod.stepQueue(-1, false)
   assert.equal(d.state.qPos, 0)
   assert.equal(d.state.queuePaths[d.state.qPos], '/music/d1.mp3')
 
-  // 前进到 d3，再 playNextInsert(d1) 重排后按上一首仍回到 d1
-  d.setNextShuffleIdx(2)
+  // playNextInsert(d3) 插到 d1 之后 (下标 1)，stepQueue(1) 立即播 d3
+  d.queueMod.playNextInsert(tracks[3])
+  assert.deepEqual(d.state.queuePaths, ['/music/d1.mp3', '/music/d3.mp3', '/music/d2.mp3'])
+  assert.equal(d.state.qPos, 0)
   d.queueMod.stepQueue(1, false)
-  assert.equal(d.state.qPos, 2)
-  d.queueMod.playNextInsert(tracks[1])
-  assert.deepEqual(d.state.queuePaths, ['/music/d2.mp3', '/music/d3.mp3', '/music/d1.mp3'])
   assert.equal(d.state.qPos, 1)
-  d.queueMod.stepQueue(-1, false)
-  assert.equal(d.state.qPos, 2)
-  assert.equal(d.state.queuePaths[d.state.qPos], '/music/d1.mp3')
+  assert.equal(d.state.queuePaths[d.state.qPos], '/music/d3.mp3')
 
-  // deleteTrack 删除 d2 (下标 0)，队列立即剪枝且游标对齐到 d1 (下标 1)
+  // deleteTrack 删除 d2 (下标 2)，队列与 originalQueuePaths 立即剪枝
   await d.scanMod.deleteTrack(tracks[2])
-  assert.deepEqual(d.state.queuePaths, ['/music/d3.mp3', '/music/d1.mp3'])
+  assert.deepEqual(d.state.queuePaths, ['/music/d1.mp3', '/music/d3.mp3'])
+  assert.deepEqual(d.state.originalQueuePaths, ['/music/d1.mp3', '/music/d3.mp3'])
   assert.equal(d.state.qPos, 1)
 
-  // 外部删除文件后 rescan 同步剪枝队列
-  d.setLibraryTracks([tracks[1]]) // 仅保留 d1
+  // 外部删除文件后 rescan 同步剪枝队列并保持当前曲目 d3 游标对齐 (1 -> 0)
+  d.setLibraryTracks([tracks[3]]) // 仅保留 d3
   await d.scanMod.rescan(false)
-  assert.deepEqual(d.state.queuePaths, ['/music/d1.mp3'])
+  assert.deepEqual(d.state.queuePaths, ['/music/d3.mp3'])
+  assert.deepEqual(d.state.originalQueuePaths, ['/music/d3.mp3'])
   assert.equal(d.state.qPos, 0)
 
   // stepQueue 遇到缺失曲目跳过不中断
   d.state.mode = 'loop'
-  d.state.queuePaths = ['/music/d1.mp3', '/music/missing.mp3', '/music/d1.mp3']
+  d.state.queuePaths = ['/music/d3.mp3', '/music/missing.mp3', '/music/d3.mp3']
   d.state.qPos = 0
   d.queueMod.stepQueue(1, true)
   assert.equal(d.state.qPos, 2)

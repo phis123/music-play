@@ -449,7 +449,7 @@ test('桌面端集成：恢复 3 首自定义歌单队列时（state.shownTracks
 
 test('桌面端回归守门：renderer/js/app.js 的 data-q-clear 与 data-q-rm 末项均触发 savePlayerSession', () => {
   const appSrc = fs.readFileSync(DESK_APP_JS, 'utf8')
-  assert.match(appSrc, /data-q-clear[\s\S]*?state\.queuePaths\s*=\s*\[\][\s\S]*?savePlayerSession\(\)/)
+  assert.match(appSrc, /data-q-clear[\s\S]*?(?:state\.queuePaths\s*=\s*\[\]|clearQueueState\(\))[\s\S]*?savePlayerSession\(\)/)
   assert.match(appSrc, /data-q-rm[\s\S]*?!state\.queuePaths\.length[\s\S]*?savePlayerSession\(\)/)
 })
 

@@ -211,9 +211,25 @@ function replaceQueueState(paths, startPos) {
 
 function removeQueueItemAt(rmIdx) {
   const ctrl = getQueueCtrlMobile();
-  const res = ctrl && ctrl.removeAt
-    ? ctrl.removeAt({ queuePaths: S.queuePaths, pos: S.cur, hist: S.hist, index: rmIdx })
-    : { removed: false, wasCurrent: false, removedPath: null, queuePaths: S.queuePaths, pos: S.cur, hist: S.hist };
+  let res;
+  if (ctrl && ctrl.removeAt) {
+    res = ctrl.removeAt({ queuePaths: S.queuePaths, pos: S.cur, hist: S.hist, index: rmIdx });
+  } else if (Number.isInteger(rmIdx) && rmIdx >= 0 && rmIdx < S.queuePaths.length) {
+    const removedPath = S.queuePaths[rmIdx];
+    const wasCurrent = rmIdx === S.cur;
+    const nextQueue = S.queuePaths.slice();
+    nextQueue.splice(rmIdx, 1);
+    let nextPos = -1;
+    let nextHist = [];
+    if (nextQueue.length) {
+      nextPos = wasCurrent ? Math.min(rmIdx, nextQueue.length - 1) : (rmIdx < S.cur ? S.cur - 1 : S.cur);
+      const stillIn = nextQueue.indexOf(removedPath) >= 0;
+      nextHist = Array.isArray(S.hist) ? (stillIn ? S.hist.slice() : S.hist.filter((p) => p !== removedPath)) : [];
+    }
+    res = { removed: true, wasCurrent, removedPath, queuePaths: nextQueue, pos: nextPos, hist: nextHist };
+  } else {
+    res = { removed: false, wasCurrent: false, removedPath: null, queuePaths: S.queuePaths, pos: S.cur, hist: S.hist };
+  }
   if (res.removed) {
     applyQueueSnapshotMobile(res);
     if (!S.queuePaths.length) {
@@ -301,14 +317,29 @@ function playNextInsert(t) {
   if (!t || !t.path) return;
   const ctrl = getQueueCtrlMobile();
   const prevCurPath = (S.cur >= 0 && S.cur < S.queuePaths.length) ? S.queuePaths[S.cur] : null;
-  const res = ctrl && ctrl.insertPlayNext
-    ? ctrl.insertPlayNext({
+  let res;
+  if (ctrl && ctrl.insertPlayNext) {
+    res = ctrl.insertPlayNext({
       queuePaths: S.queuePaths,
       pos: S.cur,
       hist: S.hist,
       path: t.path,
-    })
-    : null;
+    });
+  } else if (!S.queuePaths.length || S.cur < 0 || S.cur >= S.queuePaths.length) {
+    res = { changed: true, action: 'play', queuePaths: [t.path], pos: 0, hist: [] };
+  } else if (prevCurPath === t.path) {
+    res = { changed: false, action: 'already-playing', queuePaths: S.queuePaths, pos: S.cur, hist: S.hist };
+  } else {
+    const nextQueue = S.queuePaths.slice();
+    const existIdx = nextQueue.indexOf(t.path);
+    let nextPos = S.cur;
+    if (existIdx >= 0) {
+      nextQueue.splice(existIdx, 1);
+      nextPos = nextQueue.indexOf(prevCurPath);
+    }
+    nextQueue.splice(nextPos + 1, 0, t.path);
+    res = { changed: true, action: 'inserted', queuePaths: nextQueue, pos: nextPos, hist: Array.isArray(S.hist) ? S.hist : [] };
+  }
   if (!res || res.action === 'noop') return;
   if (res.action === 'already-playing') {
     toast('当前正在播放这首歌');
@@ -415,10 +446,11 @@ function queueNext(delta, autoEnded) {
     return;
   }
 
-  const ctrl = getQueueCtrlMobile();
+  const ctrl = typeof getQueueCtrlMobile === 'function' ? getQueueCtrlMobile() : null;
   const effectiveMode = S.mode === 'shuffle' ? 'loop' : S.mode;
-  const res = ctrl && ctrl.resolveStep
-    ? ctrl.resolveStep({
+  let res;
+  if (ctrl && ctrl.resolveStep) {
+    res = ctrl.resolveStep({
       queuePaths: S.queuePaths,
       pos: S.cur,
       hist: S.hist,
@@ -428,8 +460,26 @@ function queueNext(delta, autoEnded) {
       maxHist: MOBILE_MAX_HIST,
       isValidPath,
       pickShuffleIndex: () => pickNextShuffleIndexMobile(),
-    })
-    : { action: 'empty', pos: -1, path: null, hist: [] };
+    });
+  } else {
+    const n = S.queuePaths.length;
+    const pos = Number.isInteger(S.cur) ? S.cur : -1;
+    const d = delta < 0 ? -1 : 1;
+    if (autoEnded && effectiveMode === 'one' && pos >= 0 && pos < n && isValidPath(S.queuePaths[pos])) {
+      res = { action: 'repeat-one', pos, path: S.queuePaths[pos], hist: S.hist };
+    } else {
+      const start = (pos < 0 || pos >= n) ? (d < 0 ? n - 1 : 0) : ((pos + d) % n + n) % n;
+      res = { action: 'empty', pos: -1, path: null, hist: [] };
+      for (let tried = 0; tried < n; tried++) {
+        const idx = ((start + tried * d) % n + n) % n;
+        const p = S.queuePaths[idx];
+        if (isValidPath(p)) {
+          res = { action: 'play', pos: idx, path: p, hist: S.hist };
+          break;
+        }
+      }
+    }
+  }
 
   if (res.action === 'empty') {
     resetEmptyQueuePlaybackMobile();

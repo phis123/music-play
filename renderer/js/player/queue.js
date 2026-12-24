@@ -66,9 +66,25 @@ export function replaceQueueState(paths, startPos) {
 
 export function removeQueueItemAt(rmIdx) {
   const ctrl = getQueueCtrl()
-  const res = ctrl && ctrl.removeAt
-    ? ctrl.removeAt({ queuePaths: state.queuePaths, pos: state.qPos, hist: state.hist, index: rmIdx })
-    : { removed: false, wasCurrent: false, removedPath: null, queuePaths: state.queuePaths, pos: state.qPos, hist: state.hist }
+  let res
+  if (ctrl && ctrl.removeAt) {
+    res = ctrl.removeAt({ queuePaths: state.queuePaths, pos: state.qPos, hist: state.hist, index: rmIdx })
+  } else if (Number.isInteger(rmIdx) && rmIdx >= 0 && rmIdx < state.queuePaths.length) {
+    const removedPath = state.queuePaths[rmIdx]
+    const wasCurrent = rmIdx === state.qPos
+    const nextQueue = state.queuePaths.slice()
+    nextQueue.splice(rmIdx, 1)
+    let nextPos = -1
+    let nextHist = []
+    if (nextQueue.length) {
+      nextPos = wasCurrent ? Math.min(rmIdx, nextQueue.length - 1) : (rmIdx < state.qPos ? state.qPos - 1 : state.qPos)
+      const stillIn = nextQueue.indexOf(removedPath) >= 0
+      nextHist = Array.isArray(state.hist) ? (stillIn ? state.hist.slice() : state.hist.filter((p) => p !== removedPath)) : []
+    }
+    res = { removed: true, wasCurrent, removedPath, queuePaths: nextQueue, pos: nextPos, hist: nextHist }
+  } else {
+    res = { removed: false, wasCurrent: false, removedPath: null, queuePaths: state.queuePaths, pos: state.qPos, hist: state.hist }
+  }
   if (res.removed) {
     applyQueueSnapshot(res)
     if (!state.queuePaths.length) {
@@ -117,7 +133,9 @@ export function reconcileQueueWithLibrary() {
     return { changed: false, removedCount: 0, wasCurrent: false }
   }
   const ctrl = getQueueCtrl()
-  const isValidPath = (p) => Boolean(getTrackByPath(p))
+  const isValidPath = typeof getTrackByPath === 'function'
+    ? (p) => Boolean(getTrackByPath(p))
+    : (p) => Boolean(trackByPath(p))
   const res = ctrl && ctrl.pruneQueue
     ? ctrl.pruneQueue({
       queuePaths: state.queuePaths,
@@ -481,14 +499,28 @@ export function playNextInsert(t) {
   const ctrl = getQueueCtrl()
   const prevCurPath = (state.qPos >= 0 && state.qPos < state.queuePaths.length) ? state.queuePaths[state.qPos] : null
   const exist = state.queuePaths.indexOf(t.path)
-  const res = ctrl && ctrl.insertPlayNext
-    ? ctrl.insertPlayNext({
+  let res
+  if (ctrl && ctrl.insertPlayNext) {
+    res = ctrl.insertPlayNext({
       queuePaths: state.queuePaths,
       pos: state.qPos,
       hist: state.hist,
       path: t.path,
     })
-    : null
+  } else if (!state.queuePaths.length || state.qPos < 0 || state.qPos >= state.queuePaths.length) {
+    res = { changed: true, action: 'play', queuePaths: [t.path], pos: 0, hist: [] }
+  } else if (prevCurPath === t.path) {
+    res = { changed: false, action: 'already-playing', queuePaths: state.queuePaths, pos: state.qPos, hist: state.hist }
+  } else {
+    const nextQueue = state.queuePaths.slice()
+    let nextPos = state.qPos
+    if (exist >= 0) {
+      nextQueue.splice(exist, 1)
+      nextPos = nextQueue.indexOf(prevCurPath)
+    }
+    nextQueue.splice(nextPos + 1, 0, t.path)
+    res = { changed: true, action: 'inserted', queuePaths: nextQueue, pos: nextPos, hist: Array.isArray(state.hist) ? state.hist : [] }
+  }
   if (!res || res.action === 'noop') return
   if (res.action === 'already-playing') {
     toast('当前正在播放这首歌')
@@ -524,7 +556,9 @@ export function stepQueue(delta, autoEnded) {
     replaceQueue(state.tracks.map((t) => t.path), { startIndex: Math.max(0, state.cur) })
   }
   if (!state.queuePaths.length) return
-  const isValidPath = (p) => Boolean(getTrackByPath(p))
+  const isValidPath = typeof getTrackByPath === 'function'
+    ? (p) => Boolean(getTrackByPath(p))
+    : (p) => Boolean(trackByPath(p))
   if (state.mode === 'shuffle' && delta > 0 && state.qPos + delta >= state.queuePaths.length) {
     const lastPath = (state.qPos >= 0 && state.qPos < state.queuePaths.length) ? state.queuePaths[state.qPos] : null
     const base = (Array.isArray(state.originalQueuePaths) && state.originalQueuePaths.length)
@@ -547,10 +581,11 @@ export function stepQueue(delta, autoEnded) {
     return
   }
 
-  const ctrl = getQueueCtrl()
+  const ctrl = typeof getQueueCtrl === 'function' ? getQueueCtrl() : null
   const effectiveMode = state.mode === 'shuffle' ? 'loop' : state.mode
-  const res = ctrl && ctrl.resolveStep
-    ? ctrl.resolveStep({
+  let res
+  if (ctrl && ctrl.resolveStep) {
+    res = ctrl.resolveStep({
       queuePaths: state.queuePaths,
       pos: state.qPos,
       hist: state.hist,
@@ -560,10 +595,28 @@ export function stepQueue(delta, autoEnded) {
       maxHist: DESK_MAX_HIST,
       isValidPath,
     })
-    : { action: 'empty', pos: -1, path: null, hist: [] }
+  } else {
+    const n = state.queuePaths.length
+    const pos = Number.isInteger(state.qPos) ? state.qPos : -1
+    const d = delta < 0 ? -1 : 1
+    if (autoEnded && effectiveMode === 'one' && pos >= 0 && pos < n && isValidPath(state.queuePaths[pos])) {
+      res = { action: 'repeat-one', pos, path: state.queuePaths[pos], hist: state.hist }
+    } else {
+      const start = (pos < 0 || pos >= n) ? (d < 0 ? n - 1 : 0) : ((pos + d) % n + n) % n
+      res = { action: 'empty', pos: -1, path: null, hist: [] }
+      for (let tried = 0; tried < n; tried++) {
+        const idx = ((start + tried * d) % n + n) % n
+        const p = state.queuePaths[idx]
+        if (isValidPath(p)) {
+          res = { action: 'play', pos: idx, path: p, hist: state.hist }
+          break
+        }
+      }
+    }
+  }
 
   if (res.action === 'empty') {
-    resetEmptyQueuePlayback()
+    if (typeof resetEmptyQueuePlayback === 'function') resetEmptyQueuePlayback()
     return
   }
   state.hist = res.hist

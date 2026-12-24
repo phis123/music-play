@@ -222,6 +222,8 @@ function createDesktopHarness(tracks) {
     syncLyrics: () => {},
     updateOffsetChip: () => {},
     patchQueueActive: () => { patchQueueActiveCalls++ },
+    patchQueueCount: () => {},
+    patchQueueInsert: () => { patchQueueListCalls++ },
     patchQueueList: () => { patchQueueListCalls++ },
     patchQueueMode: () => { patchQueueModeCalls++ },
   }
@@ -473,4 +475,74 @@ test('接线守门：Android 已消除 playShuffleAll / data-plshuffle / data-li
   assert.doesNotMatch(androidQueue, /\bshuffled\s*\(/, 'Android queue.js 不应保留预洗牌 shuffled()')
   assert.doesNotMatch(androidLibrary, /\bshuffled\s*\(/, 'Android events/library.js 不应预洗牌')
   assert.doesNotMatch(androidSettings, /\bshuffled\s*\(/, 'Android events/settings.js 不应预洗牌')
+})
+
+test('patchQueueInsert（摘自 PR #41）：在已打开队列抽屉中增量移动/插入行而不重建 #qListBox.innerHTML', () => {
+  const sheetSrc = fs.readFileSync(path.join(ROOT, 'renderer/js/views/sheet.js'), 'utf8')
+  const start = sheetSrc.indexOf('export function patchQueueInsert(')
+  const end = sheetSrc.indexOf('export function renderSheetDialog(', start)
+  assert.ok(start >= 0 && end > start, 'sheet.js 应导出 patchQueueInsert')
+  const fnSrc = sheetSrc.slice(start, end).replace('export function patchQueueInsert', 'function patchQueueInsert')
+
+  const makeRow = (idx, pathStr) => {
+    const attrs = new Map([['data-q-jump', String(idx)], ['data-path', pathStr]])
+    const el = {
+      tagName: 'DIV',
+      attrs,
+      parentNode: null,
+      children: [],
+      removed: false,
+      getAttribute: (k) => attrs.get(k) || null,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      remove() {
+        this.removed = true
+        if (!this.parentNode) return
+        const i = this.parentNode.children.indexOf(this)
+        if (i >= 0) this.parentNode.children.splice(i, 1)
+        this.parentNode = null
+      },
+      querySelector: () => null,
+    }
+    return el
+  }
+
+  let boxInnerSets = 0
+  const rows = [makeRow(0, '/a.mp3'), makeRow(1, '/b.mp3'), makeRow(2, '/c.mp3')]
+  const box = {
+    children: rows,
+    querySelector(sel) {
+      const m = sel.match(/\[data-q-jump="(\d+)"\]/)
+      if (m) return this.children.find((c) => c.getAttribute('data-q-jump') === m[1]) || null
+      return null
+    },
+    insertBefore(node, ref) {
+      node.parentNode = this
+      const i = ref ? this.children.indexOf(ref) : -1
+      if (i < 0) this.children.push(node)
+      else this.children.splice(i, 0, node)
+    },
+    set innerHTML(_) { boxInnerSets++ },
+    get innerHTML() { return '' },
+  }
+  rows.forEach((r) => { r.parentNode = box })
+
+  let reindexCall = null
+  const sandbox = {
+    state: { sheetKind: 'queue', queuePaths: ['/a.mp3', '/c.mp3', '/b.mp3'], qPos: 0 },
+    audio: { paused: false },
+    _queueMountedOffset: 3,
+    document: { getElementById: (id) => (id === 'qListBox' ? box : null), createElement: () => ({ innerHTML: '', querySelector: () => makeRow(99, '/new.mp3') }) },
+    patchQueueCount: () => {},
+    patchQueueActive: () => {},
+    getQueueChunkToken: () => 1,
+    queueItemHtml: (p, i) => `<div class="q-item" data-q-jump="${i}" data-path="${p}"></div>`,
+    reindexQueueSiblings: (startSib, fromIdx) => { reindexCall = { startPath: startSib.getAttribute('data-path'), fromIdx } },
+  }
+  vm.createContext(sandbox)
+  vm.runInContext(fnSrc + '\nthis._fn = patchQueueInsert', sandbox)
+  sandbox._fn('/c.mp3', 2, 1)
+
+  assert.equal(boxInnerSets, 0, '不得重写 #qListBox.innerHTML')
+  assert.deepEqual(box.children.map((r) => r.getAttribute('data-path')), ['/a.mp3', '/c.mp3', '/b.mp3'])
+  assert.deepEqual(reindexCall, { startPath: '/c.mp3', fromIdx: 1 })
 })
