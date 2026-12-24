@@ -511,7 +511,7 @@ public class HotPathCacheTest {
     FileOutputStream outFos = new FileOutputStream(outsideFile);
     outFos.write(new byte[1024]);
     outFos.close();
-    assertTrue(est.lookupCached(outsideFile.getAbsolutePath()) == null, "outside-root path must be rejected");
+    assertTrue(est.loudnessInfoJson(outsideFile.getAbsolutePath()).contains("\"measured\":false"), "outside-root path must be rejected");
 
     // ---- 3. Diag: non-blocking write, ordering, rotation, and flush before export/clear ----
     Diag.attach(act);

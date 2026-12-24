@@ -438,7 +438,7 @@ final class Mp3LoudnessEstimator {
         return f.getAbsolutePath() + "|" + f.length() + "|" + f.lastModified();
     }
 
-    Result lookupCached(String path) {
+    private Result lookupCached(String path) {
         if (path == null || path.isEmpty()) return null;
         Result fast = validatedPathCache.get(path);
         if (fast != null) return fast;
