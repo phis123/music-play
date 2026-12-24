@@ -13,7 +13,7 @@ import { bindHomeBodyEvents, doSearch, search, stopPreview, updateHomeSearchBody
 import { doImportParse, firstArtistClean, imp, importAll, importInlineSearch, importRekw, importSwap, matchAllImport, mountImportRowsChunked, refreshOpenImpPanel, scheduleSaveImpState, updateSingleImpRow, viewImport } from '../library/import.js'
 import { healthFixAll, mountHealthRowsChunked, updateHealthTabBody, viewHealth } from '../library/health.js'
 import { analyzeAllUncachedLoudness, applyCurrentTrackGain } from '../player/audio.js'
-import { paintPlayMode, play, playNextInsert, playPath, playTrack, replaceQueueState, setPlayMode } from '../player/queue.js'
+import { paintPlayMode, play, playNextInsert, playPath, playTrack, rebuildShuffleDeckForCurrentTrack, replaceQueue, setPlayMode, trackByPath } from '../player/queue.js'
 import { applyLyricsStyle, openLyrics } from '../player/lyrics.js'
 import { bindListBodyEvents, currentListBaseTracks, deletePlaylist, filterAndSortTracks, mountListRowsChunked, openAddMenu, patchSidebarPlaylistCount, removePlaylistTrackInView, renderSidebar, toggleFav, updateListBody, viewLiked, viewLocal, viewPlaylist, viewRecent } from './lists.js'
 import { viewSettings } from './settings.js'
@@ -127,8 +127,8 @@ export function bindRowActions() {
       e.stopPropagation()
       const list = filterAndSortTracks(currentListBaseTracks())
       if (!list.length) { toast('列表为空'); return }
-      replaceQueueState(list.map((x) => x.path), 0)
-      const first = list[0]
+      replaceQueue(list.map((x) => x.path), { startIndex: 0 })
+      const first = trackByPath(state.queuePaths[state.qPos]) || list[0]
       playTrack(first, getTrackIndex(first.path), { keepQueue: true })
       return
     }
@@ -136,10 +136,9 @@ export function bindRowActions() {
       e.stopPropagation()
       const list = filterAndSortTracks(currentListBaseTracks())
       if (!list.length) { toast('列表为空'); return }
-      setPlayMode('shuffle')
-      const rIdx = Math.floor(Math.random() * list.length)
-      replaceQueueState(list.map((x) => x.path), rIdx)
-      const chosen = list[rIdx]
+      setPlayMode('shuffle', { skipRebuild: true })
+      replaceQueue(list.map((x) => x.path), { randomStart: true })
+      const chosen = trackByPath(state.queuePaths[state.qPos]) || list[0]
       playTrack(chosen, getTrackIndex(chosen.path), { keepQueue: true })
       toast('随机播放 ' + list.length + ' 首')
       return
@@ -194,8 +193,8 @@ export function bindRowActions() {
     const randBtn = e.target.closest('[data-set-rand]')
     if (randBtn) {
       state.randomStrategy = randBtn.dataset.setRand || 'no-repeat'
-      state.shufflePlayed.clear()
       try { localStorage.setItem('desk:randomStrategy', state.randomStrategy) } catch { }
+      rebuildShuffleDeckForCurrentTrack()
       paintPlayMode()
       render()
       const rNames = { 'no-repeat': '不重复随机', 'rare-first': '不常听优先随机', 'true-random': '真随机' }

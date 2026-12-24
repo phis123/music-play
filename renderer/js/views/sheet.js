@@ -328,6 +328,26 @@ export function patchQueueCount() {
 }
 
 
+export function patchQueueList(opts = {}) {
+  if (state.sheetKind !== 'queue') return
+  cancelQueueChunks()
+  patchQueueMode()
+  patchQueueCount()
+  const box = document.getElementById('qListBox')
+  if (!box) return
+  const paused = !audio || audio.paused
+  const firstSlice = state.queuePaths.slice(0, QUEUE_FIRST_CHUNK)
+  _queueMountedOffset = firstSlice.length
+  box.innerHTML = firstSlice.map((p, i) => queueItemHtml(p, i, paused)).join('') || '<div class="search-hint">播放队列为空</div>'
+  if (state.queuePaths.length > QUEUE_FIRST_CHUNK) {
+    mountQueueRowsChunked(opts)
+  } else if (opts.scrollToCur) {
+    const curEl = box.querySelector('.q-item.cur')
+    if (curEl && curEl.scrollIntoView) curEl.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }
+}
+
+
 export function patchQueueActive() {
   if (state.sheetKind !== 'queue') return
   const box = document.getElementById('qListBox')
@@ -406,6 +426,51 @@ export function patchQueueRemove(rmIdx) {
     const firstSib = row.nextElementSibling
     row.remove()
     if (firstSib) reindexQueueSiblings(firstSib, rmIdx, getQueueChunkToken())
+  }
+  patchQueueActive()
+}
+
+
+export function patchQueueInsert(path, oldIdx, insertIdx) {
+  if (state.sheetKind !== 'queue') return
+  patchQueueCount()
+  const box = document.getElementById('qListBox')
+  if (!box) return
+  const hint = box.querySelector('.search-hint')
+  if (hint) hint.remove()
+
+  const token = getQueueChunkToken()
+  const wasMounted = oldIdx >= 0 && oldIdx < _queueMountedOffset
+  let movedRow = null
+  if (wasMounted) {
+    movedRow = box.querySelector(`.q-item[data-q-jump="${oldIdx}"]`)
+    if (movedRow) {
+      movedRow.remove()
+      _queueMountedOffset = Math.max(0, _queueMountedOffset - 1)
+    }
+  }
+
+  let reindexFrom = -1
+  if (insertIdx >= 0 && insertIdx <= _queueMountedOffset) {
+    let row = movedRow
+    if (!row) {
+      const tmp = document.createElement('div')
+      tmp.innerHTML = queueItemHtml(path, insertIdx, !audio || audio.paused)
+      row = tmp.querySelector('.q-item')
+    }
+    if (row) {
+      const refNode = box.children[insertIdx] || null
+      box.insertBefore(row, refNode)
+      _queueMountedOffset++
+      reindexFrom = wasMounted ? Math.min(oldIdx, insertIdx) : insertIdx
+    }
+  } else if (wasMounted) {
+    reindexFrom = oldIdx
+  }
+
+  if (reindexFrom >= 0) {
+    const startSib = box.children[reindexFrom] || null
+    if (startSib) reindexQueueSiblings(startSib, reindexFrom, token)
   }
   patchQueueActive()
 }

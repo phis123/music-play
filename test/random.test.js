@@ -7,6 +7,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const {
   pickNextShuffleIndex,
+  buildShuffleOrder,
   SHUFFLE_STRATEGIES,
   RARE_POOL_RATIO,
 } = require('../lib/random')
@@ -26,6 +27,7 @@ const paths = (n) => Array.from({ length: n }, (_, i) => `E:/music/${i}.mp3`)
 
 test('导出接口：三策略常量与函数可用（渲染层/Android 共用同一份实现）', () => {
   assert.equal(typeof pickNextShuffleIndex, 'function')
+  assert.equal(typeof buildShuffleOrder, 'function')
   assert.deepEqual(SHUFFLE_STRATEGIES, ['no-repeat', 'rare-first', 'true-random'])
   assert.equal(RARE_POOL_RATIO, 0.35)
 })
@@ -190,7 +192,150 @@ test('接线守门：桌面/Android 渲染层都调用 lib/random 的实现，�
   assert.match(desktopIndex, /<script\s+src="\.\.\/lib\/random\.js"/)
   assert.match(mobileJs, /MusicPlayRandom\.pickNextShuffleIndex/)
   assert.match(androidIndex, /<script\s+src="js\/random\.js"/)
+  const desktopQueueJs = fs.readFileSync(path.join(ROOT, 'renderer', 'js', 'player', 'queue.js'), 'utf8')
+  assert.match(desktopQueueJs, /MusicPlayRandom\.buildShuffleOrder/)
+  assert.match(mobileJs, /MusicPlayRandom\.buildShuffleOrder/)
   // 反向守门：内联实现的关键特征（unplayed.sort / while 重抽）不应再出现在渲染层
   assert.doesNotMatch(appJs, /unplayed\.sort\(/)
   assert.doesNotMatch(mobileJs, /unplayed\.sort\(/)
+})
+
+test('buildShuffleOrder 边界：0 / 1 / 2 首与非法随机源不抛错', () => {
+  assert.deepEqual(buildShuffleOrder(), [])
+  assert.deepEqual(buildShuffleOrder({ paths: [] }), [])
+  assert.deepEqual(buildShuffleOrder({ paths: ['a.mp3'] }), ['a.mp3'])
+  assert.deepEqual(buildShuffleOrder({ paths: ['a.mp3'], anchorPath: 'a.mp3', excludeFirstPath: 'a.mp3' }), ['a.mp3'])
+
+  for (const strategy of SHUFFLE_STRATEGIES) {
+    const two = buildShuffleOrder({
+      paths: ['a.mp3', 'b.mp3'],
+      anchorPath: 'b.mp3',
+      strategy,
+      random: seeded(42),
+    })
+    assert.equal(two.length, 2)
+    assert.equal(two[0], 'b.mp3')
+    assert.equal(two[1], 'a.mp3')
+
+    const wrapped = buildShuffleOrder({
+      paths: ['a.mp3', 'b.mp3'],
+      excludeFirstPath: 'a.mp3',
+      strategy,
+      random: () => 0,
+    })
+    assert.equal(wrapped.length, 2)
+    assert.equal(wrapped[0], 'b.mp3', `${strategy} 2 首回绕时首项不能等于上一轮尾曲`)
+  }
+
+  // 异常 random（NaN / 越界值）仍返回完整合法队列
+  const nanDeck = buildShuffleOrder({ paths: paths(5), strategy: 'no-repeat', random: () => NaN })
+  assert.equal(nanDeck.length, 5)
+  assert.deepEqual([...nanDeck].sort(), [...paths(5)].sort())
+})
+
+test('buildShuffleOrder no-repeat：确定性全排列、anchor 固定下标 0、跨轮回绕不连续重复', () => {
+  const list = paths(10)
+  const d1 = buildShuffleOrder({ paths: list, anchorPath: list[4], strategy: 'no-repeat', random: seeded(12345) })
+  const d2 = buildShuffleOrder({ paths: list, anchorPath: list[4], strategy: 'no-repeat', random: seeded(12345) })
+  assert.deepEqual(d1, d2, '相同随机源应产出完全确定性的牌组')
+  assert.equal(d1[0], list[4], 'anchorPath 必须固定在下标 0')
+  assert.equal(d1.length, list.length)
+  assert.deepEqual([...d1].sort(), [...list].sort(), '应为完整无重复排列')
+
+  // 不改变入参数组
+  assert.deepEqual(list, paths(10))
+
+  // 跨轮回绕：无论随机源怎样命中 excludeFirstPath，新首项都不得与上一轮尾曲相同
+  for (let seed = 1; seed <= 30; seed++) {
+    const lastPath = list[seed % list.length]
+    const nextDeck = buildShuffleOrder({
+      paths: list,
+      excludeFirstPath: lastPath,
+      strategy: 'no-repeat',
+      random: seeded(seed),
+    })
+    assert.notEqual(nextDeck[0], lastPath, `seed=${seed} 回绕首项撞车`)
+    assert.deepEqual([...nextDeck].sort(), [...list].sort())
+  }
+})
+
+test('buildShuffleOrder rare-first：按播放次数分档洗牌使不常听曲目更早出现且全覆盖', () => {
+  const list = paths(11) // 0 为 anchor，其余 10 首播放次数依次为 10..1
+  const counts = new Map()
+  list.forEach((p, i) => counts.set(p, i === 0 ? 999 : 11 - i))
+  const playCountOf = (p) => counts.get(p) || 0
+
+  const deck = buildShuffleOrder({
+    paths: list,
+    anchorPath: list[0],
+    strategy: 'rare-first',
+    playCountOf,
+    random: seeded(2026),
+  })
+
+  assert.equal(deck.length, 11)
+  assert.equal(deck[0], list[0], 'anchor 仍在下标 0')
+  assert.deepEqual([...deck].sort(), [...list].sort(), '应包含全部曲目且无重复')
+  // 第一档（剩余 10 首的 35% = 4 首）应恰好是播放次数最少的 4 首（下标 10, 9, 8, 7）
+  const firstTier = deck.slice(1, 5).sort()
+  const expectedRarest = [list[7], list[8], list[9], list[10]].sort()
+  assert.deepEqual(firstTier, expectedRarest, '最不常听前 35% 应排在最前档')
+
+  // 跨轮回绕防重复（即使最稀有曲目恰好是上一轮尾曲）
+  const wrapped = buildShuffleOrder({
+    paths: list,
+    excludeFirstPath: list[10],
+    strategy: 'rare-first',
+    playCountOf,
+    random: () => 0,
+  })
+  assert.notEqual(wrapped[0], list[10])
+  assert.deepEqual([...wrapped].sort(), [...list].sort())
+})
+
+test('buildShuffleOrder true-random：等长确定性序列、排除相邻重复、允许非连续重复', () => {
+  const list = paths(6)
+  const deck = buildShuffleOrder({
+    paths: list,
+    anchorPath: list[2],
+    strategy: 'true-random',
+    random: seeded(777),
+  })
+  assert.equal(deck.length, list.length)
+  assert.equal(deck[0], list[2])
+  for (let i = 1; i < deck.length; i++) {
+    assert.notEqual(deck[i], deck[i - 1], `下标 ${i} 出现相邻重复`)
+  }
+
+  // 退化随机源（恒返回 0）也必须终止且不出现相邻重复
+  const degen = buildShuffleOrder({
+    paths: ['a.mp3', 'b.mp3', 'c.mp3'],
+    excludeFirstPath: 'a.mp3',
+    strategy: 'true-random',
+    random: () => 0,
+  })
+  assert.equal(degen.length, 3)
+  assert.notEqual(degen[0], 'a.mp3')
+  for (let i = 1; i < degen.length; i++) {
+    assert.notEqual(degen[i], degen[i - 1])
+  }
+})
+
+test('buildShuffleOrder 性能：5000 首大队列在 no-repeat 与 rare-first 下均快速完成', () => {
+  const big = paths(5000)
+  const t0 = Date.now()
+  const d1 = buildShuffleOrder({ paths: big, anchorPath: big[123], strategy: 'no-repeat', random: seeded(1) })
+  const d2 = buildShuffleOrder({
+    paths: big,
+    anchorPath: big[123],
+    strategy: 'rare-first',
+    playCountOf: (p) => p.length % 17,
+    random: seeded(2),
+  })
+  const elapsed = Date.now() - t0
+  assert.equal(d1.length, 5000)
+  assert.equal(d2.length, 5000)
+  assert.equal(d1[0], big[123])
+  assert.equal(d2[0], big[123])
+  assert.ok(elapsed < 1000, `5000 首生成耗时过长: ${elapsed}ms`)
 })

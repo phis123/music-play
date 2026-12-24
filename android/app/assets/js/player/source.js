@@ -257,6 +257,9 @@ async function applySourceCand(idx) {
     if (newPath !== oldPath) {
       S.queuePaths = S.queuePaths.map((p) => p === oldPath ? newPath : p);
       if (Array.isArray(S.hist)) S.hist = S.hist.map((p) => p === oldPath ? newPath : p);
+      if (Array.isArray(S.originalQueuePaths) && S.originalQueuePaths.length) {
+        S.originalQueuePaths = S.originalQueuePaths.map((p) => p === oldPath ? newPath : p);
+      }
       if (S.favs.has(oldPath)) { S.favs.delete(oldPath); S.favs.add(newPath); saveFavs(); }
       S.playlists.forEach((pl) => { pl.tracks = pl.tracks.map((p) => p === oldPath ? newPath : p); });
       savePlaylists();

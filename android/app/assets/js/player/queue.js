@@ -5,13 +5,73 @@
 'use strict';
 window.MP = window.MP || {};
 
-function shuffled(list) {
-  const a = (list || []).slice();
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    const x = a[i]; a[i] = a[j]; a[j] = x;
+function buildShuffleDeckMobile(paths, opts) {
+  const options = opts || {};
+  const list = Array.isArray(paths) ? paths.slice() : [];
+  if (list.length <= 1) return list;
+  if (typeof MusicPlayRandom !== 'undefined' && typeof MusicPlayRandom.buildShuffleOrder === 'function') {
+    return MusicPlayRandom.buildShuffleOrder({
+      paths: list,
+      anchorPath: options.anchorPath != null ? options.anchorPath : null,
+      excludeFirstPath: options.excludeFirstPath != null ? options.excludeFirstPath : null,
+      strategy: S.randomStrategy || 'no-repeat',
+      playCountOf: getPlayCount,
+    });
   }
-  return a;
+  const anchor = options.anchorPath != null && list.includes(options.anchorPath) ? options.anchorPath : null;
+  const rest = anchor != null ? list.filter((p) => p !== anchor) : list;
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const x = rest[i]; rest[i] = rest[j]; rest[j] = x;
+  }
+  return anchor != null ? [anchor].concat(rest) : rest;
+}
+
+function replaceQueue(paths, opts) {
+  const options = opts || {};
+  const cleanPaths = Array.isArray(paths) ? paths.filter(Boolean) : [];
+  S.hist = [];
+  if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
+  S.originalQueuePaths = cleanPaths.slice();
+  if (!cleanPaths.length) {
+    S.queuePaths = [];
+    S.cur = -1;
+    return -1;
+  }
+  let anchorPath = null;
+  if (!options.randomStart) {
+    if (options.startPath && cleanPaths.includes(options.startPath)) {
+      anchorPath = options.startPath;
+    } else if (Number.isInteger(options.startIndex) && options.startIndex >= 0 && options.startIndex < cleanPaths.length) {
+      anchorPath = cleanPaths[options.startIndex];
+    } else {
+      anchorPath = cleanPaths[0];
+    }
+  }
+  if (S.mode === 'shuffle') {
+    S.queuePaths = buildShuffleDeckMobile(S.originalQueuePaths, { anchorPath: anchorPath });
+    S.cur = 0;
+  } else {
+    S.queuePaths = S.originalQueuePaths.slice();
+    S.cur = anchorPath != null ? Math.max(0, S.queuePaths.indexOf(anchorPath)) : 0;
+  }
+  return S.cur;
+}
+
+function rebuildShuffleDeckForCurrentTrack() {
+  S.hist = [];
+  if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
+  if (S.mode !== 'shuffle' || !S.queuePaths.length) return;
+  const curPath = (S.cur >= 0 && S.cur < S.queuePaths.length) ? S.queuePaths[S.cur] : null;
+  const base = (Array.isArray(S.originalQueuePaths) && S.originalQueuePaths.length)
+    ? S.originalQueuePaths
+    : S.queuePaths;
+  S.originalQueuePaths = base.slice();
+  S.queuePaths = buildShuffleDeckMobile(S.originalQueuePaths, { anchorPath: curPath });
+  S.cur = curPath ? Math.max(0, S.queuePaths.indexOf(curPath)) : 0;
+  paintShuffle();
+  savePlayerSession();
+  if (S.sheet && S.sheet.kind === 'queue') refreshOpenSheet();
 }
 
 const MODE_ICONS = {
@@ -36,10 +96,26 @@ function paintShuffle() {
   if (qc) qc.textContent = S.queuePaths.length ? String(S.queuePaths.length) : '';
 }
 
-function setPlayMode(mode) {
+function setPlayMode(mode, opts) {
+  const options = opts || {};
+  const prevMode = S.mode;
   S.mode = mode;
   S.shuffle = (mode === 'shuffle');
   S.hist = [];
+  if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
+  if (!options.skipRebuild && S.queuePaths.length) {
+    const curPath = (S.cur >= 0 && S.cur < S.queuePaths.length) ? S.queuePaths[S.cur] : null;
+    if (!Array.isArray(S.originalQueuePaths) || !S.originalQueuePaths.length) {
+      S.originalQueuePaths = S.queuePaths.slice();
+    }
+    if (mode === 'shuffle' && prevMode !== 'shuffle') {
+      S.queuePaths = buildShuffleDeckMobile(S.originalQueuePaths, { anchorPath: curPath });
+      S.cur = curPath ? Math.max(0, S.queuePaths.indexOf(curPath)) : 0;
+    } else if (prevMode === 'shuffle' && mode !== 'shuffle') {
+      S.queuePaths = S.originalQueuePaths.slice();
+      S.cur = curPath ? Math.max(0, S.queuePaths.indexOf(curPath)) : (S.queuePaths.length ? 0 : -1);
+    }
+  }
   try {
     localStorage.setItem('playMode', mode);
     localStorage.setItem('shuffle', S.shuffle ? '1' : '0');
@@ -48,9 +124,9 @@ function setPlayMode(mode) {
   savePlayerSession();
 }
 
-function ensureShuffle() {
+function ensureShuffle(skipRebuild) {
   if (S.mode === 'shuffle') return;
-  setPlayMode('shuffle');
+  setPlayMode('shuffle', { skipRebuild: !!skipRebuild });
 }
 
 function toggleShuffle() {
@@ -62,10 +138,9 @@ function toggleShuffle() {
 
 function playShuffleAll() {
   if (!S.tracks.length) return;
-  ensureShuffle();
-  const list = shuffled(S.tracks);
-  playAt(list, 0);
-  toast('随机播放 ' + list.length + ' 首');
+  ensureShuffle(true);
+  playAt(S.tracks, 0, { randomStart: true });
+  toast('随机播放 ' + S.tracks.length + ' 首');
 }
 
 function refreshOpenSheet() {
@@ -102,6 +177,8 @@ function applyQueueSnapshotMobile(snap) {
 function resetEmptyQueuePlaybackMobile() {
   const ctrl = getQueueCtrlMobile();
   applyQueueSnapshotMobile(ctrl ? ctrl.clearQueue() : { queuePaths: [], pos: -1, hist: [] });
+  S.originalQueuePaths = [];
+  if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
   S.playing = false;
   S._restoredNeedsPlay = false;
   if (A && A.pause) A.pause();
@@ -114,6 +191,8 @@ function resetEmptyQueuePlaybackMobile() {
 function clearQueueState() {
   const ctrl = getQueueCtrlMobile();
   applyQueueSnapshotMobile(ctrl ? ctrl.clearQueue() : { queuePaths: [], pos: -1, hist: [] });
+  S.originalQueuePaths = [];
+  if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
 }
 
 function replaceQueueState(paths, startPos) {
@@ -126,6 +205,8 @@ function replaceQueueState(paths, startPos) {
     S.cur = list.length ? Math.min(Math.max(0, startPos || 0), list.length - 1) : -1;
     S.hist = [];
   }
+  S.originalQueuePaths = S.queuePaths.slice();
+  if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
 }
 
 function removeQueueItemAt(rmIdx) {
@@ -133,7 +214,16 @@ function removeQueueItemAt(rmIdx) {
   const res = ctrl && ctrl.removeAt
     ? ctrl.removeAt({ queuePaths: S.queuePaths, pos: S.cur, hist: S.hist, index: rmIdx })
     : { removed: false, wasCurrent: false, removedPath: null, queuePaths: S.queuePaths, pos: S.cur, hist: S.hist };
-  if (res.removed) applyQueueSnapshotMobile(res);
+  if (res.removed) {
+    applyQueueSnapshotMobile(res);
+    if (!S.queuePaths.length) {
+      S.originalQueuePaths = [];
+      if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
+    } else if (Array.isArray(S.originalQueuePaths) && res.removedPath && !S.queuePaths.includes(res.removedPath)) {
+      const origIdx = S.originalQueuePaths.indexOf(res.removedPath);
+      if (origIdx >= 0) S.originalQueuePaths.splice(origIdx, 1);
+    }
+  }
   return res;
 }
 
@@ -145,8 +235,15 @@ function pruneDeletedPathFromQueue(path) {
   const res = ctrl && ctrl.removePath
     ? ctrl.removePath({ queuePaths: S.queuePaths, pos: S.cur, hist: S.hist, path })
     : { changed: false, removedCount: 0, wasCurrent: false, queuePaths: S.queuePaths, pos: S.cur, hist: S.hist };
+  if (Array.isArray(S.originalQueuePaths) && S.originalQueuePaths.length) {
+    S.originalQueuePaths = S.originalQueuePaths.filter((p) => p !== path);
+  }
   if (res.changed) {
     applyQueueSnapshotMobile(res);
+    if (!S.queuePaths.length) {
+      S.originalQueuePaths = [];
+      if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
+    }
     if (res.wasCurrent) {
       S.playing = false;
       S._restoredNeedsPlay = false;
@@ -177,8 +274,15 @@ function reconcileQueueWithLibrary() {
       isValidPath,
     })
     : { changed: false, removedCount: 0, wasCurrent: false, queuePaths: S.queuePaths, pos: S.cur, hist: S.hist };
+  if (Array.isArray(S.originalQueuePaths) && S.originalQueuePaths.length) {
+    S.originalQueuePaths = S.originalQueuePaths.filter(isValidPath);
+  }
   if (res.changed) {
     applyQueueSnapshotMobile(res);
+    if (!S.queuePaths.length) {
+      S.originalQueuePaths = [];
+      if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
+    }
     if (res.wasCurrent) {
       S.playing = false;
       S._restoredNeedsPlay = false;
@@ -196,6 +300,7 @@ function reconcileQueueWithLibrary() {
 function playNextInsert(t) {
   if (!t || !t.path) return;
   const ctrl = getQueueCtrlMobile();
+  const prevCurPath = (S.cur >= 0 && S.cur < S.queuePaths.length) ? S.queuePaths[S.cur] : null;
   const res = ctrl && ctrl.insertPlayNext
     ? ctrl.insertPlayNext({
       queuePaths: S.queuePaths,
@@ -214,9 +319,20 @@ function playNextInsert(t) {
     toast('开始播放：' + (t.title || ''));
     return;
   }
+  if (!Array.isArray(S.originalQueuePaths) || !S.originalQueuePaths.length) {
+    S.originalQueuePaths = S.queuePaths.slice();
+  }
   applyQueueSnapshotMobile(res);
+  if (S.mode !== 'shuffle') {
+    S.originalQueuePaths = S.queuePaths.slice();
+  } else if (!S.originalQueuePaths.includes(t.path)) {
+    const origCurIdx = prevCurPath ? S.originalQueuePaths.indexOf(prevCurPath) : -1;
+    if (origCurIdx >= 0) S.originalQueuePaths.splice(origCurIdx + 1, 0, t.path);
+    else S.originalQueuePaths.push(t.path);
+  }
   paintShuffle();
   savePlayerSession();
+  if (S.sheet && S.sheet.kind === 'queue') refreshOpenSheet();
   toast('已设为下一首播放：' + (t.title || ''));
 }
 
@@ -262,9 +378,12 @@ function playQueueIndex(index) {
   return true;
 }
 
-function playAt(list, i) {
-  if (!Array.isArray(list) || !list[i]) return;
-  replaceQueueState(list.map((x) => x.path), i);
+function playAt(list, i, opts) {
+  if (!Array.isArray(list) || !list.length) return;
+  const options = opts || {};
+  const paths = list.map((x) => x && x.path).filter(Boolean);
+  if (!paths.length) return;
+  replaceQueue(paths, { startIndex: i, randomStart: !!options.randomStart });
   playQueueIndex(S.cur);
 }
 
@@ -274,16 +393,36 @@ function queueNext(delta, autoEnded) {
     if (S._errSkipTimer) { clearTimeout(S._errSkipTimer); S._errSkipTimer = null; }
     S._consecutiveErrors = 0;
   }
-  const ctrl = getQueueCtrlMobile();
   const isValidPath = typeof _trackByPathMap !== 'undefined' && _trackByPathMap && typeof _trackByPathMap.has === 'function'
     ? (p) => _trackByPathMap.has(p) || Boolean(trackByPath(p))
     : (p) => Boolean(trackByPath(p));
+
+  if (S.mode === 'shuffle' && delta > 0 && S.cur + delta >= S.queuePaths.length) {
+    const lastPath = (S.cur >= 0 && S.cur < S.queuePaths.length) ? S.queuePaths[S.cur] : null;
+    const base = (Array.isArray(S.originalQueuePaths) && S.originalQueuePaths.length)
+      ? S.originalQueuePaths
+      : S.queuePaths;
+    const validBase = base.filter(isValidPath);
+    if (!validBase.length) {
+      resetEmptyQueuePlaybackMobile();
+      return;
+    }
+    S.originalQueuePaths = validBase.slice();
+    S.queuePaths = buildShuffleDeckMobile(S.originalQueuePaths, { excludeFirstPath: lastPath });
+    S.hist = [];
+    if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
+    if (!playQueueIndex(0)) resetEmptyQueuePlaybackMobile();
+    return;
+  }
+
+  const ctrl = getQueueCtrlMobile();
+  const effectiveMode = S.mode === 'shuffle' ? 'loop' : S.mode;
   const res = ctrl && ctrl.resolveStep
     ? ctrl.resolveStep({
       queuePaths: S.queuePaths,
       pos: S.cur,
       hist: S.hist,
-      mode: S.mode,
+      mode: effectiveMode,
       delta,
       autoEnded,
       maxHist: MOBILE_MAX_HIST,

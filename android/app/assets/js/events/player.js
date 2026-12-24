@@ -43,6 +43,9 @@ function handleSheetQueueSourceClick(e) {
     const res = removeQueueItemAt(rmIdx);
     if (res.removed) {
       if (!S.queuePaths.length) {
+        S.originalQueuePaths = [];
+        S.hist = [];
+        if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
         S.cur = -1;
         S.playing = false;
         S._restoredNeedsPlay = false;
@@ -92,7 +95,15 @@ function handleSheetQueueSourceClick(e) {
   }
   if (e.target.closest('[data-q-clear]')) {
     e.stopPropagation();
+<<<<<<< HEAD
     clearQueueState();
+=======
+    S.queuePaths = [];
+    S.originalQueuePaths = [];
+    S.hist = [];
+    if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
+    S.cur = -1;
+>>>>>>> refs/pr/40
     S.playing = false;
     if (A && A.pause) A.pause();
     paintPlayIcon();

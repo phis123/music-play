@@ -8,6 +8,7 @@ export const state = {
   tracks: [],
   cur: -1,
   queuePaths: [],
+  originalQueuePaths: [],
   qPos: -1,
   hist: [],
   mode: (function () { try { return localStorage.getItem('desk:mode') || 'loop' } catch { return 'loop' } })(),

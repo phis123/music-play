@@ -46,8 +46,8 @@ function handleSettingsClick(e) {
   if (randBtn) {
     e.stopPropagation();
     S.randomStrategy = randBtn.dataset.setRand || 'no-repeat';
-    S.shufflePlayed.clear();
     try { localStorage.setItem('mob:randomStrategy', S.randomStrategy); } catch (err) { }
+    rebuildShuffleDeckForCurrentTrack();
     render();
     const rNames = { 'no-repeat': '不重复随机', 'rare-first': '不常听优先随机', 'true-random': '真随机' };
     toast('随机策略：' + (rNames[S.randomStrategy] || '不重复随机'));
@@ -273,10 +273,10 @@ function handleSearchAndNavClick(e) {
   }
   if (e.target.closest('[data-list-shuffle]')) {
     e.stopPropagation();
-    const list = shuffled(filterAndSortTracks(currentListBaseTracks()));
+    const list = filterAndSortTracks(currentListBaseTracks());
     if (!list.length) { toast('列表为空'); return true; }
-    ensureShuffle();
-    playAt(list, 0);
+    ensureShuffle(true);
+    playAt(list, 0, { randomStart: true });
     toast('随机播放 ' + list.length + ' 首');
     return true;
   }
