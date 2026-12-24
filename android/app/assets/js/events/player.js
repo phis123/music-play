@@ -41,19 +41,36 @@ function handleSheetQueueSourceClick(e) {
     const rmIdx = +qRm.dataset.qRm;
     if (rmIdx >= 0 && rmIdx < S.queuePaths.length) {
       const wasCur = rmIdx === S.cur;
+      const wasPlaying = !!S.playing;
       S.queuePaths.splice(rmIdx, 1);
       if (!S.queuePaths.length) {
         S.cur = -1;
         S.playing = false;
+        S._restoredNeedsPlay = false;
         if (A && A.pause) A.pause();
         paintPlayIcon();
       } else if (wasCur) {
-        S.cur = Math.min(rmIdx, S.queuePaths.length - 1);
-        const nt = trackByPath(S.queuePaths[S.cur]);
-        if (nt) {
-          if (A) A.playEx(nt.path, nt.title || '', nt.artist || '', nt.cover || '');
-          showMini(nt);
-          loadLyrics(nt);
+        const nextIdx = Math.min(rmIdx, S.queuePaths.length - 1);
+        if (wasPlaying) {
+          if (playQueueIndex(nextIdx)) return true;
+          S.cur = nextIdx;
+          S.playing = false;
+          S._restoredNeedsPlay = false;
+          if (A && A.pause) A.pause();
+          paintPlayIcon();
+        } else {
+          S.cur = nextIdx;
+          S.playing = false;
+          S.pos = 0;
+          const nt = trackByPath(S.queuePaths[S.cur]);
+          if (nt) {
+            S._restoredNeedsPlay = true;
+            showMini(nt);
+            loadLyrics(nt);
+          } else {
+            S._restoredNeedsPlay = false;
+          }
+          paintPlayIcon();
         }
       } else if (rmIdx < S.cur) {
         S.cur--;
@@ -68,21 +85,7 @@ function handleSheetQueueSourceClick(e) {
   const qJump = e.target.closest('[data-q-jump]');
   if (qJump) {
     e.stopPropagation();
-    const jIdx = +qJump.dataset.qJump;
-    const jt = trackByPath(S.queuePaths[jIdx]);
-    if (jt) {
-      S.cur = jIdx;
-      S.playing = true;
-      S._restoredNeedsPlay = false;
-      pushRecent(jt.path);
-      if (A) A.playEx(jt.path, jt.title || '', jt.artist || '', jt.cover || '');
-      showMini(jt);
-      loadLyrics(jt);
-      paintPlayIcon();
-      savePlayerSession();
-      refreshOpenSheet();
-      updatePlayingRowInPlace();
-    }
+    playQueueIndex(+qJump.dataset.qJump);
     return true;
   }
   if (e.target.closest('[data-q-mode]')) {

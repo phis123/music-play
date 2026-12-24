@@ -648,3 +648,266 @@ test('WebView 稳态播放回归：onPlaying 去重不重写图标/时长，onTi
   sandbox.onAppResume()
   assert.equal(sandbox.S.overlayShown, false)
 })
+
+test('Android 队列播放统一入口：playQueueIndex / [data-q-rm] / [data-q-jump] 维持增益、计数、预取与暂停态不变量', () => {
+  const vm = require('node:vm')
+
+  const trackList = [
+    { path: '/sdcard/Music/a.mp3', title: 'Track A', artist: 'Artist A', cover: 'covA', duration: 180, _idx: 0 },
+    { path: '/sdcard/Music/b.mp3', title: 'Track B', artist: 'Artist B', cover: 'covB', duration: 200, _idx: 1 },
+    { path: '/sdcard/Music/c.mp3', title: 'Track C', artist: 'Artist C', cover: 'covC', duration: 220, _idx: 2 },
+  ]
+
+  function createQueueHarness(initialTracks = trackList) {
+    const calls = []
+    const trackMap = new Map(initialTracks.map((t) => [t.path, t]))
+    const dlg = { open: true, innerHTML: '' }
+    const npHeadSub = { textContent: '' }
+    const npQueueCount = { textContent: '' }
+    const miniIcon = { innerHTML: '' }
+    const npIcon = { innerHTML: '' }
+    const noopEl = {
+      classList: { toggle() {}, add() {}, remove() {}, contains() { return false } },
+      style: { setProperty() {} },
+      setAttribute() {},
+      querySelector() { return null },
+      querySelectorAll() { return [] },
+      textContent: '',
+      innerHTML: '',
+    }
+    const byId = {
+      npHeadSub,
+      npQueueCount,
+      miniIcon,
+      npIcon,
+      sheetDlg: dlg,
+    }
+
+    const sandbox = {
+      console,
+      setTimeout,
+      clearTimeout,
+      Math,
+      Number,
+      Array,
+      Object,
+      String,
+      Boolean,
+      Set,
+      Map,
+      JSON,
+      window: null,
+      localStorage: {
+        getItem() { return null },
+        setItem() {},
+        removeItem() {},
+      },
+      document: {
+        getElementById(id) { return byId[id] || null },
+        querySelector() { return null },
+        querySelectorAll() { return [] },
+        documentElement: { style: { setProperty() {} } },
+      },
+      $(sel) {
+        if (sel === '#miniIcon') return miniIcon
+        if (sel === '#npIcon') return npIcon
+        return noopEl
+      },
+      A: {
+        playEx(p, title, artist, cover) { calls.push(['playEx', p, title, artist, cover]) },
+        pause() { calls.push(['pause']) },
+        resume() { calls.push(['resume']) },
+        seek(ms) { calls.push(['seek', ms]) },
+        isPlaying() { return sandbox.S.playing },
+      },
+      S: {
+        tracks: initialTracks.slice(),
+        queuePaths: initialTracks.map((t) => t.path),
+        cur: 0,
+        playing: true,
+        pos: 42,
+        dur: 180,
+        mode: 'loop',
+        shuffle: false,
+        hist: [],
+        sheet: { kind: 'queue', arg: null },
+        _restoredNeedsPlay: false,
+        previewPath: null,
+        favs: new Set(),
+        covers: new Map(),
+        shufflePlayed: new Set(),
+        randomStrategy: 'no-repeat',
+      },
+      trackByPath(p) { return trackMap.get(p) || null },
+      pushRecent(p) { calls.push(['pushRecent', p]) },
+      incPlayCount(p) { calls.push(['incPlayCount', p]) },
+      applyCurrentTrackGain() { calls.push(['applyCurrentTrackGain', sandbox.S.queuePaths[sandbox.S.cur]]) },
+      prefetchNextTrackLoudnessMobile() { calls.push(['prefetchNextTrackLoudnessMobile', sandbox.S.cur]) },
+      showMini(t) { calls.push(['showMini', t && t.path]) },
+      loadLyrics(t) { calls.push(['loadLyrics', t && t.path]) },
+      savePlayerSession() { calls.push(['savePlayerSession', sandbox.S.cur, sandbox.S.pos]) },
+      updatePlayingRowInPlace() { calls.push(['updatePlayingRowInPlace', sandbox.S.cur, sandbox.S.playing]) },
+      sheetDlg() { return dlg },
+      sheetHtml() { calls.push(['sheetHtml']); return '<div/>' },
+      toast() {},
+      diag() {},
+      render() {},
+      closeSheet() {},
+      getPlayCount() { return 0 },
+    }
+    sandbox.window = sandbox
+    vm.createContext(sandbox)
+
+    const queueSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/player/queue.js'), 'utf8')
+    const eventsPlayerSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/events/player.js'), 'utf8')
+    const playbackSrc = fs.readFileSync(path.join(ASSETS_DIR, 'js/player/playback.js'), 'utf8')
+    vm.runInContext(queueSrc, sandbox, { filename: 'player/queue.js' })
+    vm.runInContext(eventsPlayerSrc, sandbox, { filename: 'events/player.js' })
+    // 仅从 playback.js 引入 togglePlayPause 与 paintPlayIcon，保留其余测试桩
+    const toggleMatch = playbackSrc.match(/function togglePlayPause\(\)[\s\S]*?\n\}/)
+    assert.ok(toggleMatch, 'playback.js 应定义 togglePlayPause')
+    vm.runInContext(toggleMatch[0], sandbox, { filename: 'player/playback.js' })
+
+    // 包装 paintPlayIcon / paintShuffle / refreshOpenSheet 以记录调用
+    sandbox.paintPlayIcon = () => { calls.push(['paintPlayIcon', sandbox.S.playing]) }
+    const origPaintShuffle = sandbox.paintShuffle
+    sandbox.paintShuffle = () => { calls.push(['paintShuffle', sandbox.S.cur, sandbox.S.queuePaths.length]); origPaintShuffle() }
+    const origRefresh = sandbox.refreshOpenSheet
+    sandbox.refreshOpenSheet = () => { calls.push(['refreshOpenSheet']); origRefresh() }
+
+    function clickEvent(attrName, attrValue) {
+      const el = { dataset: {} }
+      const camel = attrName.replace(/^data-/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase())
+      el.dataset[camel] = String(attrValue)
+      return {
+        stopPropagation() {},
+        target: {
+          closest(sel) { return sel === `[${attrName}]` ? el : null },
+        },
+      }
+    }
+
+    return { sandbox, calls, clickEvent, trackMap }
+  }
+
+  // 1) 播放中移除当前曲目：通过 playQueueIndex 触发完整播放链路
+  {
+    const { sandbox, calls, clickEvent } = createQueueHarness()
+    sandbox.S.cur = 0
+    sandbox.S.playing = true
+    sandbox.S._restoredNeedsPlay = true
+
+    const handled = sandbox.handleSheetQueueSourceClick(clickEvent('data-q-rm', 0))
+    assert.equal(handled, true)
+    assert.equal(sandbox.S.cur, 0)
+    assert.equal(sandbox.S.playing, true)
+    assert.equal(sandbox.S._restoredNeedsPlay, false)
+    assert.deepEqual(sandbox.S.queuePaths, ['/sdcard/Music/b.mp3', '/sdcard/Music/c.mp3'])
+
+    const names = calls.map((c) => c[0])
+    for (const fn of [
+      'pushRecent', 'incPlayCount', 'applyCurrentTrackGain', 'playEx',
+      'prefetchNextTrackLoudnessMobile', 'showMini', 'loadLyrics',
+      'paintPlayIcon', 'paintShuffle', 'savePlayerSession',
+      'refreshOpenSheet', 'updatePlayingRowInPlace',
+    ]) {
+      assert.ok(names.includes(fn), `播放中移除当前曲目应调用 ${fn}`)
+    }
+    assert.ok(
+      names.indexOf('applyCurrentTrackGain') < names.indexOf('playEx'),
+      'applyCurrentTrackGain 必须在 A.playEx 之前调用'
+    )
+    assert.deepEqual(calls.find((c) => c[0] === 'playEx'), ['playEx', '/sdcard/Music/b.mp3', 'Track B', 'Artist B', 'covB'])
+    assert.equal(sandbox.document.getElementById('npHeadSub').textContent, '顺序循环 · 1 / 2')
+  }
+
+  // 2) 暂停中移除当前曲目：不启动原生播放，保持 S.playing=false、S.pos=0、S._restoredNeedsPlay=true，后续点播放可正常起播替代曲目
+  {
+    const { sandbox, calls, clickEvent } = createQueueHarness()
+    sandbox.S.cur = 0
+    sandbox.S.playing = false
+    sandbox.S.pos = 95
+
+    const handled = sandbox.handleSheetQueueSourceClick(clickEvent('data-q-rm', 0))
+    assert.equal(handled, true)
+    assert.equal(sandbox.S.cur, 0)
+    assert.equal(sandbox.S.playing, false)
+    assert.equal(sandbox.S.pos, 0)
+    assert.equal(sandbox.S._restoredNeedsPlay, true)
+
+    const names = calls.map((c) => c[0])
+    assert.equal(names.includes('playEx'), false, '暂停中移除当前曲目不得调用 A.playEx')
+    for (const fn of [
+      'showMini', 'loadLyrics', 'paintPlayIcon', 'paintShuffle',
+      'savePlayerSession', 'refreshOpenSheet', 'updatePlayingRowInPlace',
+    ]) {
+      assert.ok(names.includes(fn), `暂停中移除当前曲目应更新 UI: ${fn}`)
+    }
+
+    // 用户随后点击播放：togglePlayPause 应借助 _restoredNeedsPlay 播放替代曲目 B
+    calls.length = 0
+    sandbox.togglePlayPause()
+    assert.equal(sandbox.S.playing, true)
+    assert.equal(sandbox.S._restoredNeedsPlay, false)
+    assert.deepEqual(calls.find((c) => c[0] === 'playEx'), ['playEx', '/sdcard/Music/b.mp3', 'Track B', 'Artist B', 'covB'])
+    assert.ok(calls.some((c) => c[0] === 'applyCurrentTrackGain'))
+    assert.ok(calls.some((c) => c[0] === 'prefetchNextTrackLoudnessMobile'))
+  }
+
+  // 3) 移除当前曲目后替代曲目无法解析（trackByPath 返回 null）：不抛异常、不调用 A.playEx、保持 S.playing=false
+  {
+    const { sandbox, calls, clickEvent, trackMap } = createQueueHarness()
+    trackMap.delete('/sdcard/Music/b.mp3')
+    sandbox.S.cur = 0
+    sandbox.S.playing = true
+
+    assert.doesNotThrow(() => sandbox.handleSheetQueueSourceClick(clickEvent('data-q-rm', 0)))
+    assert.equal(sandbox.S.playing, false)
+    assert.equal(calls.some((c) => c[0] === 'playEx'), false)
+    assert.ok(calls.some((c) => c[0] === 'pause'))
+  }
+
+  // 4) 移除队列最后一首：暂停原生播放并重置 S.cur = -1
+  {
+    const { sandbox, calls, clickEvent } = createQueueHarness([trackList[0]])
+    sandbox.S.cur = 0
+    sandbox.S.playing = true
+
+    sandbox.handleSheetQueueSourceClick(clickEvent('data-q-rm', 0))
+    assert.equal(sandbox.S.cur, -1)
+    assert.equal(sandbox.S.playing, false)
+    assert.ok(calls.some((c) => c[0] === 'pause'))
+    assert.equal(calls.some((c) => c[0] === 'playEx'), false)
+  }
+
+  // 5) [data-q-jump] 切歌：统一走 playQueueIndex，补齐 gain、incPlayCount、prefetch 与 paintShuffle
+  {
+    const { sandbox, calls, clickEvent } = createQueueHarness()
+    sandbox.S.cur = 0
+    sandbox.S.playing = false
+    sandbox.S._restoredNeedsPlay = true
+
+    const handled = sandbox.handleSheetQueueSourceClick(clickEvent('data-q-jump', 2))
+    assert.equal(handled, true)
+    assert.equal(sandbox.S.cur, 2)
+    assert.equal(sandbox.S.playing, true)
+    assert.equal(sandbox.S._restoredNeedsPlay, false)
+
+    const names = calls.map((c) => c[0])
+    for (const fn of [
+      'pushRecent', 'incPlayCount', 'applyCurrentTrackGain', 'playEx',
+      'prefetchNextTrackLoudnessMobile', 'showMini', 'loadLyrics',
+      'paintPlayIcon', 'paintShuffle', 'savePlayerSession',
+      'refreshOpenSheet', 'updatePlayingRowInPlace',
+    ]) {
+      assert.ok(names.includes(fn), `[data-q-jump] 应调用 ${fn}`)
+    }
+    assert.ok(
+      names.indexOf('applyCurrentTrackGain') < names.indexOf('playEx'),
+      '[data-q-jump] 的 applyCurrentTrackGain 必须在 A.playEx 之前调用'
+    )
+    assert.deepEqual(calls.find((c) => c[0] === 'playEx'), ['playEx', '/sdcard/Music/c.mp3', 'Track C', 'Artist C', 'covC'])
+    assert.equal(sandbox.document.getElementById('npHeadSub').textContent, '顺序循环 · 3 / 3')
+  }
+})
+

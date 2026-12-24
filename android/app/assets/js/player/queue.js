@@ -125,15 +125,15 @@ function pickNextShuffleIndexMobile() {
   });
 }
 
-function playAt(list, i) {
-  const t = list[i];
-  if (!t) return;
-  pushRecent(t.path);
-  incPlayCount(t.path);
-  S.queuePaths = list.map((x) => x.path);
-  S.cur = i;
+function playQueueIndex(index) {
+  if (!Number.isInteger(index) || index < 0 || index >= S.queuePaths.length) return false;
+  const t = trackByPath(S.queuePaths[index]);
+  if (!t) return false;
+  S.cur = index;
   S.playing = true;
   S._restoredNeedsPlay = false;
+  pushRecent(t.path);
+  incPlayCount(t.path);
   applyCurrentTrackGain();
   if (A) A.playEx(t.path, t.title || '', t.artist || '', t.cover || '');
   prefetchNextTrackLoudnessMobile();
@@ -142,7 +142,15 @@ function playAt(list, i) {
   paintPlayIcon();
   paintShuffle();
   savePlayerSession();
+  if (S.sheet && (S.sheet.kind === 'queue' || S.sheet.kind === 'npset')) refreshOpenSheet();
   updatePlayingRowInPlace();
+  return true;
+}
+
+function playAt(list, i) {
+  if (!Array.isArray(list) || !list[i]) return;
+  S.queuePaths = list.map((x) => x.path);
+  playQueueIndex(i);
 }
 
 function queueNext(delta, autoEnded) {
@@ -161,21 +169,5 @@ function queueNext(delta, autoEnded) {
     if (i < 0) i = S.queuePaths.length - 1;
     if (i >= S.queuePaths.length) i = 0;
   }
-  const t = trackByPath(S.queuePaths[i]);
-  if (!t) return;
-  pushRecent(t.path);
-  incPlayCount(t.path);
-  S.cur = i;
-  S.playing = true;
-  S._restoredNeedsPlay = false;
-  applyCurrentTrackGain();
-  if (A) A.playEx(t.path, t.title || '', t.artist || '', t.cover || '');
-  prefetchNextTrackLoudnessMobile();
-  showMini(t);
-  loadLyrics(t);
-  paintPlayIcon();
-  paintShuffle();
-  savePlayerSession();
-  if (S.sheet && (S.sheet.kind === 'queue' || S.sheet.kind === 'npset')) refreshOpenSheet();
-  updatePlayingRowInPlace();
+  playQueueIndex(i);
 }
