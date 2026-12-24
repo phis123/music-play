@@ -4,16 +4,23 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -150,9 +157,38 @@ public class PlaybackSecurityTest {
         }
     }
 
-    private static void testResolveAllowedPlaybackUrlBlocksLoopbackBeforeConnect() throws Exception {
+    private static void assertNoPreviewTempFiles(File cacheDir, String msg) {
+        File previewDir = new File(cacheDir, BridgeNet.PREVIEW_CACHE_SUBDIR);
+        if (!previewDir.exists()) {
+            passed++;
+            return;
+        }
+        File[] files = previewDir.listFiles();
+        int count = files == null ? 0 : files.length;
+        assertEquals(0, count, msg + " (leftover temp files=" + count + ")");
+    }
+
+    private static BridgeNet.ConnectionFactory localServerConnectionFactory(final int port) {
+        return new BridgeNet.ConnectionFactory() {
+            @Override
+            public HttpURLConnection open(
+                    BridgeNet.ValidatedTarget target, String method, int connectMs, int readMs) throws IOException {
+                String file = target.url.getFile();
+                URL localUrl = new URL("http", "127.0.0.1", port, file == null ? "" : file);
+                HttpURLConnection c = (HttpURLConnection) localUrl.openConnection();
+                c.setRequestMethod(method);
+                c.setConnectTimeout(connectMs);
+                c.setReadTimeout(readMs);
+                c.setInstanceFollowRedirects(false);
+                return c;
+            }
+        };
+    }
+
+    private static void testFetchPreviewBlocksLoopbackBeforeConnect() throws Exception {
         final AtomicInteger hits = new AtomicInteger(0);
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        Path cacheRoot = Files.createTempDirectory("mp-preview-loopback-test-");
         try {
             server.createContext("/secret.mp3", new HttpHandler() {
                 @Override
@@ -166,14 +202,315 @@ public class PlaybackSecurityTest {
             int port = server.getAddress().getPort();
             String url = "http://127.0.0.1:" + port + "/secret.mp3";
             try {
-                BridgeNet.resolveAllowedPlaybackUrl(url, 2000, 2000);
-                throw new AssertionError("Expected resolveAllowedPlaybackUrl to reject loopback URL");
+                BridgeNet.fetchPreviewToTempFile(url, cacheRoot.toFile(), 2000, 2000, null);
+                throw new AssertionError("Expected fetchPreviewToTempFile to reject loopback URL");
             } catch (IOException expected) {
                 passed++;
             }
             assertEquals(0, hits.get(), "Loopback server must never receive any request");
+            assertNoPreviewTempFiles(cacheRoot.toFile(), "loopback rejection should leave no temp files");
         } finally {
             server.stop(0);
+            deleteRecursive(cacheRoot.toFile());
+        }
+    }
+
+    private static void testFetchPreviewRejectsRedirectsAndHeadGetMismatch() throws Exception {
+        final AtomicInteger secretHits = new AtomicInteger(0);
+        final AtomicInteger headHits = new AtomicInteger(0);
+        final AtomicInteger getHits = new AtomicInteger(0);
+        final InetAddress pubIp = InetAddress.getByAddress(new byte[]{59, 111, (byte) 160, (byte) 195});
+        final InetAddress loopbackIp = InetAddress.getByAddress(new byte[]{127, 0, 0, 1});
+
+        BridgeNet.HostResolver resolver = new BridgeNet.HostResolver() {
+            @Override
+            public InetAddress[] resolve(String host) {
+                if ("rebind.music.126.net".equalsIgnoreCase(host)) {
+                    return new InetAddress[]{loopbackIp};
+                }
+                return new InetAddress[]{pubIp};
+            }
+        };
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        Path cacheRoot = Files.createTempDirectory("mp-preview-redirect-test-");
+        try {
+            final int port = server.getAddress().getPort();
+            server.createContext("/redirect-evil.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    exchange.getResponseHeaders().add("Location", "https://evil.com/pwn.mp3");
+                    exchange.sendResponseHeaders(302, -1);
+                    exchange.close();
+                }
+            });
+            server.createContext("/redirect-loopback.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    exchange.getResponseHeaders().add("Location", "http://127.0.0.1:" + port + "/secret.mp3");
+                    exchange.sendResponseHeaders(302, -1);
+                    exchange.close();
+                }
+            });
+            server.createContext("/redirect-rebind.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    exchange.getResponseHeaders().add("Location", "https://rebind.music.126.net/secret.mp3");
+                    exchange.sendResponseHeaders(302, -1);
+                    exchange.close();
+                }
+            });
+            server.createContext("/head200-get302.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    if ("HEAD".equalsIgnoreCase(exchange.getRequestMethod())) {
+                        headHits.incrementAndGet();
+                        exchange.getResponseHeaders().add("Content-Type", "audio/mpeg");
+                        exchange.sendResponseHeaders(200, -1);
+                    } else {
+                        getHits.incrementAndGet();
+                        exchange.getResponseHeaders().add("Location", "http://127.0.0.1:" + port + "/secret.mp3");
+                        exchange.sendResponseHeaders(302, -1);
+                    }
+                    exchange.close();
+                }
+            });
+            server.createContext("/secret.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    secretHits.incrementAndGet();
+                    byte[] body = "TOP-SECRET".getBytes("UTF-8");
+                    exchange.getResponseHeaders().add("Content-Type", "audio/mpeg");
+                    exchange.sendResponseHeaders(200, body.length);
+                    OutputStream os = exchange.getResponseBody();
+                    os.write(body);
+                    os.close();
+                }
+            });
+            server.start();
+
+            BridgeNet.ConnectionFactory cf = localServerConnectionFactory(port);
+            String[] blockedCases = new String[]{
+                    "https://m7.music.126.net/redirect-evil.mp3",
+                    "https://m7.music.126.net/redirect-loopback.mp3",
+                    "https://m7.music.126.net/redirect-rebind.mp3",
+                    "https://m7.music.126.net/head200-get302.mp3",
+            };
+            for (String url : blockedCases) {
+                try {
+                    BridgeNet.fetchPreviewToTempFile(url, cacheRoot.toFile(), 2000, 2000, 65536, resolver, cf, null);
+                    throw new AssertionError("Expected preview fetch to reject: " + url);
+                } catch (IOException expected) {
+                    passed++;
+                }
+            }
+            assertEquals(0, headHits.get(), "Preview fetcher must use GET directly and never rely on HEAD pre-validation");
+            assertEquals(1, getHits.get(), "HEAD-200/GET-302 endpoint must be hit with GET and rejected on redirect");
+            assertEquals(0, secretHits.get(), "Redirect target on loopback/disallowed host must never be contacted");
+            assertNoPreviewTempFiles(cacheRoot.toFile(), "rejected redirects must not leave temp files");
+        } finally {
+            server.stop(0);
+            deleteRecursive(cacheRoot.toFile());
+        }
+    }
+
+    private static void testFetchPreviewEnforcesByteCapContentTypeAndCancel() throws Exception {
+        final InetAddress pubIp = InetAddress.getByAddress(new byte[]{59, 111, (byte) 160, (byte) 195});
+        BridgeNet.HostResolver resolver = new BridgeNet.HostResolver() {
+            @Override
+            public InetAddress[] resolve(String host) {
+                return new InetAddress[]{pubIp};
+            }
+        };
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        Path cacheRoot = Files.createTempDirectory("mp-preview-limits-test-");
+        try {
+            final int port = server.getAddress().getPort();
+            final byte[] twoKb = new byte[2048];
+            Arrays.fill(twoKb, (byte) 0x55);
+
+            server.createContext("/too-big-header.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    exchange.getResponseHeaders().add("Content-Type", "audio/mpeg");
+                    exchange.sendResponseHeaders(200, twoKb.length);
+                    OutputStream os = exchange.getResponseBody();
+                    os.write(twoKb);
+                    os.close();
+                }
+            });
+            server.createContext("/too-big-chunked.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    exchange.getResponseHeaders().add("Content-Type", "audio/mpeg");
+                    exchange.sendResponseHeaders(200, 0);
+                    OutputStream os = exchange.getResponseBody();
+                    os.write(twoKb);
+                    os.close();
+                }
+            });
+            server.createContext("/html-error.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    byte[] body = "<html><body>forbidden</body></html>".getBytes("UTF-8");
+                    exchange.getResponseHeaders().add("Content-Type", "text/html; charset=utf-8");
+                    exchange.sendResponseHeaders(200, body.length);
+                    OutputStream os = exchange.getResponseBody();
+                    os.write(body);
+                    os.close();
+                }
+            });
+            server.createContext("/cancel-me.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    exchange.getResponseHeaders().add("Content-Type", "audio/mpeg");
+                    exchange.sendResponseHeaders(200, twoKb.length);
+                    OutputStream os = exchange.getResponseBody();
+                    os.write(twoKb);
+                    os.close();
+                }
+            });
+            server.start();
+
+            BridgeNet.ConnectionFactory cf = localServerConnectionFactory(port);
+
+            // 1) Content-Length exceeding cap rejected
+            try {
+                BridgeNet.fetchPreviewToTempFile(
+                        "https://m7.music.126.net/too-big-header.mp3",
+                        cacheRoot.toFile(), 2000, 2000, 1024, resolver, cf, null);
+                throw new AssertionError("Expected Content-Length > cap to be rejected");
+            } catch (IOException expected) {
+                passed++;
+            }
+            assertNoPreviewTempFiles(cacheRoot.toFile(), "header cap rejection should leave no temp files");
+
+            // 2) Chunked stream exceeding cap rejected & partial temp file deleted
+            try {
+                BridgeNet.fetchPreviewToTempFile(
+                        "https://m7.music.126.net/too-big-chunked.mp3",
+                        cacheRoot.toFile(), 2000, 2000, 1024, resolver, cf, null);
+                throw new AssertionError("Expected chunked stream > cap to be rejected");
+            } catch (IOException expected) {
+                passed++;
+            }
+            assertNoPreviewTempFiles(cacheRoot.toFile(), "stream cap rejection should delete partial temp file");
+
+            // 3) Non-audio content type rejected
+            try {
+                BridgeNet.fetchPreviewToTempFile(
+                        "https://m7.music.126.net/html-error.mp3",
+                        cacheRoot.toFile(), 2000, 2000, 65536, resolver, cf, null);
+                throw new AssertionError("Expected text/html preview response to be rejected");
+            } catch (IOException expected) {
+                passed++;
+            }
+            assertNoPreviewTempFiles(cacheRoot.toFile(), "non-audio rejection should leave no temp files");
+
+            // 4) Cancelled preview download aborts cleanly and leaves no partial temp files
+            final AtomicBoolean cancelled = new AtomicBoolean(false);
+            BridgeNet.PreviewCancelCheck cancelCheck = new BridgeNet.PreviewCancelCheck() {
+                @Override
+                public boolean isCancelled() {
+                    return cancelled.get();
+                }
+
+                @Override
+                public void onConnectionOpened(HttpURLConnection conn) {
+                    if (conn != null) {
+                        cancelled.set(true);
+                    }
+                }
+            };
+            try {
+                BridgeNet.fetchPreviewToTempFile(
+                        "https://m7.music.126.net/cancel-me.mp3",
+                        cacheRoot.toFile(), 2000, 2000, 65536, resolver, cf, cancelCheck);
+                throw new AssertionError("Expected cancelled preview fetch to throw PreviewCancelledException");
+            } catch (BridgeNet.PreviewCancelledException expected) {
+                passed++;
+            }
+            assertNoPreviewTempFiles(cacheRoot.toFile(), "cancelled preview must not leave partial temp files");
+        } finally {
+            server.stop(0);
+            deleteRecursive(cacheRoot.toFile());
+        }
+    }
+
+    private static void testFetchPreviewValidRedirectAndFileDescriptorOnlyBinding() throws Exception {
+        final InetAddress pubIp = InetAddress.getByAddress(new byte[]{59, 111, (byte) 160, (byte) 195});
+        BridgeNet.HostResolver resolver = new BridgeNet.HostResolver() {
+            @Override
+            public InetAddress[] resolve(String host) {
+                return new InetAddress[]{pubIp};
+            }
+        };
+
+        final byte[] expectedAudio = "ID3-TEST-PREVIEW-AUDIO-PAYLOAD".getBytes("UTF-8");
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        Path cacheRoot = Files.createTempDirectory("mp-preview-ok-test-");
+        try {
+            final int port = server.getAddress().getPort();
+            server.createContext("/ok-redirect.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    exchange.getResponseHeaders().add("Location", "https://m8.music.126.net/final.mp3");
+                    exchange.sendResponseHeaders(302, -1);
+                    exchange.close();
+                }
+            });
+            server.createContext("/final.mp3", new HttpHandler() {
+                @Override
+                public void handle(HttpExchange exchange) throws IOException {
+                    exchange.getResponseHeaders().add("Content-Type", "audio/mpeg");
+                    exchange.sendResponseHeaders(200, expectedAudio.length);
+                    OutputStream os = exchange.getResponseBody();
+                    os.write(expectedAudio);
+                    os.close();
+                }
+            });
+            server.start();
+
+            BridgeNet.ConnectionFactory cf = localServerConnectionFactory(port);
+            File previewFile = BridgeNet.fetchPreviewToTempFile(
+                    "https://m7.music.126.net/ok-redirect.mp3",
+                    cacheRoot.toFile(), 2000, 2000, 65536, resolver, cf, null);
+            assertTrue(previewFile != null && previewFile.isFile(), "valid allowlisted redirect should produce temp file");
+
+            final AtomicInteger localStringCalls = new AtomicInteger(0);
+            final AtomicInteger fdCalls = new AtomicInteger(0);
+            final ByteArrayOutputStream readBack = new ByteArrayOutputStream();
+            BridgeNet.PlaybackSink sink = new BridgeNet.PlaybackSink() {
+                @Override
+                public void setLocalFile(String canonicalPath) {
+                    localStringCalls.incrementAndGet();
+                }
+
+                @Override
+                public void setPreviewFileDescriptor(FileDescriptor fd) throws IOException {
+                    fdCalls.incrementAndGet();
+                    assertTrue(fd != null && fd.valid(), "FileDescriptor passed to sink must be valid");
+                    FileInputStream fis = new FileInputStream(fd);
+                    byte[] buf = new byte[256];
+                    int n;
+                    while ((n = fis.read(buf)) > 0) {
+                        readBack.write(buf, 0, n);
+                    }
+                }
+            };
+
+            BridgeNet.bindPreviewFile(previewFile, sink);
+            assertEquals(0, localStringCalls.get(), "Remote preview must never pass a raw URL string to setDataSource(String)");
+            assertEquals(1, fdCalls.get(), "Remote preview must bind via FileDescriptor");
+            assertEquals(new String(expectedAudio, "UTF-8"), new String(readBack.toByteArray(), "UTF-8"),
+                    "FileDescriptor content must match fetched audio payload");
+
+            BridgeNet.clearPreviewCacheDir(cacheRoot.toFile());
+            assertNoPreviewTempFiles(cacheRoot.toFile(), "clearPreviewCacheDir must remove cached preview temp files");
+        } finally {
+            server.stop(0);
+            deleteRecursive(cacheRoot.toFile());
         }
     }
 
@@ -437,7 +774,10 @@ public class PlaybackSecurityTest {
 
     public static void main(String[] args) throws Exception {
         testValidateUrlRejectsDisallowedInputs();
-        testResolveAllowedPlaybackUrlBlocksLoopbackBeforeConnect();
+        testFetchPreviewBlocksLoopbackBeforeConnect();
+        testFetchPreviewRejectsRedirectsAndHeadGetMismatch();
+        testFetchPreviewEnforcesByteCapContentTypeAndCancel();
+        testFetchPreviewValidRedirectAndFileDescriptorOnlyBinding();
         testPlaybackPathGuard();
         testBridgeNetDownloadFilenameAndContainment();
         System.out.println("PlaybackSecurityTest OK (" + passed + " assertions passed)");

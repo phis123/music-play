@@ -727,6 +727,7 @@ public class PlaybackService extends Service {
     public void pause() {
         playGen.incrementAndGet();
         pendingFocusPause = false;
+        preparing = false;
         Diag.write(TAG, "pause thread=" + Thread.currentThread().getName() + " pos=" + positionMs());
         if (!hasEngine()) { notifyPlayerError(-2, 0); return; }
         engine.pause();
@@ -759,20 +760,36 @@ public class PlaybackService extends Service {
     }
 
     private void reopenLast(final String why) {
-        if (lastUrl == null || lastUrl.isEmpty()) {
+        if (lastUrl == null || lastUrl.trim().isEmpty()) {
             notifyPlayerError(-1, 0);
             return;
         }
+        final String trimmed = lastUrl.trim();
+        final String safeSource;
+        if (PlaybackPathGuard.hasUriScheme(trimmed)) {
+            if (!BridgeNet.isAllowedHttpUrlSyntax(trimmed)) {
+                Diag.write(TAG, why + "：拒绝非法远程 URL " + trimmed);
+                notifyPlayerError(-1, 0);
+                return;
+            }
+            safeSource = trimmed;
+        } else {
+            safeSource = BridgeStorage.resolveAllowedPlaybackFile(this, trimmed);
+            if (safeSource == null) {
+                Diag.write(TAG, why + "：拒绝非法本地路径 " + trimmed);
+                notifyPlayerError(-1, 0);
+                return;
+            }
+        }
         playGen.incrementAndGet();
-        final String url = lastUrl;
         final int pos = lastPosMs > 0 ? lastPosMs : positionMs();
-        Diag.write(TAG, why + "：重开 " + url + " @" + pos + "ms");
+        Diag.write(TAG, why + "：重开 " + safeSource + " @" + pos + "ms");
         preparing = true;
         pendingFocusPause = false;
         requestFocus();
         if (!hasEngine()) initEngine();
         applyGainInternal();
-        engine.playUrl(url, pos);
+        engine.playUrl(safeSource, pos);
     }
 
     public void toggle() { if (playing) pause(); else resume(); }

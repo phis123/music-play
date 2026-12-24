@@ -337,7 +337,7 @@ test('Android SSRF 防重绑定契约：BridgeNet.validateUrl 返回已校验 IP
   assert.match(bridgeNet, /new\s+URL\s*\(\s*target\.url\s*,\s*loc\.trim\s*\(\s*\)\s*\)/)
 })
 
-test('Android 播放 URL 与本地路径安全防线：Bridge/PlaybackService/PlayerEngine 均接入白名单与目录边界校验', () => {
+test('Android 播放 URL 与本地路径安全防线：Bridge/PlaybackService/PlayerEngine 均接入白名单、BridgeNet 试听落盘与目录边界校验', () => {
   const bridge = fs.readFileSync(path.join(JAVA_DIR, 'Bridge.java'), 'utf8')
   const service = fs.readFileSync(path.join(JAVA_DIR, 'PlaybackService.java'), 'utf8')
   const engine = fs.readFileSync(path.join(JAVA_DIR, 'PlayerEngine.java'), 'utf8')
@@ -346,13 +346,19 @@ test('Android 播放 URL 与本地路径安全防线：Bridge/PlaybackService/Pl
   assert.equal(fs.existsSync(path.join(JAVA_DIR, 'PlaybackPathGuard.java')), true)
   assert.match(bridge, /storage\.resolveAllowedPlaybackFile\s*\(\s*path\s*\)/)
   assert.match(bridge, /BridgeNet\.isAllowedHttpUrlSyntax\s*\(\s*url\s*\)/)
-  assert.match(bridge, /net\.resolvePlaybackUrlAsync\s*\(/)
+  assert.doesNotMatch(bridge, /resolvePlaybackUrlAsync\s*\(/)
   assert.match(service, /coverOf\s*\([\s\S]*?BridgeStorage\.resolveAllowedPlaybackFile\s*\(\s*this\s*,\s*path\s*\)/)
   assert.match(service, /playUrl\s*\([\s\S]*?BridgeStorage\.resolveAllowedPlaybackFile\s*\(\s*this\s*,/)
-  assert.match(engine, /validateDataSource\s*\(\s*url\s*\)/)
-  assert.match(engine, /BridgeNet\.validateUrl\s*\(/)
+  assert.match(service, /reopenLast\s*\([\s\S]*?BridgeNet\.isAllowedHttpUrlSyntax\s*\(/)
+  assert.match(engine, /bindDataSource\s*\(\s*url\s*,\s*myGen\s*\)/)
+  assert.match(engine, /BridgeNet\.fetchPreviewToTempFile\s*\(/)
+  assert.match(engine, /BridgeNet\.bindPreviewFile\s*\(/)
+  assert.match(engine, /mp\.setDataSource\s*\(\s*fd\s*\)/)
+  assert.doesNotMatch(engine, /BridgeNet\.validateUrl\s*\([^)]*\)\.url\.toString\s*\(\s*\)/)
   assert.match(engine, /BridgeStorage\.resolveAllowedPlaybackFile\s*\(/)
-  assert.match(net, /resolveAllowedPlaybackUrl\s*\(/)
+  assert.match(net, /fetchPreviewToTempFile\s*\(/)
+  assert.match(net, /openAllowedGet\s*\(/)
+  assert.doesNotMatch(net, /resolveAllowedPlaybackUrl\s*\(/)
 })
 
 test('Android JVM 单测：BridgeNet.validateUrl 与 PlaybackPathGuard 拦截 SSRF/私网/越界路径/逃逸符号链接', (t) => {
