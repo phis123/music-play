@@ -2,6 +2,7 @@ package com.phis.musicplay;
 
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.MediaDataSource;
 import android.media.MediaPlayer;
 import android.media.audiofx.DynamicsProcessing;
 import android.os.Build;
@@ -12,7 +13,12 @@ import android.os.Looper;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.net.HttpURLConnection;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -52,6 +58,16 @@ public class PlayerEngine {
     private volatile String lastUrl = "";
     private final AtomicInteger loadGen = new AtomicInteger(0);
     private volatile HttpURLConnection activePreviewConn = null;
+    private volatile StreamingPreviewDataSource activePreviewSource = null;
+    private final ExecutorService previewPool = Executors.newCachedThreadPool(new ThreadFactory() {
+        private final AtomicInteger seq = new AtomicInteger(1);
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "mp-preview-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        }
+    });
     private File cachedPreviewFile = null;
     private String cachedPreviewUrl = "";
 
@@ -168,6 +184,11 @@ public class PlayerEngine {
 
     private int cancelActivePreviewLoad() {
         int nextGen = loadGen.incrementAndGet();
+        StreamingPreviewDataSource src = activePreviewSource;
+        activePreviewSource = null;
+        if (src != null) {
+            try { src.close(); } catch (Throwable ignored) { }
+        }
         HttpURLConnection conn = activePreviewConn;
         if (conn != null) {
             activePreviewConn = null;
@@ -207,34 +228,17 @@ public class PlayerEngine {
             if (!BridgeNet.isAllowedHttpUrlSyntax(trimmed)) {
                 throw new IOException("远程播放 URL 不在允许范围: " + trimmed);
             }
-            File previewFile;
-            if (cachedPreviewFile != null && cachedPreviewFile.isFile() && trimmed.equals(cachedPreviewUrl)) {
-                previewFile = cachedPreviewFile;
-            } else {
-                clearCachedPreview();
-                File cacheDir = appContext != null ? appContext.getCacheDir() : null;
-                BridgeNet.PreviewCancelCheck cancelCheck = new BridgeNet.PreviewCancelCheck() {
-                    @Override
-                    public boolean isCancelled() {
-                        return myGen != loadGen.get();
-                    }
-
-                    @Override
-                    public void onConnectionOpened(HttpURLConnection conn) {
-                        activePreviewConn = conn;
-                    }
-                };
-                File fetched = BridgeNet.fetchPreviewToTempFile(trimmed, cacheDir, 10000, 20000, cancelCheck);
-                if (myGen != loadGen.get()) {
-                    try { if (fetched != null && fetched.exists()) fetched.delete(); } catch (Throwable ignored) { }
-                    throw new BridgeNet.PreviewCancelledException();
-                }
-                cachedPreviewFile = fetched;
-                cachedPreviewUrl = trimmed;
-                previewFile = fetched;
+            File cacheDir = appContext != null ? appContext.getCacheDir() : null;
+            if (cacheDir == null) {
+                throw new IOException("缺少缓存目录，无法加载在线试听");
             }
+            clearCachedPreview();
+            StreamingPreviewDataSource src = new StreamingPreviewDataSource(
+                    trimmed, cacheDir, BridgeNet.MAX_PREVIEW_BYTES, myGen, loadGen, previewPool);
+            activePreviewSource = src;
             lastUrl = trimmed;
-            BridgeNet.bindPreviewFile(previewFile, sink);
+            mp.setDataSource(src);
+            src.start();
             return;
         }
         clearCachedPreview();
@@ -244,6 +248,200 @@ public class PlayerEngine {
         }
         lastUrl = safePath;
         sink.setLocalFile(safePath);
+    }
+
+    /**
+     * 进程内流式试听数据源（API 23+ MediaDataSource）：
+     * 经 BridgeNet.openAllowedGet（HTTPS + DNS-pinning + 重定向校验）边下边写私有临时文件，
+     * 首帧只需等待头部缓冲，避免单线程 mp-player 等下完 64MB。
+     */
+    private final class StreamingPreviewDataSource extends MediaDataSource {
+        private final String url;
+        private final File cacheDir;
+        private final long maxBytes;
+        private final int myGen;
+        private final AtomicInteger genRef;
+        private final ExecutorService pool;
+        private final Object lock = new Object();
+        private volatile boolean closed = false;
+        private boolean finished = false;
+        private IOException failure = null;
+        private long totalLength = -1L;
+        private long downloaded = 0L;
+        private File tempFile = null;
+        private RandomAccessFile writer = null;
+        private RandomAccessFile reader = null;
+        private volatile HttpURLConnection conn = null;
+
+        StreamingPreviewDataSource(String url, File cacheDir, long maxBytes, int myGen,
+                                   AtomicInteger genRef, ExecutorService pool) {
+            this.url = url;
+            this.cacheDir = cacheDir;
+            this.maxBytes = maxBytes > 0 ? maxBytes : BridgeNet.MAX_PREVIEW_BYTES;
+            this.myGen = myGen;
+            this.genRef = genRef;
+            this.pool = pool;
+        }
+
+        private boolean isCancelled() {
+            return closed || myGen != genRef.get();
+        }
+
+        void start() {
+            pool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    InputStream is = null;
+                    try {
+                        if (isCancelled()) return;
+                        File previewDir = new File(cacheDir, BridgeNet.PREVIEW_CACHE_SUBDIR);
+                        if (!previewDir.exists() && !previewDir.mkdirs() && !previewDir.isDirectory()) {
+                            throw new IOException("无法创建试听缓存目录");
+                        }
+                        BridgeNet.PreviewCancelCheck cancelCheck = new BridgeNet.PreviewCancelCheck() {
+                            @Override
+                            public boolean isCancelled() {
+                                return StreamingPreviewDataSource.this.isCancelled();
+                            }
+
+                            @Override
+                            public void onConnectionOpened(HttpURLConnection c) {
+                                conn = c;
+                                if (myGen == genRef.get()) activePreviewConn = c;
+                            }
+                        };
+                        HttpURLConnection c = BridgeNet.openAllowedGet(url, 10000, 20000,
+                                BridgeNet.DEFAULT_HOST_RESOLVER, BridgeNet.DEFAULT_CONNECTION_FACTORY, cancelCheck);
+                        conn = c;
+                        if (myGen == genRef.get()) activePreviewConn = c;
+                        BridgeNet.validatePreviewResponse(c, maxBytes);
+                        long contentLen = c.getContentLengthLong();
+                        File f = File.createTempFile("preview_stream_", ".tmp", previewDir);
+                        synchronized (lock) {
+                            if (isCancelled()) {
+                                try { f.delete(); } catch (Throwable ignored) { }
+                                return;
+                            }
+                            tempFile = f;
+                            writer = new RandomAccessFile(f, "rw");
+                            reader = new RandomAccessFile(f, "r");
+                            if (contentLen > 0 && contentLen <= maxBytes) totalLength = contentLen;
+                            lock.notifyAll();
+                        }
+                        is = c.getInputStream();
+                        if (is == null) throw new IOException("试听音频响应为空");
+                        byte[] buf = new byte[32768];
+                        int n;
+                        while ((n = is.read(buf)) > 0) {
+                            if (isCancelled()) return;
+                            synchronized (lock) {
+                                if (isCancelled() || writer == null) return;
+                                if (downloaded + n > maxBytes) {
+                                    throw new IOException("试听音频超过体积上限，已中止");
+                                }
+                                writer.seek(downloaded);
+                                writer.write(buf, 0, n);
+                                downloaded += n;
+                                lock.notifyAll();
+                            }
+                        }
+                        synchronized (lock) {
+                            if (!isCancelled()) {
+                                finished = true;
+                                if (totalLength < 0) totalLength = downloaded;
+                                lock.notifyAll();
+                            }
+                        }
+                    } catch (IOException e) {
+                        synchronized (lock) {
+                            if (!isCancelled()) failure = e;
+                            finished = true;
+                            lock.notifyAll();
+                        }
+                    } catch (Throwable t) {
+                        synchronized (lock) {
+                            if (!isCancelled()) failure = new IOException(String.valueOf(t));
+                            finished = true;
+                            lock.notifyAll();
+                        }
+                    } finally {
+                        if (is != null) try { is.close(); } catch (Throwable ignored) { }
+                        HttpURLConnection c = conn;
+                        conn = null;
+                        if (activePreviewConn == c) activePreviewConn = null;
+                        if (c != null) try { c.disconnect(); } catch (Throwable ignored) { }
+                        synchronized (lock) {
+                            if (writer != null) {
+                                try { writer.close(); } catch (Throwable ignored) { }
+                                writer = null;
+                            }
+                            lock.notifyAll();
+                        }
+                    }
+                }
+            });
+        }
+
+        @Override
+        public int readAt(long position, byte[] buffer, int offset, int size) throws IOException {
+            if (position < 0 || buffer == null || size < 0) return -1;
+            if (size == 0) return 0;
+            synchronized (lock) {
+                while (!isCancelled()) {
+                    if (failure != null && position >= downloaded) {
+                        throw failure;
+                    }
+                    if (downloaded > position && reader != null) {
+                        int avail = (int) Math.min((long) size, downloaded - position);
+                        reader.seek(position);
+                        return reader.read(buffer, offset, avail);
+                    }
+                    if (finished) {
+                        return -1;
+                    }
+                    try {
+                        lock.wait(250);
+                    } catch (InterruptedException ignored) {
+                        if (isCancelled()) return -1;
+                    }
+                }
+                return -1;
+            }
+        }
+
+        @Override
+        public long getSize() throws IOException {
+            synchronized (lock) {
+                return totalLength >= 0 ? totalLength : -1L;
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            File f;
+            HttpURLConnection c;
+            synchronized (lock) {
+                if (closed) return;
+                closed = true;
+                finished = true;
+                c = conn;
+                conn = null;
+                if (activePreviewConn == c) activePreviewConn = null;
+                if (reader != null) {
+                    try { reader.close(); } catch (Throwable ignored) { }
+                    reader = null;
+                }
+                if (writer != null) {
+                    try { writer.close(); } catch (Throwable ignored) { }
+                    writer = null;
+                }
+                f = tempFile;
+                tempFile = null;
+                lock.notifyAll();
+            }
+            if (c != null) try { c.disconnect(); } catch (Throwable ignored) { }
+            if (f != null && f.exists()) try { f.delete(); } catch (Throwable ignored) { }
+        }
     }
 
     /** 打开并播放新的数据源，支持在 prepare 完成后原子定位到 initialSeekMs */
@@ -324,6 +522,8 @@ public class PlayerEngine {
 
     public boolean pause() {
         cancelActivePreviewLoad();
+        playing = false;
+        preparing = false;
         return post(() -> {
             try {
                 stopPositionTick();
@@ -452,6 +652,7 @@ public class PlayerEngine {
 
     public void release() {
         cancelActivePreviewLoad();
+        try { previewPool.shutdownNow(); } catch (Throwable ignored) { }
         post(() -> {
             cancelGainRamp();
             stopPositionTick();

@@ -91,14 +91,14 @@ final class BridgeNet {
         }
     }
 
-    private static final HostResolver DEFAULT_HOST_RESOLVER = new HostResolver() {
+    static final HostResolver DEFAULT_HOST_RESOLVER = new HostResolver() {
         @Override
         public InetAddress[] resolve(String host) throws IOException {
             return InetAddress.getAllByName(host);
         }
     };
 
-    private static final ConnectionFactory DEFAULT_CONNECTION_FACTORY = new ConnectionFactory() {
+    static final ConnectionFactory DEFAULT_CONNECTION_FACTORY = new ConnectionFactory() {
         @Override
         public HttpURLConnection open(ValidatedTarget target, String method, int connectMs, int readMs) throws IOException {
             return configureConn(target, method, connectMs, readMs);
@@ -494,7 +494,7 @@ final class BridgeNet {
                 resolver, connFactory, cancel).conn;
     }
 
-    private static void validatePreviewResponse(HttpURLConnection c, long maxBytes) throws IOException {
+    static void validatePreviewResponse(HttpURLConnection c, long maxBytes) throws IOException {
         int code = c.getResponseCode();
         if (code < 200 || code >= 300) {
             throw new IOException("HTTP " + code + " " + c.getResponseMessage());

@@ -35,14 +35,16 @@ function _resumeHeroHtml() {
   if (idx < 0) return '';
   const label = curT ? (S.playing ? '正在播放' : '继续聆听') : rec ? '最近听过' : '快速开始';
   const sub = [heroT.artist || '未知艺人', fmt(heroT.duration), heroT.hasLrc ? '双语词' : ''].filter(Boolean).join(' · ');
-  return `<div class="resume-hero" data-song="${idx}">
+  const heroAttr = curT ? 'data-hero-toggle="1"' : `data-song="${idx}"`;
+  const btnAttr = curT ? 'data-hero-toggle="1"' : `data-song="${idx}"`;
+  return `<div class="resume-hero" ${heroAttr}>
     <div class="resume-cover" data-cover="${idx}"></div>
     <div class="resume-main">
       <div class="resume-kicker">${label}</div>
       <div class="resume-title">${esc(heroT.title || '未知标题')}</div>
       <div class="resume-sub">${esc(sub)}</div>
     </div>
-    <button class="resume-play-btn" type="button" data-song="${idx}" aria-label="播放">${ico(curT && S.playing ? 'pause' : 'play', 'ico-sm')}</button>
+    <button class="resume-play-btn" type="button" ${btnAttr} aria-label="${curT && S.playing ? '暂停' : '播放'}">${ico(curT && S.playing ? 'pause' : 'play', 'ico-sm')}</button>
   </div>`;
 }
 
@@ -59,10 +61,51 @@ function _playlistCardHtml(p) {
   </button>`;
 }
 
+const HOME_SEARCH_FIRST_CHUNK = 28;
+const HOME_SEARCH_NEXT_CHUNK = 36;
+let _homeSearchChunkToken = 0;
+let _pendingHomeHits = [];
+
+function cancelHomeSearchChunks() {
+  _homeSearchChunkToken++;
+  _pendingHomeHits = [];
+}
+
+async function mountHomeSearchChunked() {
+  const list = _pendingHomeHits;
+  if (!list || list.length <= HOME_SEARCH_FIRST_CHUNK) return;
+  const token = ++_homeSearchChunkToken;
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  if (token !== _homeSearchChunkToken) return;
+  let offset = HOME_SEARCH_FIRST_CHUNK;
+  let deadline = performance.now() + 32;
+  while (offset < list.length) {
+    if (token !== _homeSearchChunkToken) return;
+    const box = document.getElementById('homeSearchHitsBox');
+    if (!box) return;
+    const slice = list.slice(offset, offset + HOME_SEARCH_NEXT_CHUNK);
+    if (!slice.length) break;
+    const prevCount = box.children ? box.children.length : 0;
+    const startIdx = offset;
+    box.insertAdjacentHTML('beforeend', slice.map((t, k) => songRow(t, t._idx != null ? t._idx : S.tracks.indexOf(t), undefined, startIdx + k)).join(''));
+    paintCovers(box, prevCount);
+    offset += slice.length;
+    if (offset < list.length && performance.now() >= deadline) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      deadline = performance.now() + 32;
+    }
+  }
+}
+
 function homeBodyHtml() {
+  cancelHomeSearchChunks();
   const q = S.q.trim().toLowerCase();
   if (q) {
-    const hits = S.tracks.filter((t) => matchTrack(t, S.q));
+    const hits = typeof filterLocalTracks === 'function'
+      ? filterLocalTracks(S.tracks, S.q)
+      : S.tracks.filter((t) => matchTrack(t, S.q));
+    _pendingHomeHits = hits;
+    const firstHits = hits.slice(0, HOME_SEARCH_FIRST_CHUNK);
     const on = S.online;
     const onlineBody = on.loading
       ? _onlineSkeletonHtml()
@@ -76,7 +119,7 @@ function homeBodyHtml() {
         <div class="section-title">本地匹配</div>
         <div class="section-more">${hits.length} 首</div>
       </div>
-      ${hits.length ? `<div class="list-2col">${hits.map((t) => songRow(t, t._idx != null ? t._idx : S.tracks.indexOf(t))).join('')}</div>`
+      ${hits.length ? `<div class="list-2col" id="homeSearchHitsBox">${firstHits.map((t, k) => songRow(t, t._idx != null ? t._idx : S.tracks.indexOf(t), undefined, k)).join('')}</div>`
                     : '<div class="search-hint">本地没有匹配（原名 / 译名 / 别名均可搜索）</div>'}
       <div class="section">
         <div class="section-title">在线结果</div>
@@ -220,6 +263,7 @@ function updateHomeBody() {
   if (hb) {
     hb.innerHTML = homeBodyHtml();
     paintCovers(hb);
+    mountHomeSearchChunked();
   } else {
     render();
   }

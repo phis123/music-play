@@ -58,6 +58,11 @@ window.onPlaying = function (dur) {
   }
 };
 
+window.onPaused = function () {
+  S.playing = false;
+  paintPlayIcon();
+};
+
 window.onEnded = function () {
   // 试听不建队列：播完直接收尾，别把用户切到队列里的本地歌，也别卡在「播放中」
   if (S.previewPath) {
@@ -373,6 +378,13 @@ window.onAppResume = function () {
   try {
     grabBridge();
     syncOverlayStateFromNative();
+    if (A && typeof A.isPlaying === 'function') {
+      const nativePlaying = !!A.isPlaying();
+      if (nativePlaying !== !!S.playing) {
+        S.playing = nativePlaying;
+        if (typeof paintPlayIcon === 'function') paintPlayIcon();
+      }
+    }
     if (S.page.name === 'import') {
       render();
     } else if (typeof maybeRefreshLibraryOnResume === 'function') {

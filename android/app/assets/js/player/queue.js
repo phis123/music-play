@@ -27,12 +27,27 @@ function buildShuffleDeckMobile(paths, opts) {
   return anchor != null ? [anchor].concat(rest) : rest;
 }
 
+function bumpMobileQueueGen() {
+  S.queueGen = (S.queueGen || 0) + 1;
+  return S.queueGen;
+}
+
+function arraysEqualPathsMobile(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function replaceQueue(paths, opts) {
   const options = opts || {};
   const cleanPaths = Array.isArray(paths) ? paths.filter(Boolean) : [];
   S.hist = [];
   if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
   S.originalQueuePaths = cleanPaths.slice();
+  bumpMobileQueueGen();
   if (!cleanPaths.length) {
     S.queuePaths = [];
     S.cur = -1;
@@ -68,6 +83,7 @@ function rebuildShuffleDeckForCurrentTrack() {
     : S.queuePaths;
   S.originalQueuePaths = base.slice();
   S.queuePaths = buildShuffleDeckMobile(S.originalQueuePaths, { anchorPath: curPath });
+  bumpMobileQueueGen();
   S.cur = curPath ? Math.max(0, S.queuePaths.indexOf(curPath)) : 0;
   paintShuffle();
   savePlayerSession();
@@ -90,7 +106,7 @@ function paintShuffle() {
   const sub = document.getElementById('npHeadSub');
   if (sub) {
     const mName = S.mode === 'shuffle' ? '随机播放' : S.mode === 'one' ? '单曲循环' : '顺序循环';
-    sub.textContent = S.queuePaths.length ? `${mName} · ${S.cur + 1} / ${S.queuePaths.length}` : '本地曲库';
+    sub.textContent = (S.queuePaths.length && S.cur >= 0) ? `${mName} · ${S.cur + 1} / ${S.queuePaths.length}` : '本地曲库';
   }
   const qc = document.getElementById('npQueueCount');
   if (qc) qc.textContent = S.queuePaths.length ? String(S.queuePaths.length) : '';
@@ -105,15 +121,18 @@ function setPlayMode(mode, opts) {
   if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
   if (!options.skipRebuild && S.queuePaths.length) {
     const curPath = (S.cur >= 0 && S.cur < S.queuePaths.length) ? S.queuePaths[S.cur] : null;
-    if (!Array.isArray(S.originalQueuePaths) || !S.originalQueuePaths.length) {
-      S.originalQueuePaths = S.queuePaths.slice();
-    }
     if (mode === 'shuffle' && prevMode !== 'shuffle') {
+      S.originalQueuePaths = S.queuePaths.slice();
       S.queuePaths = buildShuffleDeckMobile(S.originalQueuePaths, { anchorPath: curPath });
       S.cur = curPath ? Math.max(0, S.queuePaths.indexOf(curPath)) : 0;
+      bumpMobileQueueGen();
     } else if (prevMode === 'shuffle' && mode !== 'shuffle') {
+      if (!Array.isArray(S.originalQueuePaths) || !S.originalQueuePaths.length) {
+        S.originalQueuePaths = S.queuePaths.slice();
+      }
       S.queuePaths = S.originalQueuePaths.slice();
       S.cur = curPath ? Math.max(0, S.queuePaths.indexOf(curPath)) : (S.queuePaths.length ? 0 : -1);
+      bumpMobileQueueGen();
     }
   }
   try {
@@ -151,9 +170,13 @@ function playShuffleAll() {
 }
 
 function refreshOpenSheet() {
+  if (typeof cancelMobileQueueChunks === 'function') cancelMobileQueueChunks();
   const dlg = sheetDlg();
   if (dlg && dlg.open && S.sheet && S.sheet.kind) {
     dlg.innerHTML = sheetHtml();
+    if (S.sheet.kind === 'queue' && typeof mountMobileQueueChunked === 'function' && S.queuePaths.length > (typeof MOBILE_QUEUE_FIRST_CHUNK === 'number' ? MOBILE_QUEUE_FIRST_CHUNK : 40)) {
+      mountMobileQueueChunked(typeof MOBILE_QUEUE_FIRST_CHUNK === 'number' ? MOBILE_QUEUE_FIRST_CHUNK : 40);
+    }
   }
 }
 
@@ -162,8 +185,22 @@ function patchMobileQueueActive() {
   if (!dlg || !dlg.open || !S.sheet || S.sheet.kind !== 'queue') return false;
   const box = document.getElementById('qListBox');
   if (!box) return false;
+  const curGen = S.queueGen || 0;
+  if (box.dataset && box.dataset.qGen !== undefined && Number(box.dataset.qGen) !== curGen) {
+    return false;
+  }
   const rows = box.querySelectorAll('.q-item');
-  if (rows.length !== S.queuePaths.length) return false;
+  if (rows.length > S.queuePaths.length) return false;
+  // 校验已挂载前缀行的 data-q-path 与 S.queuePaths 一致（允许异步分块未挂完）
+  for (let i = 0; i < rows.length; i++) {
+    const rowPath = rows[i] && rows[i].dataset ? rows[i].dataset.qPath : undefined;
+    if (rowPath !== undefined && rowPath !== S.queuePaths[i]) {
+      return false;
+    }
+  }
+  if (rows.length < S.queuePaths.length && S.cur >= rows.length) {
+    return false;
+  }
   const curRow = (S.cur >= 0 && S.cur < rows.length) ? rows[S.cur] : null;
   box.querySelectorAll('.q-item.cur').forEach((el) => {
     if (el === curRow) return;
@@ -197,14 +234,22 @@ function patchMobileQueueRemove(rmIdx) {
   const box = document.getElementById('qListBox');
   if (!box) return false;
   const rows = box.querySelectorAll('.q-item');
-  if (rows.length !== S.queuePaths.length + 1 || !Number.isInteger(rmIdx) || rmIdx < 0 || rmIdx >= rows.length) {
+  if (!Number.isInteger(rmIdx) || rmIdx < 0 || rmIdx >= rows.length) {
+    return false;
+  }
+  // 支持分块挂载态：已挂载行恰好是删除前 S.queuePaths 的前缀或全量
+  if (rows.length > S.queuePaths.length + 1) {
     return false;
   }
   rows[rmIdx].remove();
+  if (box.dataset) box.dataset.qGen = String(S.queueGen || 0);
   const after = box.querySelectorAll('.q-item');
   for (let i = rmIdx; i < after.length; i++) {
     const row = after[i];
     row.dataset.qJump = String(i);
+    if (row.dataset.qPath !== undefined && S.queuePaths[i] !== undefined) {
+      row.dataset.qPath = S.queuePaths[i];
+    }
     const rmBtn = row.querySelector('[data-q-rm]');
     if (rmBtn) rmBtn.dataset.qRm = String(i);
     if (i !== S.cur) {
@@ -246,6 +291,7 @@ function resetEmptyQueuePlaybackMobile() {
   const ctrl = getQueueCtrlMobile();
   applyQueueSnapshotMobile(ctrl ? ctrl.clearQueue() : { queuePaths: [], pos: -1, hist: [] });
   S.originalQueuePaths = [];
+  bumpMobileQueueGen();
   if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
   S.playing = false;
   S._restoredNeedsPlay = false;
@@ -256,10 +302,37 @@ function resetEmptyQueuePlaybackMobile() {
   updatePlayingRowInPlace();
 }
 
+function recoverMobileQueueCursorAfterPrune(prevCur) {
+  if (!S.queuePaths.length) {
+    S.cur = -1;
+    S.playing = false;
+    S._restoredNeedsPlay = false;
+    if (A && A.pause) A.pause();
+    if (typeof paintPlayIcon === 'function') paintPlayIcon();
+    return false;
+  }
+  const safeCur = Math.min(Math.max(0, Number.isInteger(prevCur) ? prevCur : 0), S.queuePaths.length - 1);
+  S.cur = safeCur;
+  S.playing = false;
+  S.pos = 0;
+  const nt = trackByPath(S.queuePaths[safeCur]);
+  if (nt) {
+    S._restoredNeedsPlay = true;
+    if (typeof showMini === 'function') showMini(nt);
+    if (typeof loadLyrics === 'function') loadLyrics(nt);
+  } else {
+    S._restoredNeedsPlay = false;
+  }
+  if (A && A.pause) A.pause();
+  if (typeof paintPlayIcon === 'function') paintPlayIcon();
+  return true;
+}
+
 function clearQueueState() {
   const ctrl = getQueueCtrlMobile();
   applyQueueSnapshotMobile(ctrl ? ctrl.clearQueue() : { queuePaths: [], pos: -1, hist: [] });
   S.originalQueuePaths = [];
+  bumpMobileQueueGen();
   if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
 }
 
@@ -274,6 +347,7 @@ function replaceQueueState(paths, startPos) {
     S.hist = [];
   }
   S.originalQueuePaths = S.queuePaths.slice();
+  bumpMobileQueueGen();
   if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
 }
 
@@ -300,6 +374,7 @@ function removeQueueItemAt(rmIdx) {
   }
   if (res.removed) {
     applyQueueSnapshotMobile(res);
+    bumpMobileQueueGen();
     if (!S.queuePaths.length) {
       S.originalQueuePaths = [];
       if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
@@ -315,6 +390,7 @@ function pruneDeletedPathFromQueue(path) {
   if (!path || !S.queuePaths.length) {
     return { changed: false, removedCount: 0, wasCurrent: false };
   }
+  const prevCur = S.cur;
   const ctrl = getQueueCtrlMobile();
   const res = ctrl && ctrl.removePath
     ? ctrl.removePath({ queuePaths: S.queuePaths, pos: S.cur, hist: S.hist, path })
@@ -324,15 +400,13 @@ function pruneDeletedPathFromQueue(path) {
   }
   if (res.changed) {
     applyQueueSnapshotMobile(res);
+    bumpMobileQueueGen();
     if (!S.queuePaths.length) {
       S.originalQueuePaths = [];
       if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
     }
     if (res.wasCurrent) {
-      S.playing = false;
-      S._restoredNeedsPlay = false;
-      if (A && A.pause) A.pause();
-      paintPlayIcon();
+      recoverMobileQueueCursorAfterPrune(prevCur);
     }
     paintShuffle();
     savePlayerSession();
@@ -346,6 +420,7 @@ function reconcileQueueWithLibrary() {
   if (!S.queuePaths.length) {
     return { changed: false, removedCount: 0, wasCurrent: false };
   }
+  const prevCur = S.cur;
   const ctrl = getQueueCtrlMobile();
   const isValidPath = typeof _trackByPathMap !== 'undefined' && _trackByPathMap && typeof _trackByPathMap.has === 'function'
     ? (p) => _trackByPathMap.has(p)
@@ -363,15 +438,13 @@ function reconcileQueueWithLibrary() {
   }
   if (res.changed) {
     applyQueueSnapshotMobile(res);
+    bumpMobileQueueGen();
     if (!S.queuePaths.length) {
       S.originalQueuePaths = [];
       if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
     }
     if (res.wasCurrent) {
-      S.playing = false;
-      S._restoredNeedsPlay = false;
-      if (A && A.pause) A.pause();
-      if (typeof paintPlayIcon === 'function') paintPlayIcon();
+      recoverMobileQueueCursorAfterPrune(prevCur);
     }
     if (typeof paintShuffle === 'function') paintShuffle();
     if (typeof savePlayerSession === 'function') savePlayerSession();
@@ -403,7 +476,7 @@ function playNextInsert(t) {
     let nextPos = S.cur;
     if (existIdx >= 0) {
       nextQueue.splice(existIdx, 1);
-      nextPos = nextQueue.indexOf(prevCurPath);
+      nextPos = existIdx < S.cur ? S.cur - 1 : S.cur;
     }
     nextQueue.splice(nextPos + 1, 0, t.path);
     res = { changed: true, action: 'inserted', queuePaths: nextQueue, pos: nextPos, hist: Array.isArray(S.hist) ? S.hist : [] };
@@ -422,6 +495,7 @@ function playNextInsert(t) {
     S.originalQueuePaths = S.queuePaths.slice();
   }
   applyQueueSnapshotMobile(res);
+  bumpMobileQueueGen();
   if (S.mode !== 'shuffle') {
     S.originalQueuePaths = S.queuePaths.slice();
   } else if (!S.originalQueuePaths.includes(t.path)) {
@@ -451,8 +525,9 @@ function pickNextShuffleIndexMobile() {
   });
 }
 
-function playQueueIndex(index) {
+function playQueueIndex(index, opts) {
   if (!Number.isInteger(index) || index < 0 || index >= S.queuePaths.length) return false;
+  const options = opts || {};
   const t = trackByPath(S.queuePaths[index]);
   if (!t) return false;
   if (!S._errorSkipping) {
@@ -471,7 +546,11 @@ function playQueueIndex(index) {
   loadLyrics(t);
   paintPlayIcon();
   paintShuffle();
-  savePlayerSession();
+  if (options.deferPersist && typeof scheduleSavePlayerSession === 'function') {
+    scheduleSavePlayerSession(false);
+  } else {
+    savePlayerSession();
+  }
   if (S.sheet && S.sheet.kind === 'queue') {
     if (!patchMobileQueueActive()) refreshOpenSheet();
   } else if (S.sheet && S.sheet.kind === 'npset') {
@@ -484,8 +563,23 @@ function playQueueIndex(index) {
 function playAt(list, i, opts) {
   if (!Array.isArray(list) || !list.length) return;
   const options = opts || {};
+  if (typeof flushMobileListFilter === 'function') flushMobileListFilter();
   const paths = list.map((x) => x && x.path).filter(Boolean);
   if (!paths.length) return;
+  if (!options.randomStart && S.queuePaths.length > 0 && arraysEqualPathsMobile(paths, S.originalQueuePaths)) {
+    const startIdx = (Number.isInteger(i) && i >= 0 && i < paths.length) ? i : 0;
+    const targetPath = list[startIdx] && list[startIdx].path ? list[startIdx].path : paths[0];
+    let qIdx = -1;
+    if (S.mode !== 'shuffle' && S.queuePaths[startIdx] === targetPath) {
+      qIdx = startIdx;
+    } else {
+      qIdx = S.queuePaths.indexOf(targetPath);
+    }
+    if (qIdx >= 0) {
+      playQueueIndex(qIdx, { deferPersist: true });
+      return;
+    }
+  }
   replaceQueue(paths, { startIndex: i, randomStart: !!options.randomStart });
   playQueueIndex(S.cur);
 }
@@ -512,6 +606,7 @@ function queueNext(delta, autoEnded) {
     }
     S.originalQueuePaths = validBase.slice();
     S.queuePaths = buildShuffleDeckMobile(S.originalQueuePaths, { excludeFirstPath: lastPath });
+    bumpMobileQueueGen();
     S.hist = [];
     if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
     if (!playQueueIndex(0)) resetEmptyQueuePlaybackMobile();

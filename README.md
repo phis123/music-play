@@ -1,6 +1,6 @@
 # music-play
 
-**v1.0.21 · 正式版**
+**v1.0.22 · 正式版**
 
 一个专注**双语歌词**的本地音乐播放器——原文一行、译文一行，跟着播放平滑滚动。支持 Windows 桌面端（Electron 45）与 Android 移动端（原生 Java + WebView）。
 
@@ -30,7 +30,7 @@ I can't be helped because I love to play the victim
 <堕落天使手持剪刀狂奔，剪断我的三根手指>
 ```
 
-## 功能特性（v1.0.21）
+## 功能特性（v1.0.22）
 
 - **本地曲库管理**：递归扫描音频目录，支持 `mp3 / flac / wav / m4a / ogg / aac / opus`，自动记忆自定义音乐目录；增量扫描缓存（`scan-cache.json`）+ 封面缩略图 LRU，数百首曲库秒开；支持侧车 `<base>.meta.json` 持久化元信息，跨重装/拷机不丢歌手与封面
 - **播放控制与队列**：顺序循环 / 单曲循环 / 随机播放，内置可视化播放队列抽屉（当前曲目动态声波指示、插队「下一首播放」、移除与清空）；桌面端顶栏支持全局搜索（`Ctrl+K`）与三档响应式侧栏（`960px` 窄屏收起为 `68px` 图标栏），防碰撞三列播放栏与音量悬停桥接
@@ -55,9 +55,29 @@ I can't be helped because I love to play the victim
   - 纯 SDK 34 Edge-to-Edge 透明状态栏与导航栏，`WindowInsets` 自动注入 `--safe-top / --safe-bottom` 并随主题动态同步深浅色图标
   - 通知栏与 MediaSession（Android 13+ / MagicOS / 旧版同步）五键联动：`[喜欢 | 上一首 | 播放/暂停 | 下一首 | 词]`
   - 桌面悬浮歌词支持三态循环（关 → 开 → 锁定穿透 `词🔒` → 关，`FLAG_NOT_TOUCHABLE`），未锁定时轻点弹出锁/关迷你条
-- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、双端强制 HTTPS 与 DNS IP 绑定防 SSRF/重绑定、Android 播放 URL 与本地路径白名单、WebView 导航白名单与 CSP、播放次数数值强转与渲染转义；**250 项单元测试**（含 Android JVM 单测）+ 语法检查 + 共享资产守门 + GitHub Actions CI
+- **安全与稳定性**：IPC 来源与 Frame 校验、曲库路径越界防护（含符号链接、应用代码目录隔离与大小写变体）、双端强制 HTTPS 与 DNS IP 绑定防 SSRF/重绑定、Android 播放 URL 与本地路径白名单、WebView 导航白名单与 CSP、播放次数数值强转与渲染转义；**251 项单元测试**（含 Android JVM 单测）+ 语法检查 + 共享资产守门 + GitHub Actions CI
 
 ## 更新记录
+
+### v1.0.22
+- **跨端播放队列可靠性与会话持久化加固**：
+  - `lib/session.js` 显式追踪 `origQueue` 磁盘存在态，顺序模式保存与 fallback 清理必删重启遗留旧随机队列；双端 `restorePlayerSession` 优先按剪枝校正后的 `cursor` 恢复并校验 `originalQueue` 模式兼容性
+  - `lib/queue-state.js` 与双端内联 fallback 的 `insertPlayNext` 改用索引算术，修复真随机重复曲目游标回跳
+  - 桌面端新增独立 `activeTrack` 与 O(1) 多源 `resolveTrackByPath`（不污染 `state.tracks`），完整修复库外歌单/最近播放的播控、歌词、增益与切歌；`toggleFav` 取消收藏同步剪枝活跃队列
+  - 双端点击曲目复用现有队列/洗牌牌堆（先 flush 列表过滤防抖）并结合 `queueGen` 防抖落盘，页面卸载/退后台同步 flush
+- **Android 原生服务稳定性、流式试听与异步 JNI**：
+  - `PlaybackService.onDestroy()` 保留 WebView listener 并在服务重启中排队恢复播放意图，已停态 `pause` 为空操作；`BridgeStateCoalescer` 新增 `onPaused()` 边沿事件，`PlayerEngine.pause()` 即时反映暂停意图，移除 `togglePlayPause()` 同步 `A.isPlaying()` 检查
+  - `MainActivity` 改用 `singleTask`，播放/准备/后台任务活跃时根标签返回调用 `moveTaskToBack(true)` 并保持 WebView timer 活跃
+  - Android 删除当前曲目时统一落到下一首存活曲目暂停就绪；统一 3 处在线试听入口并清理 `restoreSourceOriginal()` 的预览态
+  - 在线试听升级为基于 `MediaDataSource` + `BridgeNet.openAllowedGet` 的进程内流式边下边播（完整保留 HTTPS / DNS-pinning / SSRF 防护与 64MB 上限）
+  - 6 处同步 `loadLibrary()` 全迁至 `loadLibraryAsync()`；新增异步 `loadTrackLyricAsync` / `saveLyricAsync` / `bitrateAsync` JNI（保留旧同步接口兼容，`enrich.js` 保持串行 + `bgSleep(180)`）
+  - `PlaybackService` 移除 1Hz MediaSession Binder 轮询改为事件驱动，复用 `PendingIntent` 并对元数据/通知做脏检查；`BridgeStorage` 缓存静态规范化允许根目录列表
+- **桌面端启动扫描、封面流水线与双端渲染提速**：
+  - `lib/library-scan.js` 改有界并发前序保序遍历；`main/library.js` 并行读取扫描与响度缓存，延迟导入 `music-metadata` 至缓存未命中时，拆高并发 stat 校验与 4 并发解析，进度 IPC 时间节流；封面磁盘淘汰维护内存账本并移出 `coverIoChain`（single-flight 守卫）
+  - 桌面端封面队列支持正在播放高优插队、离屏取消与空闲缩放；双端批量导入维护 O(1) 增量统计缓存、rAF 合并表头与 dirty + idle 持久化
+  - 桌面端队列抽屉新增 `_queueReindexToken` 取消重叠 rAF 并按位置寻址；双端新增 `filterLocalTracks` 循环外预编译查询；桌面端标题排序预缓存 `_cleanTitle` 且 Play All / Shuffle 复用当前列表
+  - Android 首页路由清理 `_currentShownTracks`、Hero 暂停/继续直连 `togglePlayPause()`；`paintCovers(rootEl, fromChildIndex)` 增量绑定；队列面板与首页搜索接入分块挂载 + `content-visibility: auto`；队列高亮校验 `queueGen` 与已挂载前缀 `data-q-path`
+- 严格保留网易云限流串行策略与 WebView 108 兼容性；全量 251/251 测试通过（含 Android JVM 单测）
 
 ### v1.0.21
 - **Android 响度回调行分隔符转义（安全）**：`BridgeNet.safeJsQuote` 改为包级可见，`Mp3LoudnessEstimator` 全部 3 处 `onLoudnessReady` JS 回调统一转义 `\u2028` / `\u2029`
@@ -142,9 +162,9 @@ I can't be helped because I love to play the victim
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| Windows 10/11 x64 | `music-play-Setup-1.0.21.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
-| Android 7.0+ | `music-play-1.0.21.apk` | 正式签名包（`versionCode 121`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
-| 源码 | `music-play-src-1.0.21.zip` | 桌面端 + Android 端完整源码（`v1.0.21`） |
+| Windows 10/11 x64 | `music-play-Setup-1.0.22.exe` | 单文件安装程序（默认安装到 `E:\music-play`，覆盖升级保留全部曲库与配置） |
+| Android 7.0+ | `music-play-1.0.22.apk` | 正式签名包（`versionCode 122`，minSdk 24 / targetSdk 34，与 v1.0.9+ 同签名可直接覆盖升级） |
+| 源码 | `music-play-src-1.0.22.zip` | 桌面端 + Android 端完整源码（`v1.0.22`） |
 
 Android 首次使用请允许「所有文件访问权限」（用于删除 / 写入 `Music/` 目录）与「显示在其他应用上层」（悬浮歌词）；Android 13+ 还需允许通知权限以显示播放控制。
 
@@ -159,7 +179,7 @@ pnpm start
 单元测试与守门检查：
 
 ```bash
-npm test                 # node --test，250 项全绿
+npm test                 # node --test，251 项全绿
 npm run lint:syntax      # 全部 JS/MJS 语法校验
 npm run verify:assets    # 校验双端 UMD 同步副本逐字节一致与页面引用
 ```

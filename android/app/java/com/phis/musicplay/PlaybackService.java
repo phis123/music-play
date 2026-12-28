@@ -56,6 +56,13 @@ public class PlaybackService extends Service {
     public static volatile PlaybackService instance;
     /** 服务未就绪时的待播放请求（带代际，避免旧请求覆盖新请求） */
     private static String[] pending = null;
+    private static String pendingAction = null;
+    private static String lastSnapshotUrl = "";
+    private static String lastSnapshotTitle = "";
+    private static String lastSnapshotArtist = "";
+    private static String lastSnapshotPath = "";
+    private static String lastSnapshotCover = "";
+    private static int lastSnapshotPosMs = 0;
     private static int pendingGen = 0;
     public static MediaSession session;
     private static AudioManager am;
@@ -77,6 +84,10 @@ public class PlaybackService extends Service {
 
     private String curTitle = "", curArtist = "", curPath = "", coverUrl = "";
     private Bitmap coverBmp = null;
+    private String lastSessionMetaKey = "";
+    private String lastNotifKey = "";
+    private PendingIntent cachedOpenPi = null;
+    private final java.util.Map<String, PendingIntent> cachedActionPis = new java.util.HashMap<String, PendingIntent>();
     /** 封面位图缓存：8MB（单位 KB，与 sizeOf 一致），配合 <=512px 降采样避免 OOM 与 0% 命中 */
     private final android.util.LruCache<String, Bitmap> coverCache =
             new android.util.LruCache<String, Bitmap>(8 * 1024) {
@@ -97,7 +108,7 @@ public class PlaybackService extends Service {
     private String bgTaskTitle = "", bgTaskSub = "";
     private PowerManager.WakeLock bgWakeLock = null;
 
-    public static volatile String buildTagText = "2026-12-24.12:30-v1.0.21";
+    public static volatile String buildTagText = "2026-12-28.20:05-v1.0.22";
 
     /** 播放状态回调（Bridge 实现，用来推给网页） */
     public interface Listener {
@@ -143,10 +154,31 @@ public class PlaybackService extends Service {
         }
         if (pending != null) {
             String[] p = pending;
+            String act = pendingAction;
             pending = null;
-            playUrl(p[0], p[1], p[2], p[3], p[4]);
+            pendingAction = null;
+            int seekMs = p.length > 5 ? safeParseInt(p[5], 0) : 0;
+            if ("recover".equals(act)) {
+                playUrlAt(p[0], p[1], p[2], p[3], p[4], seekMs);
+            } else if ("resume".equals(act) || "toggle".equals(act)) {
+                playUrlAt(p[0], p[1], p[2], p[3], p[4], seekMs);
+            } else {
+                playUrl(p[0], p[1], p[2], p[3], p[4]);
+            }
+        } else if (pendingAction != null) {
+            String act = pendingAction;
+            pendingAction = null;
+            if (("resume".equals(act) || "toggle".equals(act) || "recover".equals(act))
+                    && !lastSnapshotUrl.isEmpty()) {
+                playUrlAt(lastSnapshotUrl, lastSnapshotTitle, lastSnapshotArtist,
+                        lastSnapshotPath, lastSnapshotCover, lastSnapshotPosMs);
+            }
         }
         Diag.write("service", "PlaybackService.onCreate");
+    }
+
+    private static int safeParseInt(String s, int fallback) {
+        try { return Integer.parseInt(s); } catch (Throwable ignored) { return fallback; }
     }
 
     @Override
@@ -161,8 +193,15 @@ public class PlaybackService extends Service {
         try { abandonFocus(); } catch (Throwable ignored) { }
         releaseWakeLock();
         try { if (session != null) { session.setActive(false); session.release(); session = null; } } catch (Throwable ignored) { }
-        // 注销静态 listener，避免持有已销毁的 WebView
-        listener = null;
+        // listener 生命周期归属 Bridge / MainActivity，不在 Service onDestroy 时清空，避免服务重启后断联
+        if (lastUrl != null && !lastUrl.isEmpty()) {
+            lastSnapshotUrl = lastUrl;
+            lastSnapshotTitle = curTitle;
+            lastSnapshotArtist = curArtist;
+            lastSnapshotPath = curPath;
+            lastSnapshotCover = coverUrl;
+            lastSnapshotPosMs = lastPosMs;
+        }
         instance = null;
         super.onDestroy();
     }
@@ -259,18 +298,23 @@ public class PlaybackService extends Service {
 
     private void updateSession() {
         if (session == null) return;
-        MediaMetadata.Builder md = new MediaMetadata.Builder()
-                .putString(MediaMetadata.METADATA_KEY_TITLE, curTitle)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, curArtist)
-                .putLong(MediaMetadata.METADATA_KEY_DURATION, durSec * 1000L);
-        try {
-            if (coverBmp != null) {
-                md.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, coverBmp);
-                md.putBitmap(MediaMetadata.METADATA_KEY_ART, coverBmp);
-                md.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, coverBmp);
-            }
-        } catch (Throwable ignored) { }
-        try { session.setMetadata(md.build()); } catch (Throwable ignored) { }
+        int bmpId = coverBmp != null ? System.identityHashCode(coverBmp) : 0;
+        String metaKey = curTitle + "|" + curArtist + "|" + durSec + "|" + bmpId;
+        if (!metaKey.equals(lastSessionMetaKey)) {
+            lastSessionMetaKey = metaKey;
+            MediaMetadata.Builder md = new MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, curTitle)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST, curArtist)
+                    .putLong(MediaMetadata.METADATA_KEY_DURATION, durSec * 1000L);
+            try {
+                if (coverBmp != null) {
+                    md.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, coverBmp);
+                    md.putBitmap(MediaMetadata.METADATA_KEY_ART, coverBmp);
+                    md.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, coverBmp);
+                }
+            } catch (Throwable ignored) { }
+            try { session.setMetadata(md.build()); } catch (Throwable ignored) { }
+        }
         updatePlaybackStateOnly();
     }
 
@@ -454,10 +498,18 @@ public class PlaybackService extends Service {
         }
     }
 
+    private PendingIntent openContentIntent() {
+        if (cachedOpenPi == null) {
+            Intent open = new Intent(this, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            cachedOpenPi = PendingIntent.getActivity(this, 0, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        }
+        return cachedOpenPi;
+    }
+
     private Notification buildNotification() {
-        Intent open = new Intent(this, MainActivity.class);
-        PendingIntent pi = PendingIntent.getActivity(this, 0, open,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent pi = openContentIntent();
 
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CH_ID)
@@ -578,12 +630,15 @@ public class PlaybackService extends Service {
     }
 
     private PendingIntent serviceIntent(String action) {
+        PendingIntent cached = cachedActionPis.get(action);
+        if (cached != null) return cached;
         Intent i = new Intent(this, PlaybackService.class).setAction(action);
         int flags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            return PendingIntent.getForegroundService(this, action.hashCode(), i, flags);
-        }
-        return PendingIntent.getService(this, action.hashCode(), i, flags);
+        PendingIntent pi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                ? PendingIntent.getForegroundService(this, action.hashCode(), i, flags)
+                : PendingIntent.getService(this, action.hashCode(), i, flags);
+        cachedActionPis.put(action, pi);
+        return pi;
     }
 
     public void refresh() {
@@ -656,6 +711,18 @@ public class PlaybackService extends Service {
 
     private void refreshNotification() {
         try {
+            boolean lyricsOn = false;
+            boolean lyricsLocked = false;
+            try {
+                LyricsOverlay ov = LyricsOverlay.get(this);
+                lyricsOn = ov.isShowing();
+                lyricsLocked = lyricsOn && ov.isLocked();
+            } catch (Throwable ignored) { }
+            int bmpId = coverBmp != null ? System.identityHashCode(coverBmp) : 0;
+            String key = curTitle + "|" + curArtist + "|" + bmpId + "|" + playing + "|"
+                    + curLiked + "|" + lyricsOn + "|" + lyricsLocked + "|" + bgTaskActive + "|" + bgTaskTitle + "|" + bgTaskSub;
+            if (key.equals(lastNotifKey)) return;
+            lastNotifKey = key;
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nm != null) nm.notify(NOTI_ID, buildNotification());
         } catch (Throwable ignored) { }
@@ -668,6 +735,10 @@ public class PlaybackService extends Service {
     }
 
     public void playUrl(String url, String title, String artist, String path, String cover) {
+        playUrlAt(url, title, artist, path, cover, 0);
+    }
+
+    private void playUrlAt(String url, String title, String artist, String path, String cover, int initialSeekMs) {
         final int gen = playGen.incrementAndGet();
         Diag.write(TAG, "playUrl gen=" + gen + " thread=" + Thread.currentThread().getName() + " url=" + url);
         if (url == null || url.trim().isEmpty()) {
@@ -706,22 +777,35 @@ public class PlaybackService extends Service {
         curPath = validatedPath;
         coverUrl = cover == null ? "" : cover;
         lastUrl = validatedUrl;
-        lastPosMs = 0;
+        lastPosMs = Math.max(0, initialSeekMs);
+        lastSnapshotUrl = validatedUrl;
+        lastSnapshotTitle = curTitle;
+        lastSnapshotArtist = curArtist;
+        lastSnapshotPath = curPath;
+        lastSnapshotCover = coverUrl;
+        lastSnapshotPosMs = lastPosMs;
         coverBmp = null;
+        if (coverUrl != null && !coverUrl.isEmpty()) {
+            Bitmap cached = coverCache.get(coverUrl);
+            if (cached != null && !cached.isRecycled()) coverBmp = cached;
+        } else if (!validatedPath.isEmpty()) {
+            Bitmap cached = coverCache.get("path:" + validatedPath);
+            if (cached != null && !cached.isRecycled()) coverBmp = cached;
+        }
         durSec = 0;
         preparing = true;
         pendingFocusPause = false;
         requestFocus();
         if (!hasEngine()) initEngine();
         applyGainInternal();
-        boolean queued = engine.playUrl(validatedUrl, 0);
+        boolean queued = engine.playUrl(validatedUrl, Math.max(0, initialSeekMs));
         if (!queued) {
             preparing = false;
             notifyPlayerError(-1, 0);
             return;
         }
         ui.post(() -> { updateSession(); notifyState(); refreshNotification(); });
-        loadCoverAsync(gen);
+        if (coverBmp == null) loadCoverAsync(gen);
     }
 
     public void pause() {
@@ -729,10 +813,11 @@ public class PlaybackService extends Service {
         pendingFocusPause = false;
         preparing = false;
         Diag.write(TAG, "pause thread=" + Thread.currentThread().getName() + " pos=" + positionMs());
-        if (!hasEngine()) { notifyPlayerError(-2, 0); return; }
+        if (!hasEngine()) { playing = false; return; }
         engine.pause();
         playing = false;
         lastPosMs = engine.positionMs();
+        lastSnapshotPosMs = lastPosMs;
         ui.post(() -> { stopTicker(); updateSession(); notifyState(); refreshNotification(); });
     }
 
@@ -888,7 +973,6 @@ public class PlaybackService extends Service {
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             notifyState();
-            updatePlaybackStateOnly();   // 让锁屏/通知的进度跟着走
             ui.postDelayed(this, 1000);
         }
     };
@@ -964,16 +1048,23 @@ public class PlaybackService extends Service {
     // ---------------- 静态入口（服务未就绪时不崩） ----------------
 
     public static void play(Context ctx, String url, String title, String artist, String path, String cover) {
+        lastSnapshotUrl = url == null ? "" : url;
+        lastSnapshotTitle = title == null ? "" : title;
+        lastSnapshotArtist = artist == null ? "" : artist;
+        lastSnapshotPath = path == null ? "" : path;
+        lastSnapshotCover = cover == null ? "" : cover;
+        lastSnapshotPosMs = 0;
         PlaybackService s = instance;
         if (s != null) {
             s.playUrl(url, title, artist, path, cover);
             return;
         }
         int gen = ++pendingGen;
-        pending = new String[]{url, title, artist, path, cover};
+        pending = new String[]{url, title, artist, path, cover, "0"};
+        pendingAction = "play";
         if (!start(ctx)) {
             // 拉起失败：清掉 pending 并把错误告诉界面，绝不静默
-            if (gen == pendingGen) pending = null;
+            if (gen == pendingGen) { pending = null; pendingAction = null; }
             Diag.write("service", "start() 失败，播放请求被拒绝");
             try {
                 MainActivity a = MainActivity.current;
@@ -984,6 +1075,22 @@ public class PlaybackService extends Service {
                 });
             } catch (Throwable ignored) { }
         }
+    }
+
+    public static boolean enqueueActionWhenStopped(Context ctx, String action) {
+        if (instance != null) return false;
+        if (lastSnapshotUrl == null || lastSnapshotUrl.isEmpty()) return false;
+        int gen = ++pendingGen;
+        pending = new String[]{
+                lastSnapshotUrl, lastSnapshotTitle, lastSnapshotArtist,
+                lastSnapshotPath, lastSnapshotCover, String.valueOf(Math.max(0, lastSnapshotPosMs))
+        };
+        pendingAction = action;
+        if (!start(ctx)) {
+            if (gen == pendingGen) { pending = null; pendingAction = null; }
+            return false;
+        }
+        return true;
     }
 
     /** 启动前台服务：Android 12+ 后台调用会抛异常，这里必须捕获并返回 false */

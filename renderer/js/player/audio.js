@@ -2,7 +2,7 @@
  * player/audio.js — WebAudio 音量平衡管线（ITU-R BS.1770-4 LUFS 测算 + 透明防削波限幅器）
  */
 import { $, audio, cleanTitle, toAudioProtocolUrl } from '../core/dom.js'
-import { getTrackByPath, state } from '../core/state.js'
+import { getActiveTrack, getTrackByPath, state } from '../core/state.js'
 import { getUserTrackGain } from '../core/store.js'
 import { finishTask, startTask, stepTask } from '../core/task.js'
 import { toast } from '../core/ui.js'
@@ -219,7 +219,7 @@ export async function analyzeTrackLoudness(t, opts = {}) {
       }).catch(() => {})
 
       updateLoudnessSettingsCounter()
-      if (state.tracks[state.cur] === t) {
+      if ((typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]) === t) {
         applyCurrentTrackGain()
       }
       return { lufs: lufsRes.lufs, peakDb: lufsRes.peakDb, gainDb: calc.autoDb }
@@ -315,7 +315,7 @@ export async function analyzeAllUncachedLoudness() {
 
 
 export function getCurrentTrackEffectiveGain() {
-  const t = state.tracks[state.cur]
+  const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
   if (!t) return { autoDb: 0, manualDb: 0, totalDb: 0, lufs: null, peakDb: null, measured: false }
   const manualDb = getUserTrackGain(t.path)
   const measured = !!(t.loudnessMeasured || (t.lufs != null && Number.isFinite(Number(t.lufs))))
@@ -354,7 +354,7 @@ export function applyCurrentTrackGain() {
       _gainNode.gain.value = linear
     }
   }
-  const t = state.tracks[state.cur]
+  const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
   if (state.normEnabled && t && t.path && !measured && !_inFlightLoudness.has(t.path)) {
     analyzeTrackLoudness(t).catch(() => {})
   }

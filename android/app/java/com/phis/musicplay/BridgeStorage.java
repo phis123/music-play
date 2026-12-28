@@ -60,6 +60,7 @@ final class BridgeStorage {
     private final ExecutorService coverPool;
     private volatile boolean closed = false;
     private final ExecutorService scanPool;
+    private final ExecutorService ioPool;
     private final Object listScanLock = new Object();
     private boolean listScanRunning = false;
     private final List<String> pendingListReqIds = new ArrayList<String>();
@@ -76,6 +77,8 @@ final class BridgeStorage {
 
     /** 缓存已规范化的白名单根目录路径（在 setRootDir 时失效），避免每次桥调用重复 getCanonicalFile */
     private volatile List<String> cachedRootPaths = null;
+    private static volatile String cachedStaticRootsKey = null;
+    private static volatile List<String> cachedStaticRoots = null;
 
     /** 私有歌词按去扩展名基名建立的懒加载内存索引：base -> Set<lrc文件名> */
     private final Object lyricIndexLock = new Object();
@@ -94,6 +97,7 @@ final class BridgeStorage {
                 namedDaemonFactory("mp-cover-")
         );
         this.scanPool = Executors.newSingleThreadExecutor(namedDaemonFactory("mp-scan-"));
+        this.ioPool = Executors.newFixedThreadPool(2, namedDaemonFactory("mp-io-"));
     }
 
     private static ThreadFactory namedDaemonFactory(final String prefix) {
@@ -112,10 +116,13 @@ final class BridgeStorage {
         closed = true;
         try { coverPool.shutdownNow(); } catch (Throwable ignored) { }
         try { scanPool.shutdownNow(); } catch (Throwable ignored) { }
+        try { ioPool.shutdownNow(); } catch (Throwable ignored) { }
     }
 
     void invalidateRootCache() {
         cachedRootPaths = null;
+        cachedStaticRootsKey = null;
+        cachedStaticRoots = null;
     }
 
     String listAudio() {
@@ -251,11 +258,18 @@ final class BridgeStorage {
     }
 
     static List<String> allowedRootPathsForContext(Context ctx) {
+        File extFiles = ctx != null ? ctx.getExternalFilesDir(null) : null;
+        File rootDir = AudioStore.rootDir();
+        String key = (rootDir != null ? rootDir.getAbsolutePath() : "") + "|"
+                + (extFiles != null ? extFiles.getAbsolutePath() : "");
+        List<String> cached = cachedStaticRoots;
+        if (cached != null && key.equals(cachedStaticRootsKey)) {
+            return cached;
+        }
         Set<String> set = new LinkedHashSet<String>();
         File pubMusic = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
-        File extFiles = ctx != null ? ctx.getExternalFilesDir(null) : null;
         File[] roots = new File[]{
-                AudioStore.rootDir(),
+                rootDir,
                 pubMusic != null ? new File(pubMusic, "music-play") : null,
                 pubMusic,
                 extFiles != null ? new File(extFiles, "music") : null,
@@ -267,7 +281,10 @@ final class BridgeStorage {
                 set.add(PlaybackPathGuard.resolveCanonicalPath(r));
             } catch (Exception ignored) { }
         }
-        return new ArrayList<String>(set);
+        List<String> out = new ArrayList<String>(set);
+        cachedStaticRoots = out;
+        cachedStaticRootsKey = key;
+        return out;
     }
 
     private List<String> allowedRootPaths() {
@@ -915,6 +932,93 @@ final class BridgeStorage {
             return 0;
         } finally {
             try { mmr.release(); } catch (Exception ignored) { }
+        }
+    }
+
+    void loadTrackLyricAsync(final String reqId, final String audioPath) {
+        final String safeReqId = reqId == null ? "" : reqId;
+        if (closed || js == null) return;
+        try {
+            ioPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (closed) return;
+                    String txt = null;
+                    try {
+                        if (audioPath != null && !audioPath.isEmpty()) {
+                            String lrcPath = audioPath.replaceAll("\\.[^.]+$", "") + ".lrc";
+                            txt = readText(lrcPath);
+                            if (txt == null) txt = loadLyric(audioPath);
+                            if (txt == null) txt = loadLyricByBase(audioPath);
+                        }
+                    } catch (Throwable ignored) {
+                        txt = null;
+                    }
+                    if (closed) return;
+                    js.eval("window.__onLyricResp&&window.__onLyricResp("
+                            + BridgeNet.jsStr(safeReqId) + ","
+                            + BridgeNet.jsStr(txt == null ? "" : txt) + ")");
+                }
+            });
+        } catch (Throwable t) {
+            if (!closed) {
+                js.eval("window.__onLyricResp&&window.__onLyricResp("
+                        + BridgeNet.jsStr(safeReqId) + ",\"\")");
+            }
+        }
+    }
+
+    void saveLyricAsync(final String reqId, final String audioPath, final String text) {
+        final String safeReqId = reqId == null ? "" : reqId;
+        if (closed || js == null) return;
+        try {
+            ioPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (closed) return;
+                    boolean ok = false;
+                    try {
+                        ok = saveLyric(audioPath, text);
+                    } catch (Throwable ignored) {
+                        ok = false;
+                    }
+                    if (closed) return;
+                    js.eval("window.__onSaveLyricResp&&window.__onSaveLyricResp("
+                            + BridgeNet.jsStr(safeReqId) + "," + (ok ? "true" : "false") + ")");
+                }
+            });
+        } catch (Throwable t) {
+            if (!closed) {
+                js.eval("window.__onSaveLyricResp&&window.__onSaveLyricResp("
+                        + BridgeNet.jsStr(safeReqId) + ",false)");
+            }
+        }
+    }
+
+    void bitrateAsync(final String reqId, final String path) {
+        final String safeReqId = reqId == null ? "" : reqId;
+        if (closed || js == null) return;
+        try {
+            ioPool.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (closed) return;
+                    int kbps = 0;
+                    try {
+                        kbps = bitrate(path);
+                    } catch (Throwable ignored) {
+                        kbps = 0;
+                    }
+                    if (closed) return;
+                    js.eval("window.__onBitrateResp&&window.__onBitrateResp("
+                            + BridgeNet.jsStr(safeReqId) + "," + kbps + ")");
+                }
+            });
+        } catch (Throwable t) {
+            if (!closed) {
+                js.eval("window.__onBitrateResp&&window.__onBitrateResp("
+                        + BridgeNet.jsStr(safeReqId) + ",0)");
+            }
         }
     }
 

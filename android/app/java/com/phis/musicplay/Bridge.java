@@ -131,8 +131,10 @@ public class Bridge {
     @JavascriptInterface public boolean mediaStoreOk() { return storage.mediaStoreOk(); }
     @JavascriptInterface public void clearTagCache() { storage.clearTagCache(); }
     @JavascriptInterface public boolean saveLyric(String audioPath, String text) { return storage.saveLyric(audioPath, text); }
+    @JavascriptInterface public void saveLyricAsync(String reqId, String audioPath, String text) { storage.saveLyricAsync(reqId, audioPath, text); }
     @JavascriptInterface public String loadLyricByBase(String audioPath) { return storage.loadLyricByBase(audioPath); }
     @JavascriptInterface public String loadLyric(String audioPath) { return storage.loadLyric(audioPath); }
+    @JavascriptInterface public void loadTrackLyricAsync(String reqId, String audioPath) { storage.loadTrackLyricAsync(reqId, audioPath); }
     @JavascriptInterface public boolean deletePrivateLyric(String audioPath) { return storage.deletePrivateLyric(audioPath); }
     @JavascriptInterface public String storageInfo() { return storage.storageInfo(); }
     @JavascriptInterface public void storageInfoAsync(String reqId) { storage.storageInfoAsync(reqId); }
@@ -140,6 +142,7 @@ public class Bridge {
     @JavascriptInterface public boolean openAllFilesSettings() { return storage.openAllFilesSettings(); }
     @JavascriptInterface public String removeFile(String path) { return storage.removeFile(path); }
     @JavascriptInterface public int bitrate(String path) { return storage.bitrate(path); }
+    @JavascriptInterface public void bitrateAsync(String reqId, String path) { storage.bitrateAsync(reqId, path); }
     @JavascriptInterface public String rootDir() { return storage.rootDir(); }
     @JavascriptInterface public String setRootDir(String pathOrSub) { return storage.setRootDir(pathOrSub); }
     @JavascriptInterface public boolean mkdir(String name) { return storage.mkdir(name); }
@@ -150,7 +153,8 @@ public class Bridge {
         Log.i(TAG, "JS recover");
         stateCoalescer.reset();
         PlaybackService s = svc();
-        if (s != null) s.recover(); else notifyServiceMissing("recover");
+        if (s != null) s.recover();
+        else if (!PlaybackService.enqueueActionWhenStopped(act, "recover")) notifyServiceMissing("recover");
     }
 
     @JavascriptInterface
@@ -200,22 +204,24 @@ public class Bridge {
     @JavascriptInterface
     public void pause() {
         Log.i(TAG, "JS pause");
-        PlaybackService s = svc();
-        if (s != null) s.pause(); else notifyServiceMissing("pause");
+        PlaybackService s = PlaybackService.instance;
+        if (s != null) s.pause();
     }
 
     @JavascriptInterface
     public void resume() {
         Log.i(TAG, "JS resume");
         PlaybackService s = svc();
-        if (s != null) s.resume(); else notifyServiceMissing("resume");
+        if (s != null) s.resume();
+        else if (!PlaybackService.enqueueActionWhenStopped(act, "resume")) notifyServiceMissing("resume");
     }
 
     @JavascriptInterface
     public void toggle() {
         Log.i(TAG, "JS toggle");
         PlaybackService s = svc();
-        if (s != null) s.toggle(); else notifyServiceMissing("toggle");
+        if (s != null) s.toggle();
+        else if (!PlaybackService.enqueueActionWhenStopped(act, "toggle")) notifyServiceMissing("toggle");
     }
 
     @JavascriptInterface public void stop() { PlaybackService s = svc(); if (s != null) s.pause(); }

@@ -531,6 +531,7 @@ test('patchQueueInsert（摘自 PR #41）：在已打开队列抽屉中增量移
     state: { sheetKind: 'queue', queuePaths: ['/a.mp3', '/c.mp3', '/b.mp3'], qPos: 0 },
     audio: { paused: false },
     _queueMountedOffset: 3,
+    _queueReindexToken: 0,
     document: { getElementById: (id) => (id === 'qListBox' ? box : null), createElement: () => ({ innerHTML: '', querySelector: () => makeRow(99, '/new.mp3') }) },
     patchQueueCount: () => {},
     patchQueueActive: () => {},

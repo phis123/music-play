@@ -10,6 +10,8 @@ let _posSaveTimer = 0;
 
 let _lastSavedPosKey = '';
 let _mobileSessionStore = null;
+let _mobileSessionSaveTimer = null;
+let _mobilePendingSessionSave = null;
 
 function getMobileSessionStore() {
   if (_mobileSessionStore) return _mobileSessionStore;
@@ -24,11 +26,40 @@ function getMobileSessionStore() {
 function clearMobileSessionFallback() {
   try { localStorage.removeItem('player:session'); } catch (e) { }
   try { localStorage.removeItem('player:queue'); } catch (e) { }
+  try { localStorage.removeItem('player:origQueue'); } catch (e) { }
   try { localStorage.removeItem('player:pos'); } catch (e) { }
+}
+
+function scheduleSavePlayerSession(posOnly) {
+  if (_mobilePendingSessionSave === null) {
+    _mobilePendingSessionSave = !!posOnly;
+  } else {
+    _mobilePendingSessionSave = _mobilePendingSessionSave && !!posOnly;
+  }
+  if (_mobileSessionSaveTimer) clearTimeout(_mobileSessionSaveTimer);
+  _mobileSessionSaveTimer = setTimeout(function () {
+    flushPlayerSession();
+  }, 300);
+}
+
+function flushPlayerSession() {
+  if (_mobileSessionSaveTimer) {
+    clearTimeout(_mobileSessionSaveTimer);
+    _mobileSessionSaveTimer = null;
+  }
+  if (_mobilePendingSessionSave === null) return;
+  const posOnly = _mobilePendingSessionSave;
+  _mobilePendingSessionSave = null;
+  savePlayerSession(posOnly);
 }
 
 function savePlayerSession(posOnly) {
   try {
+    if (_mobileSessionSaveTimer) {
+      clearTimeout(_mobileSessionSaveTimer);
+      _mobileSessionSaveTimer = null;
+    }
+    _mobilePendingSessionSave = null;
     const store = getMobileSessionStore();
     if (!S.queuePaths.length || S.cur < 0) {
       if (!posOnly) {
@@ -58,20 +89,27 @@ function savePlayerSession(posOnly) {
       store.save({
         queuePaths: S.queuePaths,
         originalQueue: origQ,
+        queueGen: S.queueGen,
         cur: S.cur,
         path: p,
+        mode: S.mode,
         pos: secInt,
         posOnly: !!posOnly,
       });
       return;
     }
     if (!posOnly) {
+      const saveOrig = S.mode === 'shuffle';
       localStorage.setItem('player:session', JSON.stringify({
         q: S.queuePaths,
-        origQ: origQ,
+        origQ: saveOrig ? origQ : undefined,
         cur: S.cur,
         path: p,
+        mode: S.mode,
       }));
+      if (!saveOrig) {
+        try { localStorage.removeItem('player:origQueue'); } catch (e) { }
+      }
     }
     localStorage.setItem('player:pos', JSON.stringify({
       path: p,
@@ -93,29 +131,58 @@ function restorePlayerSession() {
         raw = {
           version: 1,
           queue: legacy.q,
+          originalQueue: Array.isArray(legacy.origQ) ? legacy.origQ : [],
           cur: Number.isInteger(legacy.cur) ? legacy.cur : 0,
           path: legacy.path || '',
-          mode: '',
+          mode: legacy.mode || '',
           posObj,
         };
       }
     }
     if (!raw || !raw.queue.length) return;
-    const valid = raw.queue.filter((p) => !!trackByPath(p));
+    const origCur = Number.isInteger(raw.cur) ? raw.cur : -1;
+    const valid = [];
+    let removedBeforeCur = 0;
+    for (let i = 0; i < raw.queue.length; i++) {
+      const p = raw.queue[i];
+      if (trackByPath(p)) {
+        valid.push(p);
+      } else if (origCur >= 0 && i < origCur) {
+        removedBeforeCur++;
+      }
+    }
     if (!valid.length) return;
-    let idx = raw.path ? valid.indexOf(raw.path) : -1;
-    if (idx < 0) idx = Math.min(Math.max(0, raw.cur || 0), valid.length - 1);
+    const adjustedCur = (origCur >= 0 && origCur < raw.queue.length)
+      ? Math.min(Math.max(0, origCur - removedBeforeCur), valid.length - 1)
+      : -1;
+    let idx = -1;
+    if (adjustedCur >= 0 && (!raw.path || valid[adjustedCur] === raw.path)) {
+      idx = adjustedCur;
+    } else if (raw.path) {
+      idx = valid.indexOf(raw.path);
+    }
+    if (idx < 0) idx = adjustedCur >= 0 ? adjustedCur : 0;
     const t = trackByPath(valid[idx]);
     if (!t) return;
-    if (store && raw.version === 2 && valid.length === raw.queue.length) {
-      store.primeSavedQueue(valid);
-    }
-    const validOrig = Array.isArray(raw.originalQueue)
-      ? raw.originalQueue.filter((p) => !!trackByPath(p))
-      : (Array.isArray(raw.origQ) ? raw.origQ.filter((p) => !!trackByPath(p)) : []);
+    const restoredMode = raw.mode || S.mode;
+    const rawOrig = Array.isArray(raw.originalQueue)
+      ? raw.originalQueue
+      : (Array.isArray(raw.origQ) ? raw.origQ : []);
+    const validOrig = restoredMode === 'shuffle' ? rawOrig.filter((p) => !!trackByPath(p)) : [];
+    const validSet = validOrig.length ? new Set(valid) : null;
+    const origCompatible = validOrig.length > 0 && validOrig.length === valid.length && validOrig.every((p) => validSet.has(p));
     replaceQueueState(valid, idx);
-    S.originalQueuePaths = validOrig.length ? validOrig : valid.slice();
+    S.originalQueuePaths = origCompatible ? validOrig : valid.slice();
+    if (store && raw.version === 2 && valid.length === raw.queue.length) {
+      store.primeSavedQueue(valid, S.queueGen);
+      if (typeof store.primeSavedOrigQueue === 'function') {
+        store.primeSavedOrigQueue(rawOrig.length ? rawOrig : null);
+      }
+    }
     if (S.shufflePlayed && typeof S.shufflePlayed.clear === 'function') S.shufflePlayed.clear();
+    if (rawOrig.length && !origCompatible) {
+      savePlayerSession(false);
+    }
     const posObj = raw.posObj;
     const savedSec = (posObj && posObj.path === t.path && posObj.pos > 0) ? posObj.pos : 0;
     S.pos = savedSec;
@@ -249,6 +316,31 @@ function enterPreviewMode(title, artist, coverUrl, durSec) {
 
 function exitPreviewMode() { S.previewPath = null; }
 
+function startOnlinePreview(opts) {
+  const o = opts || {};
+  const url = typeof o.url === 'string' ? o.url.trim() : '';
+  if (!url) return false;
+  enterPreviewMode(o.title || '试听', o.artist || '在线试听', o.cover || '', o.duration || 0);
+  try {
+    if (A && typeof A.previewEx === 'function') {
+      A.previewEx(url, o.title || '试听', o.artist || '在线试听', o.cover || '');
+    } else if (A && typeof A.preview === 'function') {
+      A.preview(url, o.title || '试听', o.cover || '');
+    } else {
+      exitPreviewMode();
+      S.playing = false;
+      paintPlayIcon();
+      return false;
+    }
+    return true;
+  } catch (e) {
+    exitPreviewMode();
+    S.playing = false;
+    paintPlayIcon();
+    return false;
+  }
+}
+
 let _lastPaintedPlaying = null;
 
 function paintPlayIcon() {
@@ -285,11 +377,8 @@ function togglePlayPause() {
   if (S.playing) {
     A.pause();
     diag('pause 发出');
-    let stillPlaying = false;
-    try { stillPlaying = !!(A.isPlaying && A.isPlaying()); } catch (e) { }
-    S.playing = stillPlaying;
+    S.playing = false;
     paintPlayIcon();
-    if (stillPlaying) toast('暂停失败，请重试');
     return;
   }
   S._restoredNeedsPlay = false;
@@ -302,6 +391,7 @@ function togglePlayPause() {
 
 function checkAfterResume(attempt) {
   setTimeout(() => {
+    if (!S.playing) return;
     let ok = true;
     try { ok = !!(A && A.isPlaying && A.isPlaying()); } catch (e) { }
     diag('resume 复核#' + attempt + ' ok=' + ok + ' playing(JS)=' + S.playing);
@@ -320,3 +410,15 @@ function checkAfterResume(attempt) {
     }
   }, 1800);
 }
+
+try {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', function () { flushPlayerSession(); });
+    window.addEventListener('beforeunload', function () { flushPlayerSession(); });
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) flushPlayerSession();
+    });
+  }
+} catch (e) { }

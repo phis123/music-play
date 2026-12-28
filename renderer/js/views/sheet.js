@@ -2,7 +2,7 @@
  * views/sheet.js — 播放队列抽屉与换声源弹窗
  */
 import { $, audio, cleanTitle, esc, fmt, fmtPlays, ico, MODE_ICONS, safeCssUrl } from '../core/dom.js'
-import { state } from '../core/state.js'
+import { getActiveTrack, state } from '../core/state.js'
 import { toast } from '../core/ui.js'
 import { cancelQueueChunks, getQueueChunkToken, nextQueueChunkToken } from '../core/nav.js'
 import { coverCache } from '../library/cover.js'
@@ -258,6 +258,11 @@ const QUEUE_FIRST_CHUNK = 40
 const QUEUE_NEXT_CHUNK = 50
 const QUEUE_FRAME_BUDGET_MS = 12
 let _queueMountedOffset = 0
+let _queueReindexToken = 0
+
+function cancelQueueReindex() {
+  _queueReindexToken++
+}
 
 function queueItemHtml(p, i, paused) {
   const t = trackByPath(p)
@@ -331,6 +336,7 @@ export function patchQueueCount() {
 export function patchQueueList(opts = {}) {
   if (state.sheetKind !== 'queue') return
   cancelQueueChunks()
+  cancelQueueReindex()
   patchQueueMode()
   patchQueueCount()
   const box = document.getElementById('qListBox')
@@ -353,15 +359,16 @@ export function patchQueueActive() {
   const box = document.getElementById('qListBox')
   if (!box) return
   const paused = !audio || audio.paused
-  const targetIdx = String(state.qPos)
+  const kids = box.children
+  const curEl = (state.qPos >= 0 && kids && kids[state.qPos] && kids[state.qPos].classList && kids[state.qPos].classList.contains('q-item'))
+    ? kids[state.qPos]
+    : (state.qPos >= 0 ? box.querySelector(`.q-item[data-q-jump="${state.qPos}"]`) : null)
   box.querySelectorAll('.q-item.cur').forEach((el) => {
-    if (el.dataset.qJump !== targetIdx) {
+    if (el !== curEl) {
       el.classList.remove('cur')
       el.querySelector('.eq-bars')?.remove()
     }
   })
-  if (state.qPos < 0) return
-  const curEl = box.querySelector(`.q-item[data-q-jump="${state.qPos}"]`)
   if (!curEl) return
   curEl.classList.add('cur')
   const titleEl = curEl.querySelector('.q-item-title')
@@ -376,7 +383,7 @@ export function patchQueueActive() {
 }
 
 
-function reindexQueueSiblings(startSib, startIdx, token) {
+function reindexQueueSiblings(startSib, startIdx, token, reindexToken) {
   let sib = startSib
   let idx = startIdx
   let count = 0
@@ -396,8 +403,8 @@ function reindexQueueSiblings(startSib, startIdx, token) {
       if (count >= 60 && sib.nextElementSibling) {
         const nextSib = sib.nextElementSibling
         requestAnimationFrame(() => {
-          if (token !== getQueueChunkToken() || state.sheetKind !== 'queue') return
-          reindexQueueSiblings(nextSib, idx, token)
+          if (token !== getQueueChunkToken() || reindexToken !== _queueReindexToken || state.sheetKind !== 'queue') return
+          reindexQueueSiblings(nextSib, idx, token, reindexToken)
         })
         return
       }
@@ -414,18 +421,20 @@ export function patchQueueRemove(rmIdx) {
   if (!box) return
   if (!state.queuePaths.length) {
     cancelQueueChunks()
+    cancelQueueReindex()
     _queueMountedOffset = 0
     box.innerHTML = '<div class="search-hint">播放队列为空</div>'
     return
   }
+  const reindexToken = ++_queueReindexToken
   if (rmIdx >= 0 && rmIdx < _queueMountedOffset) {
     _queueMountedOffset = Math.max(0, _queueMountedOffset - 1)
   }
-  const row = box.querySelector(`.q-item[data-q-jump="${rmIdx}"]`)
+  const row = (rmIdx >= 0 && box.children && box.children[rmIdx]) || box.querySelector(`.q-item[data-q-jump="${rmIdx}"]`)
   if (row) {
     const firstSib = row.nextElementSibling
     row.remove()
-    if (firstSib) reindexQueueSiblings(firstSib, rmIdx, getQueueChunkToken())
+    if (firstSib) reindexQueueSiblings(firstSib, rmIdx, getQueueChunkToken(), reindexToken)
   }
   patchQueueActive()
 }
@@ -440,10 +449,11 @@ export function patchQueueInsert(path, oldIdx, insertIdx) {
   if (hint) hint.remove()
 
   const token = getQueueChunkToken()
+  const reindexToken = ++_queueReindexToken
   const wasMounted = oldIdx >= 0 && oldIdx < _queueMountedOffset
   let movedRow = null
   if (wasMounted) {
-    movedRow = box.querySelector(`.q-item[data-q-jump="${oldIdx}"]`)
+    movedRow = (box.children && box.children[oldIdx]) || box.querySelector(`.q-item[data-q-jump="${oldIdx}"]`)
     if (movedRow) {
       movedRow.remove()
       _queueMountedOffset = Math.max(0, _queueMountedOffset - 1)
@@ -470,7 +480,7 @@ export function patchQueueInsert(path, oldIdx, insertIdx) {
 
   if (reindexFrom >= 0) {
     const startSib = box.children[reindexFrom] || null
-    if (startSib) reindexQueueSiblings(startSib, reindexFrom, token)
+    if (startSib) reindexQueueSiblings(startSib, reindexFrom, token, reindexToken)
   }
   patchQueueActive()
 }
@@ -480,6 +490,7 @@ export function renderSheetDialog(opts = {}) {
   const dlg = $('#sheetDlg')
   if (!dlg || !state.sheetKind) return
   cancelQueueChunks()
+  cancelQueueReindex()
   dlg.classList.toggle('is-drawer', state.sheetKind === 'queue')
   dlg.classList.toggle('is-modal', state.sheetKind !== 'queue')
   dlg.innerHTML = sheetDialogHtml()
@@ -492,6 +503,7 @@ export function renderSheetDialog(opts = {}) {
 
 export function closeSheetDialog() {
   cancelQueueChunks()
+  cancelQueueReindex()
   const dlg = $('#sheetDlg')
   if (state.sheetKind === 'source' && state.srcSwitch.prevId) {
     restoreSourceOriginal()
@@ -512,7 +524,7 @@ export function openQueueDialog() {
 
 
 export async function openSourceDialog() {
-  const t = state.tracks[state.cur]
+  const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
   if (!t) { toast('请先播放一首本地歌曲'); return }
   const fa = firstArtistClean(t.artist)
   const kw = [cleanTitle(t.title), fa].filter(Boolean).join(' ').trim()

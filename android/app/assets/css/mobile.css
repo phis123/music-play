@@ -217,6 +217,7 @@ input[type="search"]::-webkit-search-cancel-button { -webkit-appearance: none; }
 .list-2col { display: flex; flex-direction: column; gap: 2px; }
 .row { display: flex; align-items: center; gap: 10px; padding: 7px 2px 7px 8px; border-radius: 14px; cursor: pointer; transition: background var(--dur-fast); }
 .row.cv-defer { content-visibility: auto; contain-intrinsic-size: auto 62px; }
+.q-item.cv-defer { content-visibility: auto; contain-intrinsic-size: auto 56px; }
 .row:active { background: var(--hover); }
 .row.playing { background: var(--accent-soft); }
 .row-cover { width: 48px; height: 48px; border-radius: 10px; flex: none; background: linear-gradient(135deg, var(--cover-a), var(--cover-b)); background-size: cover; background-position: center; box-shadow: var(--shadow-xs); display: grid; place-items: center; }

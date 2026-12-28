@@ -2,7 +2,7 @@
  * player/lyrics.js — 双语歌词渲染与自动跟随（scrollLyricsTo 是唯一程序滚动入口）
  */
 import { $, audio, cleanTitle, fmt, ico, toAudioProtocolUrl } from '../core/dom.js'
-import { state } from '../core/state.js'
+import { getActiveTrack, state } from '../core/state.js'
 import { setOffset } from '../core/store.js'
 import {
   cacheLeadSilence,
@@ -321,7 +321,8 @@ export function bindLyricsInteraction() {
 export function currentLine() {
   const l = state.lines[state.activeIdx]
   if (!l) {
-    return { en: '', zh: state.lines.length ? '' : (state.cur >= 0 ? '无歌词' : '等待播放…') }
+    const active = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
+    return { en: '', zh: state.lines.length ? '' : (active ? '无歌词' : '等待播放…') }
   }
   if (l.pair && l.pair.length > 1) return { en: l.pair[0], zh: l.pair[1] }
   return { en: '', zh: l.text }
@@ -329,7 +330,7 @@ export function currentLine() {
 
 export function pushFloat() {
   if (!state.floatOn) return
-  const t = state.tracks[state.cur]
+  const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
   window.api.floatPush({
     title: t ? cleanTitle(t.title) : '',
     artist: t ? (t.artist || '') : '',
@@ -350,7 +351,7 @@ export function updateOffsetChip() {
 
 
 export function nudgeOffset(deltaMs) {
-  const t = state.tracks[state.cur]
+  const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
   if (!t) return
   state.offsetMs = Math.round((state.offsetMs || 0) + deltaMs)
   setOffset(t.path, state.offsetMs)
@@ -451,10 +452,11 @@ export function toggleLpMiniPanel(forceState) {
 
 
 export async function openLyrics() {
-  if (state.cur < 0 && state.tracks.length) {
+  const active = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
+  if (!active && state.tracks.length) {
     await playTrack(state.tracks[0], 0, { autoPlay: false })
   }
-  if (state.cur < 0) return
+  if (!(typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur])) return
   $('#lyricsPage').classList.remove('hidden')
   document.body.classList.add('lyrics-open')
   bindLyricsInteraction()

@@ -20,6 +20,9 @@ const _inflightCovers = new Map()
 const _downscaleQ = []
 const _inflightDownscale = new Set()
 let _downscaleBusy = 0
+let _downscaleTimer = null
+const _visibleWaiters = new Map()
+const _elToPath = new WeakMap()
 
 /** 写入封面缓存并做 LRU 淘汰，避免几千首曲库把渲染进程内存吃满 */
 export function cacheCover(path, url) {
@@ -82,6 +85,14 @@ export async function downscaleCoverUrl(url, maxDim = COVER_THUMB_MAX_DIM) {
 }
 
 function pumpDownscale() {
+  if (_downscaleTimer) { clearTimeout(_downscaleTimer); _downscaleTimer = null }
+  if ((coverBusy > 0 || coverQ.length > 0) && _downscaleQ.length) {
+    _downscaleTimer = setTimeout(() => {
+      _downscaleTimer = null
+      pumpDownscale()
+    }, 80)
+    return
+  }
   while (_downscaleBusy < DOWNSCALE_CONCURRENCY && _downscaleQ.length) {
     const item = _downscaleQ.shift()
     if (!item) continue
@@ -122,6 +133,11 @@ function scheduleDownscale(path, url) {
   pumpDownscale()
 }
 
+function unobserveEl(el) {
+  if (_coverIo && el && typeof _coverIo.unobserve === 'function') {
+    try { _coverIo.unobserve(el) } catch { }
+  }
+}
 
 export function pumpCover() {
   while (coverBusy < 3 && coverQ.length) {
@@ -129,6 +145,7 @@ export function pumpCover() {
     if (!job || (job.el && !job.el.isConnected)) continue
     if (coverCache.has(job.path)) {
       job.apply(coverCache.get(job.path))
+      unobserveEl(job.el)
       continue
     }
     const pending = _inflightCovers.get(job.path)
@@ -139,12 +156,19 @@ export function pumpCover() {
     const waiters = [job]
     _inflightCovers.set(job.path, waiters)
     coverBusy++
-    const finish = () => { coverBusy--; pumpCover() }
+    const finish = () => {
+      coverBusy--
+      pumpCover()
+      if (coverBusy === 0 && coverQ.length === 0 && _downscaleQ.length) {
+        pumpDownscale()
+      }
+    }
     window.api.cover(job.path).then((url) => {
       cacheCover(job.path, url)
       _inflightCovers.delete(job.path)
       for (const w of waiters) {
         if (!w.el || w.el.isConnected) w.apply(url)
+        unobserveEl(w.el)
       }
       if (isRawCoverCacheUrl(url)) scheduleDownscale(job.path, url)
     }).catch(() => {
@@ -153,15 +177,21 @@ export function pumpCover() {
   }
 }
 
-export function loadCover(path, apply, el) {
+export function loadCover(path, apply, el, opts) {
   if (!path) { apply(''); return }
   if (coverCache.has(path)) {
     const hit = coverCache.get(path)
     cacheCover(path, hit)
     apply(hit)
+    unobserveEl(el)
     return
   }
-  coverQ.push({ path, apply, el: el || null })
+  const job = { path, apply, el: el || null, high: !!(opts && opts.priority === 'high') }
+  if (job.high) {
+    coverQ.unshift(job)
+  } else {
+    coverQ.push(job)
+  }
   pumpCover()
 }
 
@@ -182,16 +212,49 @@ export const setCover = (el, url) => {
 /* ---------------- 视口懒加载（IntersectionObserver） ---------------- */
 let _coverIo = null
 
+function removeQueuedJobForEl(path, el) {
+  const set = _visibleWaiters.get(path)
+  if (set) {
+    set.delete(el)
+    if (!set.size) _visibleWaiters.delete(path)
+  }
+  for (let i = coverQ.length - 1; i >= 0; i--) {
+    if (coverQ[i].el === el) coverQ.splice(i, 1)
+  }
+}
+
 function ensureCoverObserver() {
   if (_coverIo || typeof IntersectionObserver !== 'function') return _coverIo
   const scrollRoot = document.getElementById('view') || null
   _coverIo = new IntersectionObserver((entries) => {
     for (const ent of entries) {
-      if (!ent.isIntersecting) continue
       const el = ent.target
-      _coverIo.unobserve(el)
       const t = state.tracks[+el.dataset.rowcov]
-      if (t) loadCover(t.path, (url) => setCover(el, url), el)
+      if (!t || !t.path) {
+        unobserveEl(el)
+        continue
+      }
+      if (!ent.isIntersecting) {
+        removeQueuedJobForEl(t.path, el)
+        continue
+      }
+      if (coverCache.has(t.path)) {
+        const hit = coverCache.get(t.path)
+        cacheCover(t.path, hit)
+        setCover(el, hit)
+        unobserveEl(el)
+        continue
+      }
+      let set = _visibleWaiters.get(t.path)
+      if (!set) { set = new Set(); _visibleWaiters.set(t.path, set) }
+      if (set.has(el)) continue
+      set.add(el)
+      _elToPath.set(el, t.path)
+      loadCover(t.path, (url) => {
+        setCover(el, url)
+        const s = _visibleWaiters.get(t.path)
+        if (s) { s.delete(el); if (!s.size) _visibleWaiters.delete(t.path) }
+      }, el)
     }
   }, { root: scrollRoot, rootMargin: '260px 0px' })
   return _coverIo

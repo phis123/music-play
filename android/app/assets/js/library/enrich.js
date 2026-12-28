@@ -73,6 +73,58 @@ function deleteTrack(t) {
   openSheet('del', t);
 }
 
+let _enrichIoSeq = 0;
+const _enrichSaveLrcPending = new Map();
+const _enrichBitratePending = new Map();
+
+window.__onSaveLyricResp = function (reqId, ok) {
+  const key = String(reqId || '');
+  const resolve = _enrichSaveLrcPending.get(key);
+  if (!resolve) return;
+  _enrichSaveLrcPending.delete(key);
+  resolve(!!ok);
+};
+
+window.__onBitrateResp = function (reqId, kbps) {
+  const key = String(reqId || '');
+  const resolve = _enrichBitratePending.get(key);
+  if (!resolve) return;
+  _enrichBitratePending.delete(key);
+  resolve(Number(kbps) || 0);
+};
+
+function saveLyricAsyncCompat(path, text) {
+  if (A && typeof A.saveLyricAsync === 'function') {
+    return new Promise((resolve) => {
+      const reqId = 'sl' + (++_enrichIoSeq);
+      const timer = setTimeout(() => {
+        if (_enrichSaveLrcPending.delete(reqId)) resolve(false);
+      }, 15000);
+      _enrichSaveLrcPending.set(reqId, (ok) => { clearTimeout(timer); resolve(!!ok); });
+      try { A.saveLyricAsync(reqId, path, text); } catch (e) {
+        if (_enrichSaveLrcPending.delete(reqId)) { clearTimeout(timer); resolve(false); }
+      }
+    });
+  }
+  try { return Promise.resolve(!!(A && A.saveLyric && A.saveLyric(path, text))); } catch (e) { return Promise.resolve(false); }
+}
+
+function getBitrateAsyncCompat(path) {
+  if (A && typeof A.bitrateAsync === 'function') {
+    return new Promise((resolve) => {
+      const reqId = 'br' + (++_enrichIoSeq);
+      const timer = setTimeout(() => {
+        if (_enrichBitratePending.delete(reqId)) resolve(0);
+      }, 10000);
+      _enrichBitratePending.set(reqId, (kbps) => { clearTimeout(timer); resolve(Number(kbps) || 0); });
+      try { A.bitrateAsync(reqId, path); } catch (e) {
+        if (_enrichBitratePending.delete(reqId)) { clearTimeout(timer); resolve(0); }
+      }
+    });
+  }
+  try { return Promise.resolve(A && A.bitrate ? A.bitrate(path) : 0); } catch (e) { return Promise.resolve(0); }
+}
+
 /** 判断 LRC 是否包含除词曲信息/纯音乐提示以外的有效歌词正文 */
 function isMeaningfulLrc(txt) {
   if (!txt || String(txt).trim().length <= 30) return false;
@@ -294,8 +346,8 @@ async function enrichTracks(manual) {
           try {
             const ly = await window.neta.lyric(hit.id);
             const mergedLrc = ly ? (window.neta.mergeLrc ? window.neta.mergeLrc(ly.lrc || '', ly.tlyric || '') : (ly.lrc || '')) : '';
-            if (isMeaningfulLrc(mergedLrc) && A && A.saveLyric) {
-              hasLrc = A.saveLyric(t.path, mergedLrc);
+            if (isMeaningfulLrc(mergedLrc) && A && (A.saveLyricAsync || A.saveLyric)) {
+              hasLrc = await saveLyricAsyncCompat(t.path, mergedLrc);
               t.hasLrc = hasLrc;
               if (!hasLrc) lrcErr = '写入本地 .lrc 失败（请检查存储权限）';
             } else {
@@ -305,7 +357,7 @@ async function enrichTracks(manual) {
             lrcErr = '拉取歌词失败：' + (e2.message || e2);
           }
         }
-        try { t.kbps = A && A.bitrate ? A.bitrate(t.path) : 0; } catch (e) { }
+        try { t.kbps = await getBitrateAsyncCompat(t.path); } catch (e) { }
         t._enriched = true;
         t._metaSource = 'enriched';
         if (!t.alias || !t.alias.length) t.alias = hit.alias || [];

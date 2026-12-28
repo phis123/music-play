@@ -129,7 +129,8 @@ test('Perf #1: 复用 Intl.Collator 排序结果与 localeCompare 完全一致',
     '../core/ui.js': { askConfirm: async () => true, askText: async () => '', toast: () => {} },
     '../core/nav.js': { getSongChunkToken: () => 0, nextSongChunkToken: () => 1 },
     '../library/cover.js': { observeCovers: () => {} },
-    '../library/search.js': { matchLocalTrack: () => true, updateHomeSearchBody: () => {} },
+    '../library/search.js': { matchLocalTrack: () => true, filterLocalTracks: (l) => l.slice(), updateHomeSearchBody: () => {} },
+    '../player/queue.js': { pruneDeletedPathFromQueue: () => {} },
     './router.js': { render: () => {} },
   }, {
     location: { hash: '#/local' },
@@ -737,4 +738,59 @@ test('Perf #5: 移动端播放队列切歌/移出/one->loop 原地修补 DOM，s
   sandbox.handleSheetQueueSourceClick(makeRmEvent(0))
   assert.equal(dlgInnerHTMLSets, 2)
   assert.equal(sandbox.S.queuePaths.length, 0)
+
+  // 8) Shuffle wraparound (same length, different order / queueGen) forces rebuild in patchMobileQueueActive
+  sandbox.S.queuePaths = [tracks[2].path, tracks[0].path, tracks[1].path]
+  sandbox.S.cur = 0
+  sandbox.S.queueGen = 10
+  qListBox.dataset = { qGen: '9' }
+  rows = [
+    Object.assign(makeQRow(0, true, false), { dataset: { qJump: '0', qPath: tracks[0].path } }),
+    Object.assign(makeQRow(1, false, false), { dataset: { qJump: '1', qPath: tracks[1].path } }),
+    Object.assign(makeQRow(2, false, false), { dataset: { qJump: '2', qPath: tracks[2].path } }),
+  ]
+  assert.equal(sandbox.patchMobileQueueActive(), false)
+
+  // 9) Chunked mount prefix matches -> patches in place without rebuild
+  qListBox.dataset = { qGen: '10' }
+  rows = [
+    Object.assign(makeQRow(0, false, false), { dataset: { qJump: '0', qPath: tracks[2].path } }),
+    Object.assign(makeQRow(1, false, false), { dataset: { qJump: '1', qPath: tracks[0].path } }),
+  ]
+  sandbox.S.cur = 1
+  assert.equal(sandbox.patchMobileQueueActive(), true)
+  assert.equal(rows[1].classList.contains('cur'), true)
+})
+
+test('回归守门：lib/session.js 顺序模式必删遗留 origQueue，lib/queue-state.js 真随机重复曲目不回跳游标', () => {
+  const { createSessionStore } = require('../lib/session.js')
+  const { insertPlayNext } = require('../lib/queue-state.js')
+
+  const map = new Map()
+  const storage = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  }
+  const store1 = createSessionStore({ prefix: 't', storage })
+  store1.save({ queuePaths: ['/b.mp3', '/a.mp3'], originalQueue: ['/a.mp3', '/b.mp3'], cur: 0, path: '/b.mp3', mode: 'shuffle', pos: 0 })
+  assert.ok(storage.getItem('t:origQueue'), '随机模式应写入 origQueue')
+
+  // 模拟重启（新建 store 实例）在顺序模式下保存相同队列 -> 必须删除遗留 origQueue
+  const store2 = createSessionStore({ prefix: 't', storage })
+  assert.ok(store2.load())
+  store2.save({ queuePaths: ['/b.mp3', '/a.mp3'], originalQueue: ['/b.mp3', '/a.mp3'], cur: 0, path: '/b.mp3', mode: 'loop', pos: 0 })
+  assert.equal(storage.getItem('t:origQueue'), null, '顺序模式保存必须清理重启遗留的 origQueue')
+
+  // 真随机允许重复曲目：当前游标指向第二个 '/a.mp3' (index 3)，插队 '/b.mp3' (index 0) 不得把游标回跳到 index 0
+  const dupRes = insertPlayNext({
+    queuePaths: ['/b.mp3', '/a.mp3', '/c.mp3', '/a.mp3', '/d.mp3'],
+    pos: 3,
+    hist: [],
+    path: '/b.mp3',
+  })
+  assert.equal(dupRes.action, 'inserted')
+  assert.equal(dupRes.pos, 2)
+  assert.equal(dupRes.queuePaths[dupRes.pos], '/a.mp3')
+  assert.equal(dupRes.queuePaths[dupRes.pos + 1], '/b.mp3')
 })

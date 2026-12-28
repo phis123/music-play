@@ -95,6 +95,14 @@ function handleLibraryAndTrackClick(e) {
     return true;
   }
 
+  const heroToggle = e.target.closest('[data-hero-toggle]');
+  if (heroToggle) {
+    e.stopPropagation();
+    if (S.queuePaths.length && S.cur >= 0) togglePlayPause();
+    else if (S.tracks.length) playAt(S.tracks, 0);
+    return true;
+  }
+
   const song = e.target.closest('[data-song]');
   if (song) {
     const idx = +song.dataset.song;
@@ -102,7 +110,19 @@ function handleLibraryAndTrackClick(e) {
     if (!t) return true;
     let visible = (_currentShownTracks && _currentShownTracks.length)
       ? _currentShownTracks
-      : [...document.querySelectorAll('[data-song]')].map((el) => S.tracks[+el.dataset.song]).filter(Boolean);
+      : null;
+    if (!visible) {
+      const scope = (typeof song.closest === 'function' && (song.closest('.list-2col') || song.closest('.hscroll') || song.closest('#view'))) || document;
+      const seenPaths = new Set();
+      visible = [];
+      scope.querySelectorAll('[data-song]').forEach((el) => {
+        const cand = S.tracks[+el.dataset.song];
+        if (cand && cand.path && !seenPaths.has(cand.path)) {
+          seenPaths.add(cand.path);
+          visible.push(cand);
+        }
+      });
+    }
     let pos = visible.findIndex((x) => x && x.path === t.path);
     if (pos < 0) {
       visible = S.tracks;

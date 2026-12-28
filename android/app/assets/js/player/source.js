@@ -157,12 +157,13 @@ async function previewSourceCand(idx) {
       toast('该声源暂不可试听');
       return;
     }
-    if (A && typeof A.previewEx === 'function') A.previewEx(u.url, v.title || '声源试听', voiceArtist(v), v.cover || '');
-    else if (A) A.preview(u.url, v.title || '声源试听', v.cover || '');
-    let started2 = true;
-    try { if (A && typeof A.isPlaying === 'function') started2 = !!A.isPlaying(); } catch (e2) { }
-    if (started2) enterPreviewMode(v.title || '声源试听', voiceArtist(v), v.cover, v.duration);
-    else { S.playing = false; paintPlayIcon(); }
+    const started = typeof startOnlinePreview === 'function'
+      ? startOnlinePreview({ url: u.url, title: v.title || '声源试听', artist: voiceArtist(v), cover: v.cover || '', duration: v.duration })
+      : false;
+    if (!started) {
+      sw.prevId = '';
+      toast('该声源暂不可试听');
+    }
     refreshOpenSheet();
   } catch (e) {
     sw.prevId = '';
@@ -174,6 +175,8 @@ async function previewSourceCand(idx) {
 function restoreSourceOriginal() {
   const sw = S.srcSwitch;
   sw.prevId = '';
+  if (typeof exitPreviewMode === 'function') exitPreviewMode();
+  else S.previewPath = null;
   const t = sw.track;
   if (t && A) {
     A.playEx(t.path, t.title || '', t.artist || '', t.cover || '');
@@ -181,6 +184,8 @@ function restoreSourceOriginal() {
       setTimeout(() => { try { A.seek(Math.round(sw.savedPos * 1000)); } catch (e) { } }, 220);
     }
     S.playing = true;
+    if (typeof showMini === 'function') showMini(t);
+    if (typeof loadLyrics === 'function') loadLyrics(t);
     paintPlayIcon();
   }
   refreshOpenSheet();
@@ -265,7 +270,8 @@ async function applySourceCand(idx) {
       savePlaylists();
       t.path = newPath;
     }
-    loadLibrary();
+    if (typeof loadLibraryAsync === 'function') await loadLibraryAsync();
+    else loadLibrary();
     const fresh = trackByPath(newPath) || t;
     fresh.duration = v.duration || fresh.duration;
     if (authDur > 0) fresh.metaDuration = authDur;

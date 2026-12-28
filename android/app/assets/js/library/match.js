@@ -47,6 +47,18 @@ function matchTrack(t, kw) {
   return trackHay(t).indexOf(nq) >= 0;
 }
 
+function filterLocalTracks(list, kw) {
+  const src = Array.isArray(list) ? list : [];
+  const nq = idNorm(kw);
+  if (!nq) return src.slice();
+  const out = [];
+  for (let i = 0; i < src.length; i++) {
+    const t = src[i];
+    if (t && trackHay(t).indexOf(nq) >= 0) out.push(t);
+  }
+  return out;
+}
+
 /* ---------------- 标题 / 时长比对（匹配纠错） ---------------- */
 function firstArtistClean(a) {
   const raw = String(a || '').split(/[\/、,&]|feat\.?\s*/i).map((x) => x.trim()).filter(Boolean)[0] || '';

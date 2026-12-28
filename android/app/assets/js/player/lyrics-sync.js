@@ -52,7 +52,19 @@ function setOffset(ms) {
   syncLyric(S.pos || 0);
 }
 
+let _lyricLoadSeq = 0;
+const _lyricPending = new Map();
+
+window.__onLyricResp = function (reqId, txt) {
+  const key = String(reqId || '');
+  const cb = _lyricPending.get(key);
+  if (!cb) return;
+  _lyricPending.delete(key);
+  cb(typeof txt === 'string' ? txt : '');
+};
+
 function loadLyrics(t) {
+  const mySeq = ++_lyricLoadSeq;
   S.lyrics = [];
   S.lyricIdx = -1;
   S.lastUserScrollAt = 0;
@@ -61,6 +73,24 @@ function loadLyrics(t) {
   const offEl = $('#npOffset');
   if (offEl) offEl.textContent = (S.offset > 0 ? '+' : '') + (S.offset / 1000).toFixed(1) + 's';
   if (!A || !t.hasLrc) { renderLyrics(); return; }
+  const targetPath = t.path;
+  if (typeof A.loadTrackLyricAsync === 'function') {
+    const reqId = 'ly' + mySeq + '_' + Date.now();
+    renderLyrics();
+    _lyricPending.set(reqId, (txt) => {
+      if (mySeq !== _lyricLoadSeq) return;
+      if ((S.queuePaths[S.cur] || '') !== targetPath) return;
+      if (!txt) return;
+      S.lyrics = parseLrc(txt);
+      renderLyrics();
+    });
+    try {
+      A.loadTrackLyricAsync(reqId, targetPath);
+      return;
+    } catch (e) {
+      _lyricPending.delete(reqId);
+    }
+  }
   const lrcPath = t.path.replace(/\.[^.]+$/, '') + '.lrc';
   let txt = A.readText(lrcPath);
   if (!txt && A.loadLyric) txt = A.loadLyric(t.path);

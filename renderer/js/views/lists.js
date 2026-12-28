@@ -2,12 +2,13 @@
  * views/lists.js — 列表类视图（歌单/喜欢/最近/本地）与行渲染、行内动作
  */
 import { $, $$, audio, cleanTitle, esc, fmt, ico } from '../core/dom.js'
-import { getTrackByPath, getTrackIndex, setTracks, state } from '../core/state.js'
+import { getActiveTrack, getTrackByPath, getTrackIndex, setTracks, state } from '../core/state.js'
 import { FAV_DIR, favSet, getPlaylists, getRecent, isFav, saveFavSet, savePlaylists } from '../core/store.js'
 import { askConfirm, askText, toast } from '../core/ui.js'
 import { getSongChunkToken, nextSongChunkToken } from '../core/nav.js'
 import { observeCovers } from '../library/cover.js'
-import { matchLocalTrack, updateHomeSearchBody } from '../library/search.js'
+import { filterLocalTracks, updateHomeSearchBody } from '../library/search.js'
+import { pruneDeletedPathFromQueue } from '../player/queue.js'
 import { render } from './router.js'
 
 
@@ -102,14 +103,19 @@ export function totalDurStr(list) {
 const _zhCnCollator = (typeof Intl !== 'undefined' && Intl.Collator) ? new Intl.Collator('zh-CN') : null
 
 export function filterAndSortTracks(list) {
-  let out = (list || []).slice()
   const kw = (state.listFilter || '').trim()
-  if (kw) out = out.filter((t) => matchLocalTrack(t, kw))
+  let out = kw
+    ? (typeof filterLocalTracks === 'function' ? filterLocalTracks(list, kw) : (list || []).slice())
+    : (list || []).slice()
   const st = state.listSort || 'default'
   if (st === 'title') {
+    for (let i = 0; i < out.length; i++) {
+      const t = out[i]
+      if (t && t._cleanTitle == null) t._cleanTitle = cleanTitle(t.title)
+    }
     out.sort((a, b) => {
-      const sa = cleanTitle(a.title)
-      const sb = cleanTitle(b.title)
+      const sa = a && a._cleanTitle != null ? a._cleanTitle : cleanTitle(a && a.title)
+      const sb = b && b._cleanTitle != null ? b._cleanTitle : cleanTitle(b && b.title)
       return _zhCnCollator ? _zhCnCollator.compare(sa, sb) : sa.localeCompare(sb, 'zh-CN')
     })
   } else if (st === 'artist') {
@@ -184,10 +190,12 @@ let _listMountedOffset = 0
 
 function renderListSliceHtml(slice, startOffset, isPlaylist) {
   const paused = !audio || audio.paused
+  const activeTrack = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
+  const activePath = activeTrack ? activeTrack.path : ''
   if (isPlaylist) {
     return slice.map((t, k) => {
       const idx = getTrackIndex(t.path)
-      const isCur = idx >= 0 && state.cur === idx
+      const isCur = !!(activePath && t.path === activePath)
       const eq = isCur ? `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>` : ''
       return `<div class="track-row${isCur ? ' active' : ''}" data-path="${esc(t.path)}" ${idx >= 0 ? `data-i="${idx}"` : ''}>
         <div class="idx"><span class="idx-num tnum">${startOffset + k + 1}</span><span class="idx-play">${ico('play', 'ic--xs ic--solid')}</span></div>
@@ -205,10 +213,12 @@ function renderListSliceHtml(slice, startOffset, isPlaylist) {
   return slice.map((t, k) => {
     const idx = getTrackIndex(t.path)
     if (idx >= 0) return trackRowHtml(state.tracks[idx], idx, startOffset + k + 1)
-    return `<div class="track-row" data-path="${esc(t.path)}">
+    const isCur = !!(activePath && t.path === activePath)
+    const eq = isCur ? `<span class="eq-bars${paused ? ' paused' : ''}"><i></i><i></i><i></i></span>` : ''
+    return `<div class="track-row${isCur ? ' active' : ''}" data-path="${esc(t.path)}">
       <div class="idx"><span class="idx-num tnum">${startOffset + k + 1}</span><span class="idx-play">${ico('play', 'ic--xs ic--solid')}</span></div>
       <div class="cov cover-box"></div>
-      <div class="tt"><span class="tt-text">${esc(cleanTitle(t.title))}</span></div>
+      <div class="tt">${eq}<span class="tt-text">${esc(cleanTitle(t.title))}</span></div>
       <div class="ar">${esc(t.artist || '未知艺人')}</div>
       <div class="du tnum">${fmt(t.duration || 0)}</div>
       <div class="row-acts"></div>
@@ -368,7 +378,7 @@ export async function toggleFav(t) {
   if (on) set.add(t.path); else set.delete(t.path)
   saveFavSet(set)
 
-  const curTrack = state.tracks[state.cur]
+  const curTrack = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
   const curPath = curTrack ? curTrack.path : ''
   let indicesShifted = false
   if (on && r.file && !getTrackByPath(r.file)) {
@@ -379,10 +389,14 @@ export async function toggleFav(t) {
     const favSeg = '\\' + FAV_DIR + '\\'
     const rmIdx = state.tracks.findIndex((x) => x && x.path && x.path.includes(favSeg) && String(x.path).split(/[\\/]/).pop() === baseName)
     if (rmIdx >= 0) {
+      const removedPath = state.tracks[rmIdx].path
       const nextTracks = state.tracks.filter((_, k) => k !== rmIdx)
       indicesShifted = rmIdx < nextTracks.length
       setTracks(nextTracks)
       state.cur = curPath ? getTrackIndex(curPath) : -1
+      if (typeof pruneDeletedPathFromQueue === 'function') {
+        pruneDeletedPathFromQueue(removedPath)
+      }
     }
   }
 

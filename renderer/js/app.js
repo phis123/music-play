@@ -2,7 +2,7 @@
  * app.js — 渲染进程入口：装配各模块 + 全局事件绑定 + 启动
  */
 import { $, $$, audio, fmt } from './core/dom.js'
-import { setTracks, state } from './core/state.js'
+import { getActiveTrack, getTrackIndex, setTracks, state } from './core/state.js'
 import { getPlayCount, getPlaylists, getUserTrackGain, savePlaylists, setOffset, setUserTrackGain } from './core/store.js'
 import { askText, toast } from './core/ui.js'
 import { dismissTask, openTaskErrorDialog } from './core/task.js'
@@ -12,7 +12,7 @@ import { restoreImpState } from './library/import.js'
 import { bindScanProgress } from './library/scan.js'
 import { doSearch, search, updateHomeSearchBody } from './library/search.js'
 import { applyCurrentTrackGain, formatGainInfoText, stopLoudnessScan } from './player/audio.js'
-import { applyVolume, clearQueueState, cyclePlayMode, paintPlayMode, play, playTrack, maybeAutoSavePosition, reconcileQueueWithLibrary, removeQueueItemAt, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
+import { applyVolume, clearQueueState, cyclePlayMode, flushPlayerSession, paintPlayMode, play, playTrack, maybeAutoSavePosition, reconcileQueueWithLibrary, removeQueueItemAt, restorePlayerSession, savePlayerSession, setPlayIcon, stepQueue, trackByPath } from './player/queue.js'
 import { applyLyricsStyle, closeLyrics, nudgeOffset, openLyrics, pushFloat, pushFloatStyle, renderLpMiniPanel, syncLyrics, toggleLpMiniPanel, updateOffsetChip } from './player/lyrics.js'
 import { openAddMenu, renderSidebar, toggleFav } from './views/lists.js'
 import { applySourceDialogCand, closeSheetDialog, openQueueDialog, openSourceDialog, patchQueueActive, patchQueueRemove, previewSourceDialogCand, restoreSourceOriginal, searchSourceDialogCands } from './views/sheet.js'
@@ -127,7 +127,9 @@ export function bindGlobal() {
   $('#lpSourceBtn')?.addEventListener('click', openSourceDialog)
 
   $('#pbPlay').addEventListener('click', () => {
-    if (state.cur < 0 && state.tracks.length) return play(0)
+    const active = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
+    if (!active && state.tracks.length) return play(0)
+    if (!active) return
     audio.paused ? audio.play() : audio.pause()
   })
   $('#pbPrev').addEventListener('click', () => stepQueue(-1, false))
@@ -139,20 +141,20 @@ export function bindGlobal() {
     audio.currentTime = (+e.target.value / 1000) * audio.duration
   })
   $('#pbFav').addEventListener('click', () => {
-    const t = state.tracks[state.cur]
+    const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
     if (t) toggleFav(t); else toast('先播一首歌')
   })
   $('#lpFav')?.addEventListener('click', () => {
-    const t = state.tracks[state.cur]
+    const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
     if (t) toggleFav(t); else toast('先播一首歌')
   })
   $('#pbAdd').addEventListener('click', (e) => {
-    const t = state.tracks[state.cur]
+    const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
     if (!t) { toast('先播一首歌'); return }
     openAddMenu(t, e.currentTarget)
   })
   $('#lpAddPl')?.addEventListener('click', (e) => {
-    const t = state.tracks[state.cur]
+    const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
     if (!t) { toast('先播一首歌'); return }
     openAddMenu(t, e.currentTarget)
   })
@@ -199,7 +201,7 @@ export function bindGlobal() {
         if (jt) {
           state.qPos = jIdx
           patchQueueActive()
-          playTrack(jt, state.tracks.indexOf(jt), { keepQueue: true })
+          playTrack(jt, getTrackIndex(jt.path), { keepQueue: true })
         }
         return
       }
@@ -211,10 +213,11 @@ export function bindGlobal() {
         if (res.removed) {
           if (!state.queuePaths.length) {
             state.cur = -1
+            state.activeTrack = null
             audio.pause()
           } else if (res.wasCurrent) {
             const nt = trackByPath(state.queuePaths[state.qPos])
-            if (nt) playTrack(nt, state.tracks.indexOf(nt), { keepQueue: true })
+            if (nt) playTrack(nt, getTrackIndex(nt.path), { keepQueue: true })
             else stepQueue(1, false)
           }
           paintPlayMode()
@@ -230,6 +233,7 @@ export function bindGlobal() {
       if (e.target.closest('[data-q-clear]')) {
         clearQueueState()
         state.cur = -1
+        state.activeTrack = null
         audio.pause()
         paintPlayMode()
         savePlayerSession()
@@ -295,7 +299,7 @@ export function bindGlobal() {
         toggleLpMiniPanel(false)
         return
       }
-      const t = state.tracks[state.cur]
+      const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
       const gBtn = e.target.closest('[data-mini-gain]')
       if (gBtn && t) {
         const raw = gBtn.dataset.miniGain
@@ -351,7 +355,7 @@ export function bindGlobal() {
       }
     })
     miniPanel.addEventListener('input', (e) => {
-      const t = state.tracks[state.cur]
+      const t = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
       if (e.target.id === 'lpMiniGainRange' && t) {
         const v = +e.target.value || 0
         setUserTrackGain(t.path, v)
@@ -408,9 +412,9 @@ export function bindGlobal() {
       if (e.key === ' ') {
         e.preventDefault()
         $('#pbPlay').click()
-      } else if (e.key === '[' && state.cur >= 0) {
+      } else if (e.key === '[' && (typeof getActiveTrack === 'function' ? getActiveTrack() : state.cur >= 0)) {
         nudgeOffset(-100)
-      } else if (e.key === ']' && state.cur >= 0) {
+      } else if (e.key === ']' && (typeof getActiveTrack === 'function' ? getActiveTrack() : state.cur >= 0)) {
         nudgeOffset(100)
       } else if (e.ctrlKey && e.key === 'ArrowRight') {
         e.preventDefault()
@@ -504,6 +508,8 @@ export function bindGlobal() {
     if (cmd === 'prev') stepQueue(-1, false)
     else if (cmd === 'next') stepQueue(1, false)
   })
+  window.addEventListener?.('beforeunload', () => flushPlayerSession())
+  window.addEventListener?.('pagehide', () => flushPlayerSession())
 
   applyVolume(state.vol, state.muted)
   paintPlayMode()

@@ -517,7 +517,8 @@ test('Requirement 6: 歌单添加仅更新侧栏计数，歌单内移除定点�
     '../core/ui.js': { askConfirm: async () => true, askText: async () => '', toast: () => {} },
     '../core/nav.js': navMod,
     '../library/cover.js': { observeCovers: () => {} },
-    '../library/search.js': { matchLocalTrack: () => true, updateHomeSearchBody: () => {} },
+    '../library/search.js': { matchLocalTrack: () => true, filterLocalTracks: (l) => l.slice(), updateHomeSearchBody: () => {} },
+    '../player/queue.js': { pruneDeletedPathFromQueue: () => {} },
     './router.js': { render: () => { renderCalls++ } },
   }, globals)
 

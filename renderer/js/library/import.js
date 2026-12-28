@@ -21,19 +21,68 @@ export const imp = {
 
 
 export let _impSaveTimer = null
+let _impDirty = false
+let _impHeaderRaf = 0
+let _impHeaderEls = null
+let _impStatsCache = null
+
+function invalidateImpHeaderEls() {
+  _impHeaderEls = null
+}
+
+function getImpHeaderEls() {
+  if (_impHeaderEls) return _impHeaderEls
+  _impHeaderEls = {
+    subEl: document.getElementById('impPageSub'),
+    allBtn: document.getElementById('impAll'),
+    fAll: document.querySelector('[data-imp-filter="all"]'),
+    fSus: document.querySelector('[data-imp-filter="suspect"]'),
+    fRdy: document.querySelector('[data-imp-filter="ready"]'),
+    fDone: document.querySelector('[data-imp-filter="done"]'),
+    mBar: document.getElementById('impMatchBar'),
+    mTxt: document.getElementById('impMatchTxt'),
+    dBar: document.getElementById('impDlBar'),
+    dTxt: document.getElementById('impDlTxt'),
+  }
+  return _impHeaderEls
+}
+
+function syncDeskImpStats() {
+  _impStatsCache = computeDeskImportStats(imp.items)
+  return _impStatsCache
+}
+
+function getDeskImpStats() {
+  if (!_impStatsCache || _impStatsCache.total !== imp.items.length) {
+    return syncDeskImpStats()
+  }
+  return _impStatsCache
+}
+
+function scheduleSaveImpStateNow() {
+  _impSaveTimer = null
+  if (typeof requestIdleCallback === 'function') {
+    requestIdleCallback(() => saveImpState(), { timeout: 1200 })
+  } else {
+    saveImpState()
+  }
+}
 
 export function scheduleSaveImpState(immediate) {
+  _impDirty = true
   clearTimeout(_impSaveTimer)
   if (immediate) {
     saveImpState()
     return
   }
-  _impSaveTimer = setTimeout(saveImpState, 2200)
+  _impSaveTimer = setTimeout(scheduleSaveImpStateNow, 2200)
 }
-
 
 export function saveImpState() {
   clearTimeout(_impSaveTimer)
+  _impSaveTimer = null
+  if (!_impDirty && (imp.items.length || imp.link)) return
+  _impDirty = false
   try {
     if (!imp.items.length && !imp.link) {
       localStorage.removeItem('desk:imp')
@@ -41,8 +90,8 @@ export function saveImpState() {
     }
     const slim = imp.items.slice(0, 1000).map((it, idx) => ({
       _idx: idx,
-      song: it.song,
-      voices: (it.voices || []).slice(0, 12),
+      song: it.song ? { id: it.song.id, name: it.song.name, artist: it.song.artist, album: it.song.album, duration: it.song.duration, alias: it.song.alias, cover: it.song.cover } : it.song,
+      voices: (it.voices || []).slice(0, 8).map((v) => (v ? { voiceId: v.voiceId, mainTrackId: v.mainTrackId, title: v.title, duration: v.duration, cover: v.cover, radio: v.radio, dj: v.dj, plays: v.plays } : v)),
       pick: it.pick != null ? it.pick : 0,
       skip: !!it.skip,
       done: !!it.done,
@@ -54,6 +103,11 @@ export function saveImpState() {
     }))
     localStorage.setItem('desk:imp', JSON.stringify({ link: imp.link, name: imp.name, items: slim }))
   } catch { }
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('beforeunload', () => { if (_impDirty) saveImpState() })
+  window.addEventListener('pagehide', () => { if (_impDirty) saveImpState() })
 }
 
 
@@ -257,34 +311,39 @@ export function computeDeskImportStats(items) {
 }
 
 
+function paintImpHeaderNow() {
+  if (location.hash !== '#/import') return
+  const { total, usable, suspect: suspectCnt, done: doneCnt } = getDeskImpStats()
+  const els = getImpHeaderEls()
+  if (els.subEl && imp.name) {
+    els.subEl.textContent = `${imp.name} · 共 ${total} 首 · 可直接下载 ${usable} 首${suspectCnt ? ` · 待确认/未匹配 ${suspectCnt} 首（点「换源」搜索或挑选）` : ''}`
+  }
+  if (els.allBtn) {
+    els.allBtn.textContent = `下载全部（${usable}）`
+    els.allBtn.style.display = (usable && !imp.busy) ? '' : 'none'
+  }
+  if (els.fAll) els.fAll.textContent = `全部 (${total})`
+  if (els.fSus) els.fSus.textContent = `待确认 (${suspectCnt})`
+  if (els.fRdy) els.fRdy.textContent = `可下载 (${usable})`
+  if (els.fDone) els.fDone.textContent = `已下载 (${doneCnt})`
+  if (els.mBar && imp.matchTotal > 0) els.mBar.style.width = Math.round((imp.matchDone * 100) / imp.matchTotal) + '%'
+  if (els.mTxt) els.mTxt.textContent = `正在匹配播客声源 ${imp.matchDone} / ${imp.matchTotal}…`
+  if (els.dBar && imp.total > 0) els.dBar.style.width = Math.round((imp.done * 100) / imp.total) + '%'
+  if (els.dTxt) els.dTxt.textContent = `正在批量下载音频 ${imp.done} / ${imp.total}…`
+}
+
 export function updateImpHeaderInPlace() {
   if (location.hash !== '#/import') return
-  const { total, usable, suspect: suspectCnt, done: doneCnt } = computeDeskImportStats(imp.items)
-  const subEl = document.getElementById('impPageSub')
-  if (subEl && imp.name) {
-    subEl.textContent = `${imp.name} · 共 ${total} 首 · 可直接下载 ${usable} 首${suspectCnt ? ` · 待确认/未匹配 ${suspectCnt} 首（点「换源」搜索或挑选）` : ''}`
+  syncDeskImpStats()
+  if (typeof requestAnimationFrame === 'function') {
+    if (_impHeaderRaf) return
+    _impHeaderRaf = requestAnimationFrame(() => {
+      _impHeaderRaf = 0
+      paintImpHeaderNow()
+    })
+  } else {
+    paintImpHeaderNow()
   }
-  const allBtn = document.getElementById('impAll')
-  if (allBtn) {
-    allBtn.textContent = `下载全部（${usable}）`
-    allBtn.style.display = (usable && !imp.busy) ? '' : 'none'
-  }
-  const fAll = document.querySelector('[data-imp-filter="all"]')
-  if (fAll) fAll.textContent = `全部 (${total})`
-  const fSus = document.querySelector('[data-imp-filter="suspect"]')
-  if (fSus) fSus.textContent = `待确认 (${suspectCnt})`
-  const fRdy = document.querySelector('[data-imp-filter="ready"]')
-  if (fRdy) fRdy.textContent = `可下载 (${usable})`
-  const fDone = document.querySelector('[data-imp-filter="done"]')
-  if (fDone) fDone.textContent = `已下载 (${doneCnt})`
-  const mBar = document.getElementById('impMatchBar')
-  const mTxt = document.getElementById('impMatchTxt')
-  if (mBar && imp.matchTotal > 0) mBar.style.width = Math.round((imp.matchDone * 100) / imp.matchTotal) + '%'
-  if (mTxt) mTxt.textContent = `正在匹配播客声源 ${imp.matchDone} / ${imp.matchTotal}…`
-  const dBar = document.getElementById('impDlBar')
-  const dTxt = document.getElementById('impDlTxt')
-  if (dBar && imp.total > 0) dBar.style.width = Math.round((imp.done * 100) / imp.total) + '%'
-  if (dTxt) dTxt.textContent = `正在批量下载音频 ${imp.done} / ${imp.total}…`
 }
 
 
@@ -304,7 +363,8 @@ export const DESK_IMP_NEXT_CHUNK = 45
 
 
 export function viewImport() {
-  const { total, usable, suspect: suspectCnt, done: doneCnt, err: errCnt } = computeDeskImportStats(imp.items)
+  invalidateImpHeaderEls()
+  const { total, usable, suspect: suspectCnt, done: doneCnt, err: errCnt } = syncDeskImpStats()
   const list = filteredDeskImportItems()
   const firstSlice = list.slice(0, DESK_IMP_FIRST_CHUNK)
   const body = imp.loading

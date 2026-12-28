@@ -7,8 +7,10 @@
 export const state = {
   tracks: [],
   cur: -1,
+  activeTrack: null,
   queuePaths: [],
   originalQueuePaths: [],
+  queueGen: 0,
   qPos: -1,
   hist: [],
   mode: (function () { try { return localStorage.getItem('desk:mode') || 'loop' } catch { return 'loop' } })(),
@@ -48,6 +50,57 @@ export const state = {
 let _indexedTracksRef = null
 let _indexedTracksLen = -1
 const _trackIndexByPath = new Map()
+const _externalTrackMeta = new Map()
+let _externalTrackLookup = null
+let _listFilterFlusher = null
+
+export function setExternalTrackLookup(fn) {
+  _externalTrackLookup = typeof fn === 'function' ? fn : null
+}
+
+export function setListFilterFlusher(fn) {
+  _listFilterFlusher = typeof fn === 'function' ? fn : null
+}
+
+export function flushListFilter() {
+  if (_listFilterFlusher) _listFilterFlusher()
+}
+
+export function rememberExternalTrack(t) {
+  if (!t || !t.path) return
+  _externalTrackMeta.set(t.path, t)
+}
+
+export function getActiveTrack() {
+  if (state.cur >= 0 && state.cur < state.tracks.length && state.tracks[state.cur]) {
+    return state.tracks[state.cur]
+  }
+  return state.activeTrack || null
+}
+
+export function resolveTrackByPath(path) {
+  if (!path) return undefined
+  const libTrack = getTrackByPath(path)
+  if (libTrack) return libTrack
+  const ext = _externalTrackMeta.get(path)
+  if (ext) return ext
+  if (state.activeTrack && state.activeTrack.path === path) return state.activeTrack
+  if (_externalTrackLookup) {
+    const found = _externalTrackLookup(path)
+    if (found && found.path) {
+      _externalTrackMeta.set(path, found)
+      return found
+    }
+  }
+  return undefined
+}
+
+export function hasExternalTrack(path) {
+  if (!path) return false
+  if (_externalTrackMeta.has(path)) return true
+  if (state.activeTrack && state.activeTrack.path === path) return true
+  return false
+}
 
 function ensureTrackIndex() {
   const arr = state.tracks
@@ -109,10 +162,12 @@ export function removeTrackByPath(path) {
 
   if (!curPath || curPath === path) {
     state.cur = -1
+    if (state.activeTrack && state.activeTrack.path === path) state.activeTrack = null
   } else {
     const nextCur = _trackIndexByPath.get(curPath)
     state.cur = nextCur === undefined ? -1 : nextCur
   }
+  _externalTrackMeta.delete(path)
 
   if (Array.isArray(state.queuePaths) && state.queuePaths.length) {
     let removedBeforeQPos = 0
@@ -150,6 +205,7 @@ export function upsertTrackSorted(track) {
     const searchFieldChanged = titleChanged || existing.artist !== track.artist || existing.album !== track.album
     Object.assign(existing, track)
     if (searchFieldChanged) delete existing._searchHay
+    if (titleChanged) delete existing._cleanTitle
     if (!titleChanged) {
       return { inserted: false, updated: true, index: existingIdx, indicesShifted: false }
     }
@@ -210,5 +266,6 @@ export function patchTrackFields(path, patch) {
     (Object.prototype.hasOwnProperty.call(patch, 'album') && patch.album !== t.album)
   Object.assign(t, patch, { path: t.path })
   if (searchFieldChanged) delete t._searchHay
+  if (Object.prototype.hasOwnProperty.call(patch, 'title')) delete t._cleanTitle
   return t
 }

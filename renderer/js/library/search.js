@@ -2,7 +2,7 @@
  * library/search.js — 首页仪表盘 + 实时搜索（本地过滤 + 网易云在线歌曲/声音）与试听下载入口
  */
 import { $, $$, cleanTitle, esc, fmtDur, fmtPlays, ico, safeCssUrl } from '../core/dom.js'
-import { getTrackByPath, getTrackIndex, state, upsertTrackSorted } from '../core/state.js'
+import { getActiveTrack, getTrackByPath, getTrackIndex, state, upsertTrackSorted } from '../core/state.js'
 import { getPlaylists, getRecent, getSearchHist, pushSearchHist } from '../core/store.js'
 import { observeCovers } from './cover.js'
 import { invalidateHealthCache } from './health.js'
@@ -32,6 +32,22 @@ export function matchLocalTrack(t, kw) {
     t._searchHay = normKey([t.title, t.artist, t.album, String(t.path || '').split(/[\\/]/).pop()].join(' '))
   }
   return t._searchHay.includes(k)
+}
+
+export function filterLocalTracks(list, kw) {
+  const src = Array.isArray(list) ? list : []
+  const k = normKey(kw)
+  if (!k) return src.slice()
+  const out = []
+  for (let i = 0; i < src.length; i++) {
+    const t = src[i]
+    if (!t) continue
+    if (t._searchHay == null) {
+      t._searchHay = normKey([t.title, t.artist, t.album, String(t.path || '').split(/[\\/]/).pop()].join(' '))
+    }
+    if (t._searchHay.includes(k)) out.push(t)
+  }
+  return out
 }
 
 
@@ -88,7 +104,7 @@ function homeDashboardHtml() {
   }
 
   const recent = getRecent()
-  const curTrack = state.cur >= 0 ? state.tracks[state.cur] : null
+  const curTrack = typeof getActiveTrack === 'function' ? getActiveTrack() : (state.cur >= 0 ? state.tracks[state.cur] : null)
   const resumeTrack = curTrack || (recent[0] ? (getTrackByPath(recent[0].path) || recent[0]) : state.tracks[0])
   const resumeIdx = resumeTrack ? getTrackIndex(resumeTrack.path) : -1
 
@@ -213,7 +229,7 @@ export function viewSearchBody() {
     return homeDashboardHtml()
   }
 
-  const localHits = kw ? state.tracks.filter((t) => matchLocalTrack(t, kw)) : []
+  const localHits = kw ? filterLocalTracks(state.tracks, kw) : []
   const localSec = kw
     ? `<div class="result-head" style="margin-top:10px">
          <span class="result-title">本地曲库匹配 (${localHits.length})</span>

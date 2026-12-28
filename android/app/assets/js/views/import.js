@@ -13,18 +13,60 @@ const imp = {
 };
 
 let _impSaveTimer = null;
+let _impDirty = false;
+let _impSummaryRaf = 0;
+let _impSummaryEls = null;
+let _mobImpStatsCache = null;
+
+function invalidateMobImpSummaryEls() {
+  _impSummaryEls = null;
+}
+
+function getMobImpSummaryEls() {
+  if (_impSummaryEls) return _impSummaryEls;
+  _impSummaryEls = {
+    hintEl: document.getElementById('impHintTxt'),
+    allBtn: document.getElementById('impAll'),
+  };
+  return _impSummaryEls;
+}
+
+function syncMobImpStats() {
+  _mobImpStatsCache = computeMobileImportStats(imp.items);
+  return _mobImpStatsCache;
+}
+
+function getMobImpStats() {
+  if (!_mobImpStatsCache || _mobImpStatsCache.total !== imp.items.length) {
+    return syncMobImpStats();
+  }
+  return _mobImpStatsCache;
+}
+
+function scheduleSaveImpStateNow() {
+  _impSaveTimer = null;
+  if (typeof requestIdleCallback === 'function') {
+    requestIdleCallback(function () { saveImpState(); }, { timeout: 1200 });
+  } else {
+    saveImpState();
+  }
+}
 
 function scheduleSaveImpState(immediate) {
+  _impDirty = true;
   clearTimeout(_impSaveTimer);
   if (immediate && !imp.items.length && !imp.link) {
     saveImpState();
     return;
   }
-  _impSaveTimer = setTimeout(saveImpState, immediate ? 300 : 2200);
+  _impSaveTimer = setTimeout(scheduleSaveImpStateNow, immediate ? 300 : 2200);
 }
 
 function saveImpState() {
   clearTimeout(_impSaveTimer);
+  _impSaveTimer = null;
+  if (!_impDirty && (imp.items.length || imp.link)) return;
+  _impDirty = false;
   try {
     if (!imp.items.length && !imp.link) {
       localStorage.removeItem('imp:state');
@@ -32,14 +74,14 @@ function saveImpState() {
     }
     const slimItems = imp.items.slice(0, 300).map((it, idx) => ({
       _idx: idx,
-      song: it.song,
-      voice: it.voice,
-      cands: (it.cands || []).slice(0, 8),
+      song: it.song ? { id: it.song.id, name: it.song.name, artist: it.song.artist, album: it.song.album, duration: it.song.duration, alias: it.song.alias, cover: it.song.cover } : it.song,
+      voice: it.voice ? { voiceId: it.voice.voiceId, mainTrackId: it.voice.mainTrackId, title: it.voice.title, duration: it.voice.duration, cover: it.voice.cover, radio: it.voice.radio, dj: it.voice.dj } : it.voice,
+      cands: (it.cands || []).slice(0, 6).map((v) => (v ? { voiceId: v.voiceId, mainTrackId: v.mainTrackId, title: v.title, duration: v.duration, cover: v.cover, radio: v.radio, dj: v.dj } : v)),
       pick: it.pick || 0,
       skip: !!it.skip,
       done: !!it.done,
       manual: !!it.manual,
-      suspect: it.suspect || null,
+      suspect: it.suspect ? { bad: !!it.suspect.bad, badKind: it.suspect.badKind || '', gap: it.suspect.gap, v: it.suspect.v ? { title: it.suspect.v.title, duration: it.suspect.v.duration } : null } : null,
       suspectWhy: it.suspectWhy || '',
       err: it.err || '',
       gap: it.gap,
@@ -51,6 +93,13 @@ function saveImpState() {
     }));
   } catch (e) { }
 }
+
+try {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeunload', function () { if (_impDirty) saveImpState(); });
+    window.addEventListener('pagehide', function () { if (_impDirty) saveImpState(); });
+  }
+} catch (e) { }
 
 function restoreImpState() {
   try {
@@ -155,21 +204,34 @@ function computeMobileImportStats(items) {
   return { total: list.length, usable, miss, done, err, matched, okCnt };
 }
 
-function updateImpSummaryInPlace() {
+function paintImpSummaryNow() {
   if (S.page.name !== 'import') return;
-  const st = computeMobileImportStats(imp.items);
+  const st = getMobImpStats();
   const total = st.total;
   const usable = st.usable;
   const miss = st.miss;
   const doneCnt = st.done;
-  const hintEl = document.getElementById('impHintTxt');
-  if (hintEl && imp.name) {
-    hintEl.textContent = `${imp.name} · 共 ${total} 首 · 可下载 ${usable} · 已完成 ${doneCnt}${miss ? ' · 待确认/未匹配 ' + miss : ''}`;
+  const els = getMobImpSummaryEls();
+  if (els.hintEl && imp.name) {
+    els.hintEl.textContent = `${imp.name} · 共 ${total} 首 · 可下载 ${usable} · 已完成 ${doneCnt}${miss ? ' · 待确认/未匹配 ' + miss : ''}`;
   }
-  const allBtn = document.getElementById('impAll');
-  if (allBtn) {
-    allBtn.textContent = `下载全部（${usable}）`;
-    allBtn.style.display = (usable && !imp.busy) ? '' : 'none';
+  if (els.allBtn) {
+    els.allBtn.textContent = `下载全部（${usable}）`;
+    els.allBtn.style.display = (usable && !imp.busy) ? '' : 'none';
+  }
+}
+
+function updateImpSummaryInPlace() {
+  if (S.page.name !== 'import') return;
+  syncMobImpStats();
+  if (typeof requestAnimationFrame === 'function') {
+    if (_impSummaryRaf) return;
+    _impSummaryRaf = requestAnimationFrame(function () {
+      _impSummaryRaf = 0;
+      paintImpSummaryNow();
+    });
+  } else {
+    paintImpSummaryNow();
   }
 }
 
@@ -238,13 +300,11 @@ async function previewCand(it, v) {
       toast('这条音源拿不到试听地址');
       return;
     }
-    if (A && typeof A.previewEx === 'function') A.previewEx(u.url, v.title || '试听', voiceArtist(v), v.cover || '');
-    else A.preview(u.url, v.title || '试听', v.cover || '');
-    let startedRow = true;
-    try { if (A && typeof A.isPlaying === 'function') startedRow = !!A.isPlaying(); } catch (e2) { }
+    const startedRow = typeof startOnlinePreview === 'function'
+      ? startOnlinePreview({ url: u.url, title: v.title || '试听', artist: voiceArtist(v), cover: v.cover || '', duration: v.duration })
+      : false;
     diag('试听 row started=' + startedRow + ' title=' + (v.title || ''));
-    if (startedRow) enterPreviewMode(v.title || '试听', voiceArtist(v), v.cover, v.duration);
-    else { S.playing = false; paintPlayIcon(); toast('试听没能开始，音源可能已失效'); }
+    if (!startedRow) { imp.prevKey = null; toast('试听没能开始，音源可能已失效'); }
     refreshOpenMobileImpPanel(rowIdx);
   } catch (e) {
     imp.prevKey = null;
@@ -361,7 +421,8 @@ let _impChunkToken = 0;
 function viewImport() {
   _impChunkToken++;
   if (_impChunkRaf) { cancelAnimationFrame(_impChunkRaf); _impChunkRaf = 0; }
-  const st = computeMobileImportStats(imp.items);
+  invalidateMobImpSummaryEls();
+  const st = syncMobImpStats();
   const total = st.total;
   const usable = st.usable;
   const miss = st.miss;
@@ -894,7 +955,8 @@ async function syncImportMetadataOnly() {
       stepTask(total, `正在刷新曲库 (${synced} 首已更新)…`);
       await new Promise((r) => setTimeout(r, 0));
       S._libDirty = true;
-      loadLibrary();
+      if (typeof loadLibraryAsync === 'function') await loadLibraryAsync();
+      else loadLibrary();
       if (curPlayingUpdated && curPath && typeof loadLyrics === 'function') {
         const freshCur = trackByPath(curPath);
         if (freshCur) loadLyrics(freshCur);
@@ -947,7 +1009,10 @@ function importDownloadAll() {
   scheduleSaveImpState(true);
   const todo = imp.items.filter((x) => !x.skip && !x.done && x.voice);
   if (!todo.length) {
-    if (healed) loadLibrary();
+    if (healed) {
+      if (typeof loadLibraryAsync === 'function') loadLibraryAsync().then(() => render()).catch(() => {});
+      else loadLibrary();
+    }
     render();
     toast(healed ? `全部已在本地，已顺带校准 ${healed} 首元数据` : '没有待下载的歌曲');
     return;
@@ -1058,7 +1123,8 @@ async function nextImportDownload() {
     clearImportPrefetch();
     imp.busy = false; window.__impCurrent = null;
     scheduleSaveImpState(true);
-    loadLibrary();
+    if (typeof loadLibraryAsync === 'function') await loadLibraryAsync();
+    else loadLibrary();
     finishTask(
       '批量下载全部完成',
       `成功处理 ${imp.doneCount} / ${imp.totalCount} 首${S.task.errors.length ? ` · 失败 ${S.task.errors.length} 首` : ''}`,

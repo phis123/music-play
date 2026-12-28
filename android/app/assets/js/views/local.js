@@ -41,9 +41,10 @@ const _zhCollator = (typeof Intl !== 'undefined' && Intl.Collator) ? new Intl.Co
 const cmpZh = (a, b) => _zhCollator ? _zhCollator.compare(a, b) : String(a).localeCompare(String(b));
 
 function filterAndSortTracks(list) {
-  let out = (list || []).slice();
   const kw = (S.listFilter || '').trim();
-  if (kw) out = out.filter((t) => matchTrack(t, kw));
+  let out = kw
+    ? (typeof filterLocalTracks === 'function' ? filterLocalTracks(list, kw) : (list || []).filter((t) => matchTrack(t, kw)))
+    : (list || []).slice();
   const st = S.listSort || 'default';
   if (st === 'title') out.sort((a, b) => cmpZh(a.title || '', b.title || ''));
   else if (st === 'artist') out.sort((a, b) => cmpZh(a.artist || '', b.artist || ''));
@@ -132,8 +133,9 @@ async function mountSongRowsChunked() {
     const slice = list.slice(offset, offset + SONG_NEXT_CHUNK);
     if (!slice.length) break;
     const startIdx = offset;
+    const prevCount = b.children ? b.children.length : 0;
     b.insertAdjacentHTML('beforeend', slice.map((t, k) => songRow(t, t._idx, plId, startIdx + k)).join(''));
-    paintCovers(b);
+    paintCovers(b, prevCount);
     offset += slice.length;
     if (offset < list.length && performance.now() >= deadline) {
       if ('scheduler' in window && 'yield' in window.scheduler) await window.scheduler.yield();

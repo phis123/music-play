@@ -38,12 +38,9 @@ async function previewVoice(i) {
   try {
     const u = await window.neta.songUrl(v.mainTrackId);
     if (!u || !u.url) { toast('试听地址不可用'); return; }
-    if (A && typeof A.previewEx === 'function') A.previewEx(u.url, (v.title || '试听'), voiceArtist(v), v.cover || '');
-    else A.preview(u.url, (v.title || '试听'), v.cover || '');
-    let started = true;
-    try { if (typeof A.isPlaying === 'function') started = !!A.isPlaying(); } catch (e2) { }
-    if (started) enterPreviewMode(v.title, voiceArtist(v), v.cover, v.duration);
-    else { S.playing = false; paintPlayIcon(); }
+    const started = typeof startOnlinePreview === 'function'
+      ? startOnlinePreview({ url: u.url, title: v.title || '试听', artist: voiceArtist(v), cover: v.cover || '', duration: v.duration })
+      : false;
     toast(started ? ('试听中：' + (v.title || '')) : '试听没能开始，音源可能已失效');
   } catch (e) {
     toast('试听失败：' + (e.message || e));
@@ -130,7 +127,8 @@ async function downloadVoice(i) {
       const r2 = JSON.parse(A.download(firstUrl, safe + '.mp3', lrc));
       S.voices.busy[v.mainTrackId] = r2 && r2.ok ? '完成' : '失败';
       toast(r2 && r2.ok ? '已保存到 Music/' : '下载失败');
-      loadLibrary();
+      if (typeof loadLibraryAsync === 'function') loadLibraryAsync().then(() => render()).catch(() => {});
+      else loadLibrary();
       render();
       return;
     }

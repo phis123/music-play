@@ -267,13 +267,19 @@ function handleSearchAndNavClick(e) {
   }
   if (e.target.closest('[data-list-playall]')) {
     e.stopPropagation();
-    const list = filterAndSortTracks(currentListBaseTracks());
+    if (typeof flushMobileListFilter === 'function') flushMobileListFilter();
+    const list = (typeof _currentShownTracks !== 'undefined' && Array.isArray(_currentShownTracks) && _currentShownTracks.length)
+      ? _currentShownTracks
+      : filterAndSortTracks(currentListBaseTracks());
     if (list.length) playAt(list, 0); else toast('列表为空');
     return true;
   }
   if (e.target.closest('[data-list-shuffle]')) {
     e.stopPropagation();
-    const list = filterAndSortTracks(currentListBaseTracks());
+    if (typeof flushMobileListFilter === 'function') flushMobileListFilter();
+    const list = (typeof _currentShownTracks !== 'undefined' && Array.isArray(_currentShownTracks) && _currentShownTracks.length)
+      ? _currentShownTracks
+      : filterAndSortTracks(currentListBaseTracks());
     if (!list.length) { toast('列表为空'); return true; }
     ensureShuffle(true);
     playAt(list, 0, { randomStart: true });
@@ -308,6 +314,16 @@ function handleSearchAndNavClick(e) {
   return false;
 }
 
+let _mobListFilterTimer = null;
+
+function flushMobileListFilter() {
+  if (_mobListFilterTimer) {
+    clearTimeout(_mobListFilterTimer);
+    _mobListFilterTimer = null;
+    if (typeof updateListBody === 'function') updateListBody();
+  }
+}
+
 function bindInputAndKeyEvents() {
   document.addEventListener('keydown', (e) => {
     if (e.target.id === 'q' && e.key === 'Enter') {
@@ -323,7 +339,6 @@ function bindInputAndKeyEvents() {
   });
 
   let qInputTimer = null;
-  let listFilterTimer = null;
 
   document.addEventListener('input', (e) => {
     if (e.target.id === 'q') {
@@ -334,8 +349,8 @@ function bindInputAndKeyEvents() {
       qInputTimer = setTimeout(() => { updateHomeBody(); }, 90);
     } else if (e.target.id === 'listFilterInput') {
       S.listFilter = e.target.value;
-      clearTimeout(listFilterTimer);
-      listFilterTimer = setTimeout(() => { updateListBody(); }, 80);
+      clearTimeout(_mobListFilterTimer);
+      _mobListFilterTimer = setTimeout(() => { _mobListFilterTimer = null; updateListBody(); }, 80);
     } else if (e.target.id === 'mobLrcSizeRange') {
       S.lrcSize = +e.target.value || 18;
       applyLyricsStyle();

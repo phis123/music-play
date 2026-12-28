@@ -27,11 +27,26 @@ public class BridgeStateCoalescerTest {
             );
         }
 
-        // 3. Pause -> only onTick
+        // 3. Pause transition -> emits onTick + onPaused once
+        assertEq(
+                "window.onTick&&window.onTick(10);window.onPaused&&window.onPaused()",
+                c.nextScript(false, 10, 240),
+                "pause transition should dispatch onTick and onPaused"
+        );
+
+        // 3b. Repeated paused state -> only onTick (never duplicate onPaused)
         assertEq(
                 "window.onTick&&window.onTick(10)",
                 c.nextScript(false, 10, 240),
-                "pause should dispatch only onTick"
+                "repeated paused state should dispatch only onTick"
+        );
+
+        // 3c. Reset while paused -> initial false must not emit spurious onPaused
+        c.reset();
+        assertEq(
+                "window.onTick&&window.onTick(0)",
+                c.nextScript(false, 0, 240),
+                "initial paused after reset should not emit onPaused"
         );
 
         // 4. Resume -> coalesced onTick + onPlaying

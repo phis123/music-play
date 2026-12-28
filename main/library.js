@@ -81,6 +81,8 @@ const AUDIO_EXT = new Set(DEFAULT_AUDIO_EXTS)
 // 随机 I/O 与内存占用（每路各持一份解析缓冲），收益递减且可能拖慢前台播放。
 // 如需调优只改这一个常量。
 const SCAN_CONCURRENCY = 4
+const STAT_CONCURRENCY = 16
+const SCAN_PROGRESS_INTERVAL_MS = 80
 const SCAN_MAX_TRACKS = DEFAULT_SCAN_MAX_TRACKS
 const SCAN_CACHE_FILE = 'scan-cache.json'
 const SCAN_CACHE_VERSION = 3
@@ -621,6 +623,10 @@ let coverIndexGen = 0
 let coverIoChain = Promise.resolve()
 let coverWriteCounter = 0
 let coverTmpSeq = 0
+let coverDiskFiles = null
+let coverDiskTotalBytes = 0
+let coverDiskInitPromise = null
+let coverPruneInFlight = null
 
 function coverKey(filePath) {
   const abs = path.resolve(String(filePath || ''))
@@ -754,53 +760,100 @@ function appendCoverIndexJournal(records) {
   })
 }
 
-async function pruneCoverDiskCache(maxEntries = MAX_DISK_COVER_ENTRIES, maxBytes = MAX_DISK_COVER_BYTES) {
+function trackCoverDiskWrite(fileName, size, mtimeMs = Date.now()) {
+  if (!coverDiskFiles || !fileName) return
+  const prev = coverDiskFiles.get(fileName)
+  if (prev) coverDiskTotalBytes -= prev.size
+  coverDiskFiles.set(fileName, { size, mtimeMs })
+  coverDiskTotalBytes += size
+}
+
+function trackCoverDiskDelete(fileName) {
+  if (!coverDiskFiles || !fileName) return
+  const prev = coverDiskFiles.get(fileName)
+  if (prev) {
+    coverDiskTotalBytes = Math.max(0, coverDiskTotalBytes - prev.size)
+    coverDiskFiles.delete(fileName)
+  }
+}
+
+async function ensureCoverDiskInventory() {
+  if (coverDiskFiles) return coverDiskFiles
+  if (coverDiskInitPromise) return coverDiskInitPromise
   const dir = coverCacheDir()
-  let names
-  try {
-    names = await fsp.readdir(dir)
-  } catch {
-    return
-  }
-  const files = []
-  let totalBytes = 0
-  for (const name of names) {
-    if (name === COVER_INDEX_FILE || name === COVER_INDEX_JOURNAL_FILE || name.endsWith('.tmp')) continue
-    const full = path.join(dir, name)
-    try {
-      const st = await fsp.stat(full)
-      if (!st.isFile()) continue
-      files.push({ name, full, size: st.size, mtimeMs: st.mtimeMs })
-      totalBytes += st.size
-    } catch { /* 忽略并发删除的文件 */ }
-  }
-  if (files.length <= maxEntries && totalBytes <= maxBytes) return
-  files.sort((a, b) => a.mtimeMs - b.mtimeMs)
-  const targetEntries = Math.floor(maxEntries * 0.9)
-  const targetBytes = Math.floor(maxBytes * 0.9)
-  const removedNames = new Set()
-  let remainingCount = files.length
-  let remainingBytes = totalBytes
-  for (const f of files) {
-    if (remainingCount <= targetEntries && remainingBytes <= targetBytes) break
-    try { await fsp.unlink(f.full) } catch { /* 忽略 */ }
-    removedNames.add(f.name)
-    remainingCount--
-    remainingBytes -= f.size
-  }
-  if (removedNames.size > 0 && coverIndexMap) {
-    let changed = false
-    for (const [k, entry] of Object.entries(coverIndexMap)) {
-      if (entry && entry.file && removedNames.has(entry.file)) {
-        delete coverIndexMap[k]
-        coverCache.delete(k)
-        changed = true
-      }
+  coverDiskInitPromise = (async () => {
+    const map = new Map()
+    let total = 0
+    let names = []
+    try { names = await fsp.readdir(dir) } catch { names = [] }
+    const candidates = names.filter((n) => n !== COVER_INDEX_FILE && n !== COVER_INDEX_JOURNAL_FILE && !n.endsWith('.tmp'))
+    await runLimited(candidates, STAT_CONCURRENCY, async (name) => {
+      const full = path.join(dir, name)
+      try {
+        const st = await fsp.stat(full)
+        if (!st.isFile()) return
+        map.set(name, { size: st.size, mtimeMs: st.mtimeMs })
+        total += st.size
+      } catch { /* 忽略并发删除的文件 */ }
+    })
+    coverDiskFiles = map
+    coverDiskTotalBytes = total
+    return coverDiskFiles
+  })().finally(() => {
+    coverDiskInitPromise = null
+  })
+  return coverDiskInitPromise
+}
+
+async function pruneCoverDiskCache(maxEntries = MAX_DISK_COVER_ENTRIES, maxBytes = MAX_DISK_COVER_BYTES) {
+  if (coverPruneInFlight) return coverPruneInFlight
+  coverPruneInFlight = (async () => {
+    const dir = coverCacheDir()
+    const inv = await ensureCoverDiskInventory()
+    if (inv.size <= maxEntries && coverDiskTotalBytes <= maxBytes) return
+    const files = []
+    for (const [name, meta] of inv.entries()) {
+      files.push({ name, full: path.join(dir, name), size: meta.size, mtimeMs: meta.mtimeMs })
     }
-    if (changed) {
-      await writeCoverIndexSnapshot(coverIndexMap)
+    files.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    const targetEntries = Math.floor(maxEntries * 0.9)
+    const targetBytes = Math.floor(maxBytes * 0.9)
+    const toRemove = []
+    let remainingCount = files.length
+    let remainingBytes = coverDiskTotalBytes
+    for (const f of files) {
+      if (remainingCount <= targetEntries && remainingBytes <= targetBytes) break
+      toRemove.push(f)
+      remainingCount--
+      remainingBytes -= f.size
     }
-  }
+    if (!toRemove.length) return
+    const removedNames = new Set()
+    await runLimited(toRemove, 8, async (f) => {
+      try { await fsp.unlink(f.full) } catch { /* 忽略 */ }
+      removedNames.add(f.name)
+      trackCoverDiskDelete(f.name)
+    })
+    if (removedNames.size > 0 && coverIndexMap) {
+      await enqueueCoverIo(async () => {
+        if (!coverIndexMap) return
+        let changed = false
+        for (const [k, entry] of Object.entries(coverIndexMap)) {
+          if (entry && entry.file && removedNames.has(entry.file)) {
+            delete coverIndexMap[k]
+            coverCache.delete(k)
+            changed = true
+          }
+        }
+        if (changed) {
+          await writeCoverIndexSnapshot(coverIndexMap)
+        }
+      })
+    }
+  })().finally(() => {
+    coverPruneInFlight = null
+  })
+  return coverPruneInFlight
 }
 
 function setCoverCache(filePath, v) {
@@ -826,9 +879,11 @@ function invalidateCover(filePath) {
     if (!entry) return
     delete index[k]
     const fileToRemove = entry.file ? path.join(coverCacheDir(), entry.file) : ''
+    const fileName = entry.file || ''
     return enqueueCoverIo(async () => {
       if (fileToRemove) {
         try { await fsp.unlink(fileToRemove) } catch { /* 忽略 ENOENT */ }
+        trackCoverDiskDelete(fileName)
       }
     }).then(() => appendCoverIndexJournal([{ op: 'del', k }]))
   }).catch(() => {})
@@ -873,49 +928,72 @@ async function handleScan(event, dir) {
   const sendProgress = (p) => {
     try { if (sender && !sender.isDestroyed()) sender.send('library:scan-progress', p) } catch { /* 渲染进程已关不影响扫描 */ }
   }
-  // 遍历阶段只保留前 SCAN_MAX_TRACKS 个路径（控制超大目录内存占用），同时统计真实总数与 .lrc 侧车集合
-  const scanned = await collectAudio(target)
+  // 并行执行目录遍历 + 读取扫描缓存 + 响度缓存；music-metadata 仅在缓存未命中时延迟导入
+  const [scanned, cache, loudCache] = await Promise.all([
+    collectAudio(target),
+    loadScanCache(),
+    loadLoudnessCache(),
+  ])
   const { tracks: limited, truncated, total } = applyTruncation(scanned.paths, {
     max: SCAN_MAX_TRACKS,
     total: scanned.total,
   })
   const lrcSets = scanned.lrcSets || new Map()
-  const cache = await loadScanCache()
-  const loudCache = await loadLoudnessCache()
   const loudJournalBatch = []
   let scanDirty = false
-  const mm = await mmModule().catch(() => null)
   const tracks = []
   const newCache = {}
+  const missList = []
   let done = 0
-  let lastSent = 0
-  const emitProgress = () => {
+  let lastSentAt = 0
+  const emitProgress = (force = false) => {
     if (scanGen !== myGen) return
-    lastSent = done
+    const now = Date.now()
+    if (!force && done < limited.length && (now - lastSentAt) < SCAN_PROGRESS_INTERVAL_MS) return
+    lastSentAt = now
     sendProgress({ phase: 'parse', done, total: limited.length, totalFiles: total, cancelled: scanCancelRequested })
   }
-  const parseOne = async (f) => {
-    const res = await parseTrackFile(f, {
-      mm,
-      lrcSets,
-      scanCache: cache,
-      loudCache,
-      loudJournalBatch,
-      useScanCache: true,
-    })
-    if (res.dirty) scanDirty = true
-    if (res.cacheEntry) newCache[f] = res.cacheEntry
-    return res.track
-  }
-  // 有限并发解析；每完成一批（每 10 首或全部完成）推送一次真实进度。
-  // 取消或被新一代扫描取代时立即停止（不再让旧扫描空跑并污染进度条）。
-  await runLimited(limited, SCAN_CONCURRENCY, async (f) => {
-    const t = await parseOne(f)
-    if (t) tracks.push(t)
-    done++
-    if (done - lastSent >= 10 || done === limited.length) emitProgress()
+
+  // Phase A：高并发 stat + 缓存校验（命中项直接返回，未命中项进入 missList）
+  await runLimited(limited, STAT_CONCURRENCY, async (f) => {
+    let stat = null
+    try { stat = await fsp.stat(f) } catch { stat = null }
+    const hasLrc = await hasSidecarLrcFor(f, lrcSets)
+    const cached = stat && cache && cache[f] && cache[f].size === stat.size && cache[f].mtimeMs === stat.mtimeMs ? cache[f] : null
+    const needsMp3Heal = !!(cached && !cached.artist && !(cached.duration > 0) && path.extname(f).toLowerCase() === '.mp3')
+    if (cached && !needsMp3Heal) {
+      const loud = readCachedLoudness(f, stat, loudCache)
+      const cacheEntry = { size: stat.size, mtimeMs: stat.mtimeMs, title: cached.title, artist: cached.artist, album: cached.album, duration: cached.duration, bitrate: cached.bitrate, hasLrc }
+      if (cached.hasLrc !== hasLrc) scanDirty = true
+      newCache[f] = cacheEntry
+      tracks.push({ path: f, title: cached.title, artist: cached.artist, album: cached.album, duration: cached.duration, bitrate: cached.bitrate, hasLrc, ...loud })
+      done++
+      emitProgress(false)
+    } else {
+      missList.push(f)
+    }
   }, () => scanCancelRequested || scanGen !== myGen)
-  if (scanCancelRequested && scanGen === myGen) emitProgress()
+
+  // Phase B：仅在有未命中曲目时延迟导入 music-metadata，保持解析并发 4
+  if (missList.length > 0 && !scanCancelRequested && scanGen === myGen) {
+    const mm = await mmModule().catch(() => null)
+    await runLimited(missList, SCAN_CONCURRENCY, async (f) => {
+      const res = await parseTrackFile(f, {
+        mm,
+        lrcSets,
+        scanCache: cache,
+        loudCache,
+        loudJournalBatch,
+        useScanCache: true,
+      })
+      if (res.dirty) scanDirty = true
+      if (res.cacheEntry) newCache[f] = res.cacheEntry
+      if (res.track) tracks.push(res.track)
+      done++
+      emitProgress(false)
+    }, () => scanCancelRequested || scanGen !== myGen)
+  }
+  if (scanGen === myGen) emitProgress(true)
   const stillCurrent = mergeScanGen(scanGen, myGen)
   // 检测已删除的曲目键（若旧缓存里有任意键未出现在 newCache 中，标记脏以写盘清理）
   if (stillCurrent && !scanDirty) {
@@ -1067,6 +1145,7 @@ async function handleCoverGet(filePath) {
       const targetPath = path.join(dir, fileName)
       const written = await writeFileAtomic(targetPath, picBuf)
       if (written) {
+        trackCoverDiskWrite(fileName, picBuf.length)
         const entry = {
           size: stat.size,
           mtimeMs: stat.mtimeMs,
@@ -1080,11 +1159,12 @@ async function handleCoverGet(filePath) {
         if (prevFile && prevFile !== fileName) {
           enqueueCoverIo(async () => {
             try { await fsp.unlink(path.join(dir, prevFile)) } catch { /* 忽略 */ }
+            trackCoverDiskDelete(prevFile)
           }).catch(() => {})
         }
         coverWriteCounter++
         if (coverWriteCounter % COVER_PRUNE_INTERVAL === 0) {
-          enqueueCoverIo(() => pruneCoverDiskCache()).catch(() => {})
+          pruneCoverDiskCache().catch(() => {})
         }
         url = fileUrl(targetPath)
       }
@@ -1142,6 +1222,7 @@ async function handleCoverSaveThumb(payload) {
     const targetPath = path.join(dir, fileName)
     const written = await writeFileAtomic(targetPath, buf)
     if (!written) return { ok: false, reason: 'WRITE_FAILED' }
+    trackCoverDiskWrite(fileName, buf.length)
 
     const index = await loadCoverIndex()
     const prevFile = index[k] && index[k].file ? index[k].file : ''
@@ -1158,6 +1239,7 @@ async function handleCoverSaveThumb(payload) {
     if (prevFile && prevFile !== fileName) {
       await enqueueCoverIo(async () => {
         try { await fsp.unlink(path.join(dir, prevFile)) } catch { /* 忽略 ENOENT */ }
+        trackCoverDiskDelete(prevFile)
       })
     }
     const u = fileUrl(targetPath)

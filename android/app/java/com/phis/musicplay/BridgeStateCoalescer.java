@@ -12,10 +12,14 @@ final class BridgeStateCoalescer {
 
     synchronized String nextScript(boolean playing, int posSec, int durSec) {
         boolean sendPlaying = playing && (!lastPlaying || durSec != lastDurSec);
+        boolean sendPaused = !playing && lastPlaying;
         lastPlaying = playing;
         lastDurSec = playing ? durSec : -1;
         if (sendPlaying) {
             return "window.onTick&&window.onTick(" + posSec + ");window.onPlaying&&window.onPlaying(" + durSec + ")";
+        }
+        if (sendPaused) {
+            return "window.onTick&&window.onTick(" + posSec + ");window.onPaused&&window.onPaused()";
         }
         return "window.onTick&&window.onTick(" + posSec + ")";
     }

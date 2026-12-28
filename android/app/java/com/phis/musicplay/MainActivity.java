@@ -281,8 +281,8 @@ public class MainActivity extends Activity {
 
     private boolean keepWebTimersAlive() {
         PlaybackService s = PlaybackService.instance;
-        boolean playing = s != null && s.isPlaying();
-        return PlaybackService.isBgTaskActive() || playing;
+        boolean active = s != null && (s.isPlaying() || s.isPreparing());
+        return PlaybackService.isBgTaskActive() || active;
     }
 
     @Override
@@ -331,6 +331,7 @@ public class MainActivity extends Activity {
                 v -> {
                     if (v == null || !v.contains("1")) {
                         if (web.canGoBack()) web.goBack();
+                        else if (keepWebTimersAlive()) moveTaskToBack(true);
                         else finish();
                     }
                 });

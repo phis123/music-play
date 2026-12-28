@@ -7,11 +7,63 @@ window.MP = window.MP || {};
 
 function sheetDlg() { return document.getElementById('sheetDlg'); }
 
+const MOBILE_QUEUE_FIRST_CHUNK = 40;
+const MOBILE_QUEUE_NEXT_CHUNK = 50;
+let _mobQueueChunkToken = 0;
+
+function cancelMobileQueueChunks() {
+  _mobQueueChunkToken++;
+}
+
+function mobileQueueRowHtml(p, i) {
+  const t = trackByPath(p);
+  if (!t) return '';
+  const isCur = i === S.cur;
+  const deferCls = i >= 24 && !isCur ? ' cv-defer' : '';
+  const eq = isCur ? `<span class="eq-bars${S.playing ? '' : ' paused'}"><i></i><i></i><i></i></span>` : '';
+  return `<div class="q-item${isCur ? ' cur' : ''}${deferCls}" data-q-jump="${i}" data-q-path="${esc(p)}">
+    <span class="q-item-idx">${isCur ? eq : (i + 1)}</span>
+    <div class="q-item-main">
+      <div class="q-item-title">${esc(t.title || '未知标题')}</div>
+      <div class="q-item-sub">${esc(t.artist || '未知艺人')} · ${fmt(t.duration)}</div>
+    </div>
+    <button class="q-item-rm" type="button" data-q-rm="${i}" aria-label="从队列移除">${ico('close', 'ico-xs')}</button>
+  </div>`;
+}
+
+async function mountMobileQueueChunked(startOffset) {
+  const token = ++_mobQueueChunkToken;
+  const qGen = S.queueGen || 0;
+  let offset = Number.isInteger(startOffset) ? startOffset : MOBILE_QUEUE_FIRST_CHUNK;
+  if (offset >= S.queuePaths.length) return;
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  if (token !== _mobQueueChunkToken || !S.sheet || S.sheet.kind !== 'queue' || (S.queueGen || 0) !== qGen) return;
+  while (offset < S.queuePaths.length) {
+    if (token !== _mobQueueChunkToken || !S.sheet || S.sheet.kind !== 'queue' || (S.queueGen || 0) !== qGen) return;
+    const box = document.getElementById('qListBox');
+    if (!box) return;
+    const end = Math.min(offset + MOBILE_QUEUE_NEXT_CHUNK, S.queuePaths.length);
+    let html = '';
+    for (let i = offset; i < end; i++) {
+      html += mobileQueueRowHtml(S.queuePaths[i], i);
+    }
+    if (html) box.insertAdjacentHTML('beforeend', html);
+    offset = end;
+    if (offset < S.queuePaths.length) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+  }
+}
+
 function openSheet(kind, arg) {
+  cancelMobileQueueChunks();
   S.sheet = { kind: kind, arg: arg || null };
   const dlg = sheetDlg();
   if (!dlg) { render(); return; }
   dlg.innerHTML = sheetHtml();
+  if (kind === 'queue' && S.queuePaths.length > MOBILE_QUEUE_FIRST_CHUNK) {
+    mountMobileQueueChunked(MOBILE_QUEUE_FIRST_CHUNK);
+  }
   if (typeof paintCovers === 'function') paintCovers(dlg);
   if (!dlg.open) dlg.showModal();
   requestAnimationFrame(function () { dlg.classList.add('open'); });
@@ -20,6 +72,7 @@ function openSheet(kind, arg) {
 }
 
 function closeSheet() {
+  cancelMobileQueueChunks();
   const dlg = sheetDlg();
   S.sheet = { kind: '', arg: null };
   if (!dlg || !dlg.open) return;
@@ -136,20 +189,8 @@ function sheetHtml() {
   if (sh.kind === 'queue') {
     const modeIcon = S.mode === 'shuffle' ? ico('shuffle', 'ico-xs') : ico('repeat', 'ico-xs');
     const modeText = S.mode === 'shuffle' ? '随机播放' : S.mode === 'one' ? '单曲循环' : '顺序循环';
-    const items = S.queuePaths.map((p, i) => {
-      const t = trackByPath(p);
-      if (!t) return '';
-      const isCur = i === S.cur;
-      const eq = isCur ? `<span class="eq-bars${S.playing ? '' : ' paused'}"><i></i><i></i><i></i></span>` : '';
-      return `<div class="q-item${isCur ? ' cur' : ''}" data-q-jump="${i}">
-        <span class="q-item-idx">${isCur ? eq : (i + 1)}</span>
-        <div class="q-item-main">
-          <div class="q-item-title">${esc(t.title || '未知标题')}</div>
-          <div class="q-item-sub">${esc(t.artist || '未知艺人')} · ${fmt(t.duration)}</div>
-        </div>
-        <button class="q-item-rm" type="button" data-q-rm="${i}" aria-label="从队列移除">${ico('close', 'ico-xs')}</button>
-      </div>`;
-    }).join('');
+    const firstSlice = S.queuePaths.slice(0, MOBILE_QUEUE_FIRST_CHUNK);
+    const items = firstSlice.map((p, i) => mobileQueueRowHtml(p, i)).join('');
     return `<div class="sheet">
       <div class="sheet-head-row">
         <div class="sheet-title">播放队列 · ${S.queuePaths.length}</div>
@@ -158,7 +199,7 @@ function sheetHtml() {
           ${S.queuePaths.length ? '<button class="sheet-sub-btn danger" type="button" data-q-clear="1">清空</button>' : ''}
         </div>
       </div>
-      <div class="q-list" id="qListBox">${items || '<div class="sheet-dim sheet-empty">队列还是空的，去选一首歌吧</div>'}</div>
+      <div class="q-list" id="qListBox" data-q-gen="${S.queueGen || 0}">${items || '<div class="sheet-dim sheet-empty">队列还是空的，去选一首歌吧</div>'}</div>
       <div class="sheet-acts">
         <button class="sheet-btn ghost" type="button" data-sheet-close="1">关闭</button>
       </div>
@@ -511,7 +552,7 @@ function deleteTrackNow(t) {
   try { localStorage.setItem('recentPaths', JSON.stringify(getRecentPaths().filter((p) => p !== t.path))); } catch (e) { }
   if (typeof pruneDeletedPathFromQueue === 'function') pruneDeletedPathFromQueue(t.path);
   S._libDirty = true;
-  loadLibrary();
-  render();
+  if (typeof loadLibraryAsync === 'function') loadLibraryAsync().then(() => { render(); }).catch(() => { loadLibrary(); render(); });
+  else { loadLibrary(); render(); }
   toast('已删除');
 }

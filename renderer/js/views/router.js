@@ -2,7 +2,7 @@
  * views/router.js — 路由表与 render()、视图区事件委托
  */
 import { $, $$, audio } from '../core/dom.js'
-import { getTrackIndex, state } from '../core/state.js'
+import { flushListFilter, getActiveTrack, getTrackIndex, setListFilterFlusher, state } from '../core/state.js'
 import { clearAllUserTrackGains, clearPlayCounts, clearSearchHist, getPlaylists, getRecent, savePlaylists } from '../core/store.js'
 import { askText, toast } from '../core/ui.js'
 import { dismissTask } from '../core/task.js'
@@ -40,7 +40,8 @@ export function bindRowActions() {
     // 首页仪表盘交互
     if (e.target.closest('[data-home-resume]')) {
       e.stopPropagation()
-      if (state.cur >= 0) {
+      const active = typeof getActiveTrack === 'function' ? getActiveTrack() : state.tracks[state.cur]
+      if (active) {
         if (audio.paused) audio.play().catch(() => {})
         else openLyrics()
       } else {
@@ -125,7 +126,10 @@ export function bindRowActions() {
     }
     if (e.target.closest('[data-list-playall]')) {
       e.stopPropagation()
-      const list = filterAndSortTracks(currentListBaseTracks())
+      if (typeof flushListFilter === 'function') flushListFilter()
+      const list = (Array.isArray(state.shownTracks) && state.shownTracks.length)
+        ? state.shownTracks
+        : filterAndSortTracks(currentListBaseTracks())
       if (!list.length) { toast('列表为空'); return }
       replaceQueue(list.map((x) => x.path), { startIndex: 0 })
       const first = trackByPath(state.queuePaths[state.qPos]) || list[0]
@@ -134,7 +138,10 @@ export function bindRowActions() {
     }
     if (e.target.closest('[data-list-shuffle]')) {
       e.stopPropagation()
-      const list = filterAndSortTracks(currentListBaseTracks())
+      if (typeof flushListFilter === 'function') flushListFilter()
+      const list = (Array.isArray(state.shownTracks) && state.shownTracks.length)
+        ? state.shownTracks
+        : filterAndSortTracks(currentListBaseTracks())
       if (!list.length) { toast('列表为空'); return }
       setPlayMode('shuffle', { skipRebuild: true })
       replaceQueue(list.map((x) => x.path), { randomStart: true })
@@ -291,11 +298,23 @@ export function bindRowActions() {
 
   let _listFilterTimer = null
   let _homeSearchTimer = null
+  if (typeof setListFilterFlusher === 'function') {
+    setListFilterFlusher(() => {
+      if (_listFilterTimer) {
+        clearTimeout(_listFilterTimer)
+        _listFilterTimer = null
+        updateListBody()
+      }
+    })
+  }
   view.addEventListener('input', (e) => {
     if (e.target.id === 'listFilterInput') {
       state.listFilter = e.target.value
       clearTimeout(_listFilterTimer)
-      _listFilterTimer = setTimeout(() => updateListBody(), 90)
+      _listFilterTimer = setTimeout(() => {
+        _listFilterTimer = null
+        updateListBody()
+      }, 90)
     } else if (e.target.id === 'searchInput') {
       search.kw = e.target.value
       const gs = $('#globalSearch')
